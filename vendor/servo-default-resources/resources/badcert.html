@@ -1,0 +1,31 @@
+<html>
+<head>
+<title>Conexi&oacute;n no segura</title>
+<style>body{font:16px/1.5 sans-serif;color:#222;background:#fff;max-width:600px;margin:15vh auto;padding:0 24px}h1{font-size:26px;color:#0a6884;margin:0 0 12px}p{margin:0 0 16px}button{font-size:15px;padding:8px 16px;margin-right:8px}.d{color:#666;font-size:13px;word-break:break-word}</style>
+</head>
+<body>
+  <h1>Esta conexi&oacute;n no es segura</h1>
+  <p>El certificado del sitio no es v&aacute;lido. Alguien podr&iacute;a estar haci&eacute;ndose pasar por &eacute;l. No escribas contrase&ntilde;as ni datos bancarios.</p>
+  <p class="d">Detalle: ${reason}</p>
+  <button id="leave" onclick="history.back()">Volver (recomendado)</button>
+  <button id="allow">Aceptar el riesgo por ahora</button>
+  <div hidden id="bytes">${bytes}</div>
+  <script>
+    let bytes = document.getElementById('bytes').textContent;
+    let button = document.getElementById('allow');
+    let exitButton = document.getElementById('leave');
+    if (bytes.length) {
+        button.onclick = function() {
+            let xhr = new XMLHttpRequest();
+            xhr.open('POST', 'chrome:allowcert');
+            xhr.onloadend = function() {
+                location.reload(true);
+            };
+            xhr.send("${secret}&${bytes}");
+        };
+    } else {
+        button.style.display = "none";
+    }
+  </script>
+</body>
+</html>

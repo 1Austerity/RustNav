@@ -1,0 +1,10 @@
+# Copia este archivo como .cargo/config.toml y ajusta las rutas a tu equipo.
+[build]
+# Guarda de flujo de control: dificulta secuestrar la ejecución.
+rustflags = ["-C", "control-flow-guard=yes"]
+# Carpeta de compilación corta y sin espacios: el motor genera rutas muy largas.
+target-dir = "C:/compilacion/navegador"
+
+[env]
+LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
+PYTHON3 = "C:/ruta/a/python.exe"

@@ -1,0 +1,6 @@
+/target
+/RustNav
+# Rutas propias de cada equipo (ver .cargo/config.ejemplo.toml)
+/.cargo/config.toml
+.cargo-ok
+.cargo_vcs_info.json

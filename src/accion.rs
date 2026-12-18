@@ -1,0 +1,59 @@
+//! Órdenes que la interfaz o el teclado piden a la ventana.
+
+use url::Url;
+
+use crate::pestana::Contenido;
+
+pub enum Accion {
+    NuevaPestana,
+    CerrarPestana(u64),
+    CerrarOtras(u64),
+    CerrarSiguientes(u64),
+    ReabrirPestana,
+    /// Reabre una de las cerradas, por su posición en la lista.
+    ReabrirCerrada(usize),
+    Fijar(u64),
+    BuscarPestanas,
+    AlternarVerticales,
+    Seleccionar(u64),
+    SeleccionarIndice(usize),
+    SiguientePestana(i32),
+    Mover { id: u64, destino: usize },
+    Duplicar(u64),
+    /// Texto escrito en la barra de direcciones.
+    Ir(String),
+    Abrir { url: Url, en_nueva: bool },
+    Atras,
+    Adelante,
+    Recargar,
+    Inicio,
+    MostrarPagina(Contenido),
+    EnfocarDireccion,
+    AlternarMarcador,
+    AlternarBarraMarcadores,
+    /// Enciende o apaga el escudo solo en este sitio.
+    AlternarEscudo(String),
+    /// Borra cookies y datos guardados por un sitio.
+    BorrarSitio(String),
+    Zoom(f32),
+    ZoomNormal,
+    PantallaCompleta,
+    AbrirBusqueda,
+    BuscarSiguiente(i32),
+    CerrarBusqueda,
+    CapturaPantalla,
+    VerCodigo,
+    GuardarPagina,
+    Descargar(Url),
+    /// El usuario aceptó descargar un programa.
+    DescargaConfirmada(Url),
+    BorrarDatos { historial: bool, cookies: bool, cache: bool },
+    NuevaVentana,
+    VentanaPrivada,
+    CerrarVentana,
+    ArrastrarVentana,
+    Minimizar,
+    Maximizar,
+    MenuVentana,
+    Salir,
+}
