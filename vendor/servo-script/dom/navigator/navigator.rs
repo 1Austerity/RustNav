@@ -50,6 +50,7 @@ use crate::dom::gamepad::Gamepad;
 use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::mediadevices::MediaDevices;
+use crate::dom::mediacapabilities::MediaCapabilities;
 use crate::dom::mediasession::MediaSession;
 use crate::dom::mimetypearray::MimeTypeArray;
 use crate::dom::navigatorinfo;
@@ -131,6 +132,7 @@ pub(crate) struct Navigator {
     #[cfg(feature = "gamepad")]
     gamepads: DomRefCell<Vec<MutNullableDom<Gamepad>>>,
     permissions: MutNullableDom<Permissions>,
+    media_capabilities: MutNullableDom<MediaCapabilities>,
     mediasession: MutNullableDom<MediaSession>,
     clipboard: MutNullableDom<Clipboard>,
     storage: MutNullableDom<StorageManager>,
@@ -161,6 +163,7 @@ impl Navigator {
             #[cfg(feature = "gamepad")]
             gamepads: Default::default(),
             permissions: Default::default(),
+            media_capabilities: Default::default(),
             mediasession: Default::default(),
             clipboard: Default::default(),
             storage: Default::default(),
@@ -478,6 +481,12 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     fn Permissions(&self, cx: &mut JSContext) -> DomRoot<Permissions> {
         self.permissions
             .or_init(|| Permissions::new(cx, &self.global()))
+    }
+
+    /// <https://w3c.github.io/media-capabilities/#dom-navigator-mediacapabilities>
+    fn MediaCapabilities(&self, cx: &mut JSContext) -> DomRoot<MediaCapabilities> {
+        self.media_capabilities
+            .or_init(|| MediaCapabilities::new(cx, &self.global()))
     }
 
     /// <https://immersive-web.github.io/webxr/#dom-navigator-xr>

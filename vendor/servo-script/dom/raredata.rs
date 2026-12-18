@@ -8,11 +8,15 @@ use euclid::Rect;
 use html5ever::LocalName;
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
+use servo_arc::Arc as ServoArc;
+use style::properties::PropertyDeclarationBlock;
 use style::selector_parser::PseudoElement;
+use style::shared_lock::Locked;
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
+use crate::dom::animation::Animation;
 use crate::dom::bindings::root::{Dom, MutNullableDom};
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::closewatcher::internalclosewatcher::InternalCloseWatcher;
@@ -101,6 +105,18 @@ pub(crate) struct ElementRareData {
     /// > This one selection must be shared by all the content of the document (though not by nested documents),
     /// > including any editing hosts in the document.
     pub(crate) contenteditable_selection_range: MutNullableDom<Range>,
+
+    /// Cambio local de Oxido: las animaciones hechas con `animate()`, por orden, y lo que
+    /// resulta de todas ellas en este momento.
+    pub(crate) script_animations: Vec<Dom<Animation>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Arc"]
+    pub(crate) script_animation_rule: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+
+    /// Cambio local de Oxido: el tamaño del contenido la última vez que se maquetó, si es un
+    /// contenedor (`container-type`).
+    #[no_trace]
+    pub(crate) container_size: Option<euclid::default::Size2D<app_units::Au>>,
 
     /// Whether this element had duplicate attributes during tokenization.
     /// Used for CSP nonce validation (step 3 of "is element nonceable").

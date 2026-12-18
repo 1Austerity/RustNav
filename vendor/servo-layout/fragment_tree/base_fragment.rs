@@ -62,6 +62,9 @@ pub(crate) struct BaseFragment {
     /// does not include padding, border, or margin -- it only includes content.
     rect: SyncPhysicalRectAu,
 
+    /// Cambio local de Oxido: cuánto lo ha movido y acortado el reparto en columnas.
+    column_shift: SyncPhysicalRectAu,
+
     /// A [`FragmentStatus`] used to track fragment reuse when collecting reflow statistics.
     pub status: AtomicU8,
 }
@@ -85,6 +88,7 @@ impl BaseFragment {
             tag: base_fragment_info.tag,
             flags: base_fragment_info.flags,
             rect: SyncPhysicalRectAu::new(rect),
+            column_shift: Default::default(),
             status: AtomicU8::new(FragmentStatus::New as u8),
         }
     }
@@ -97,6 +101,16 @@ impl BaseFragment {
     #[inline]
     pub(crate) fn set_rect(&self, new_rect: PhysicalRect<Au>) {
         self.rect.set(new_rect);
+    }
+
+    #[inline]
+    pub(crate) fn column_shift(&self) -> PhysicalRect<Au> {
+        self.column_shift.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_column_shift(&self, shift: PhysicalRect<Au>) {
+        self.column_shift.set(shift);
     }
 
     #[inline]
@@ -223,6 +237,9 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
                 &local_name!("button") => {
                     flags.insert(FragmentFlags::IS_BUTTON);
                 },
+                &local_name!("legend") => {
+                    flags.insert(FragmentFlags::IS_LEGEND);
+                },
                 _ => {},
             }
 
@@ -250,7 +267,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
 bitflags! {
     /// Flags used to track various information about a DOM node during layout.
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct FragmentFlags: u16 {
+    pub(crate) struct FragmentFlags: u32 {
         /// Whether or not the node that created this fragment is a `<body>` element on an HTML document.
         const IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT = 1 << 0;
         /// Whether or not the node that created this Fragment is a `<br>` element, or a `::before`
@@ -299,6 +316,8 @@ bitflags! {
         /// `containertimingignore` attribute, so that it and its descendants do not
         /// contribute to any enclosing container root.
         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
+        /// Cambio local de Oxido: si es un `<legend>`, que corta el borde de su `<fieldset>`.
+        const IS_LEGEND = 1 << 16;
     }
 }
 

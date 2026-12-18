@@ -38,10 +38,10 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::shadowroot::ua_shadowroot::{SpecificShadowTree, UAShadowRoot};
 
-const DEFAULT_FILE_INPUT_VALUE: &str = "No file chosen";
-const DEFAULT_FILE_INPUT_MULTIPLE_VALUE: &str = "No files chosen";
-const SELECTOR_BUTTON_TEXT: &str = "Choose file";
-const SELECTOR_BUTTON_MULTIPLE_TEXT: &str = "Choose files";
+const DEFAULT_FILE_INPUT_VALUE: &str = "Ningún archivo seleccionado";
+const DEFAULT_FILE_INPUT_MULTIPLE_VALUE: &str = "Ningún archivo seleccionado";
+const SELECTOR_BUTTON_TEXT: &str = "Elegir archivo";
+const SELECTOR_BUTTON_MULTIPLE_TEXT: &str = "Elegir archivos";
 
 #[derive(Default, JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
@@ -10,21 +11,45 @@ use layout_api::{
 use script::layout_dom::ServoLayoutNode;
 use style::context::{SharedStyleContext, StyleContext};
 use style::dom::{NodeInfo, TElement, TNode};
-use style::selector_parser::RestyleDamage;
+use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::traversal::{DomTraversal, recalc_style_at};
 
 use crate::BoxTree;
 use crate::context::LayoutContext;
+use crate::counters::style_uses_counters;
 use crate::dom::{DOMLayoutData, NodeExt};
 use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
+    /// Cambio local de Oxido: se ha visto algún elemento con `container-type`.
+    found_size_container: AtomicBool,
+    /// Cambio local de Oxido: se ha visto algún elemento numerado o con contadores.
+    found_counters: AtomicBool,
+    /// Cambio local de Oxido: hay cajas que rehacer, así que la numeración puede cambiar.
+    found_box_damage: AtomicBool,
 }
 
 impl<'a> RecalcStyle<'a> {
     pub(crate) fn new(context: &'a LayoutContext<'a>) -> Self {
-        RecalcStyle { context }
+        RecalcStyle {
+            context,
+            found_size_container: AtomicBool::new(false),
+            found_counters: AtomicBool::new(false),
+            found_box_damage: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn found_size_container(&self) -> bool {
+        self.found_size_container.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn found_counters(&self) -> bool {
+        self.found_counters.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn found_box_damage(&self) -> bool {
+        self.found_box_damage.load(Ordering::Relaxed)
     }
 
     pub(crate) fn context(&self) -> &LayoutContext<'a> {
@@ -66,6 +91,33 @@ where
             &mut element_data,
             note_child,
         );
+
+        if !self.found_box_damage() &&
+            LayoutDamage::from(element_data.damage).contains(LayoutDamage::DescendantHasBoxDamage)
+        {
+            self.found_box_damage.store(true, Ordering::Relaxed);
+        }
+        if !self.found_counters() &&
+            (element_data
+                .styles
+                .get_primary()
+                .is_some_and(|style| style_uses_counters(style)) ||
+                [PseudoElement::Before, PseudoElement::After]
+                    .iter()
+                    .filter_map(|pseudo_element| element_data.styles.pseudos.get(pseudo_element))
+                    .any(|style| style_uses_counters(style)))
+        {
+            self.found_counters.store(true, Ordering::Relaxed);
+        }
+
+        if element_data.styles.get_primary().is_some_and(|style| {
+            style
+                .get_box()
+                .get_container_type()
+                .is_size_container_type()
+        }) {
+            self.found_size_container.store(true, Ordering::Relaxed);
+        }
     }
 
     #[inline]

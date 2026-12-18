@@ -6,33 +6,20 @@ input[type="hidden"] {
   display: none !important;
 }
 
-/* Textual inputs */
-input:not([type="file"], [type="image"]),
-textarea {
-  background-color: Field;
-  border: solid grey 1px;
-  color: FieldText;
-}
-
-input[type="radio"] {
-  border: none;
-}
-
-textarea {
-    padding: 2px;
-}
-
-input:not([type="image"]) {
-    padding: 1px 2px;
-}
-
-/* Matches https://searchfox.org/mozilla-central/rev/a1f4cb9fc03d81be41ca2ba81294592df784364d/layout/style/res/forms.css#120-132 */
+/*
+ * Cambio local de Oxido: medidas, colores y tipo de letra de los controles iguales a los de los
+ * navegadores más usados, porque las páginas cuentan con ellos. El dibujo de los que la página no
+ * rediseña está en display_list/native_control.rs, que se guía por `-moz-default-appearance`.
+ */
 button,
 input,
 select,
 textarea {
-  font-family: sans-serif;
-  font-size: 0.8333em;
+  margin: 0;
+  font-family: Arial, sans-serif;
+  font-size: 13.3333px;
+  font-style: normal;
+  font-weight: 400;
   appearance: auto;
   letter-spacing: initial;
   line-height: initial;
@@ -43,15 +30,46 @@ textarea {
   word-spacing: initial;
 }
 
-input:disabled,
-textarea:disabled {
-  cursor: unset;
-  color: grey;
-  border-color: lightgrey;
+/* Textual inputs */
+input,
+textarea {
+  -moz-default-appearance: textfield;
+  background-color: Field;
+  border: 2px inset rgb(118, 118, 118);
+  color: FieldText;
+  padding: 1px 2px;
 }
 
-input[type="radio"]:disabled {
+textarea {
+  -moz-default-appearance: textarea;
+  border: 1px solid rgb(118, 118, 118);
+  font-family: monospace;
+  padding: 2px;
+}
+
+input:disabled,
+textarea:disabled {
+  cursor: default;
+  color: rgb(84, 84, 84);
+  background-color: rgba(239, 239, 239, 0.3);
+  border-color: rgba(118, 118, 118, 0.3);
+}
+
+input:is([type="date"], [type="time"], [type="month"], [type="week"], [type="datetime-local"]) {
+  font-family: monospace;
+  padding: 0 0 0 1px;
+}
+input[type="date"] { width: 111px; }
+input[type="time"] { width: 69px; }
+input[type="month"] { width: 168px; }
+input[type="week"] { width: 146px; }
+input[type="datetime-local"] { width: 159px; }
+
+input:is([type="image"], [type="file"]) {
+  -moz-default-appearance: none;
+  background: none;
   border: none;
+  padding: 0;
 }
 
 /* FIXME(#36982): Use `display: block; align-content: center` instead of flex. */
@@ -92,7 +110,7 @@ textarea:placeholder-shown::-servo-text-control-inner-editor {
 
 input::placeholder,
 textarea::placeholder {
-  color: grey;
+  color: rgb(117, 117, 117);
 }
 
 input::-servo-text-control-inner-editor {
@@ -111,101 +129,84 @@ textarea::selection {
 
 /* Button type inputs */
 button,
-select,
-input[type="button"],
-input[type="submit"],
-input[type="reset"],
-input[type="color"],
+input:is([type="button"], [type="submit"], [type="reset"], [type="color"]),
 input[type="file"]::file-selector-button {
+  -moz-default-appearance: button;
+  appearance: auto;
   cursor: default;
   background: ButtonFace;
-  border-radius: 2px;
-  border: 1px solid ButtonBorder;
-  padding: 4px;
+  border: 2px outset ButtonBorder;
+  padding: 1px 6px;
   color: ButtonText;
-}
-
-input[type="text"],
-input[type="email"],
-input[type="date"],
-input[type="password"],
-input[type="number"] {
-  color: FieldText;
-}
-
-button,
-input[type="button"],
-input[type="submit"],
-input[type="reset"],
-input[type="file"]::file-selector-button {
   text-align: center;
 }
 
+input:is([type="button"], [type="submit"], [type="reset"]) {
+  white-space: pre;
+}
+
+select {
+  -moz-default-appearance: menulist;
+  cursor: default;
+  background: Field;
+  border: 1px solid rgb(118, 118, 118);
+  padding: 0;
+  color: FieldText;
+  white-space: pre;
+}
+
 button:hover,
-select:hover,
-input[type="button"]:hover,
-input[type="submit"]:hover,
-input[type="reset"]:hover,
-input[type="color"]:hover,
+input:is([type="button"], [type="submit"], [type="reset"], [type="color"]):hover,
 input[type="file"]:hover::file-selector-button {
-  background: lightgrey;
+  background-color: rgb(229, 229, 229);
 }
 
 button:active,
-select:active,
-input[type="button"]:active,
-input[type="submit"]:active,
-input[type="reset"]:active,
-input[type="color"]:active,
+input:is([type="button"], [type="submit"], [type="reset"], [type="color"]):active,
 input[type="file"]:active::file-selector-button {
-  border-color: grey;
-  background: gainsboro;
+  background-color: rgb(245, 245, 245);
 }
 
-button:focus,
-select:focus,
-input[type="button"]:focus,
-input[type="color"]:focus,
-input[type="range"]:focus,
-input[type="reset"]:focus,
-input[type="submit"]:focus,
-input[type="file"]:focus::file-selector-button,
-input[type="radio"]:focus {
+button:focus:not(:focus-visible),
+select:focus:not(:focus-visible),
+input:not(:focus-visible):is([type="button"], [type="color"], [type="range"], [type="reset"], [type="submit"], [type="checkbox"], [type="radio"]):focus {
   outline: none;
 }
 
 button:disabled,
-select:disabled,
-input[type="button"]:disabled,
-input[type="submit"]:disabled,
-input[type="reset"]:disabled,
-input[type="color"]:disabled,
+input:is([type="button"], [type="submit"], [type="reset"], [type="color"]):disabled,
 input[type="file"]:disabled::file-selector-button {
-  background: rgb(240, 240, 240);
-  border-color: lightgrey;
-  color: grey;
+  background-color: rgba(239, 239, 239, 0.3);
+  border-color: rgba(118, 118, 118, 0.3);
+  color: rgba(16, 16, 16, 0.3);
+}
+
+select:disabled {
+  border-color: rgba(118, 118, 118, 0.3);
+  color: GrayText;
 }
 
 input[type="file"]::file-selector-button {
+  box-sizing: border-box;
   display: inline-block;
-  margin-inline-end: 0.25em;
+  margin-inline-end: 4px;
 }
 
 input[type="file"] {
   cursor: default;
   display: inline-block;
-  padding-inline-end: 0.5em;
 }
 
 input[type="color"] {
-  width: 64px;
-  height: 32px;
+  width: 50px;
+  height: 27px;
+  border: 1px solid ButtonBorder;
+  padding: 1px 2px;
 }
 
 input::color-swatch {
   box-sizing: border-box;
-  border: 1px solid grey;
-  border-radius: 2px;
+  border: 1px solid rgb(119, 119, 119);
   display: inline-block;
   height: 100%;
   width: 100%;
@@ -213,22 +214,24 @@ input::color-swatch {
 
 /* Range inputs */
 input[type="range"] {
-  margin-inline: 8px;
-  width: 100px;
-  min-height: 16px;
-  padding: 0px;
+  -moz-default-appearance: range;
+  margin: 2px;
+  width: 129px;
+  height: 16px;
+  padding: 0;
   position: relative;
-  background: initial;
-  border: initial;
+  background: none;
+  border: none;
 }
 
 input[type="range"]::slider-track,
 input[type="range"]::slider-fill,
 input[type="range"]::slider-thumb {
   /* All slider elements are centered vertically and use the default cursor. */
-  top: 50%;
+  top: 50% !important;
   transform: translateY(-50%);
-  position: absolute;
+  margin-block: 0 !important;
+  position: absolute !important;
   cursor: default;
 }
 
@@ -240,10 +243,12 @@ input[type="range"]::slider-fill {
 }
 
 input[type="range"]::slider-track {
+  appearance: inherit;
+  box-sizing: border-box;
   width: 100%;
-  height: 4px;
+  height: 8px;
   background-color: ButtonFace;
-  border-color: ButtonBorder;
+  border-color: rgb(178, 178, 178);
 }
 
 input[type="range"]:hover::slider-track {
@@ -256,20 +261,23 @@ input[type="range"]:active::slider-track {
 }
 
 input[type="range"]::slider-fill {
-  height: 4px;
-  background-color: #007aff;
-  border-color: #007aff;
+  appearance: inherit;
+  box-sizing: border-box;
+  height: 8px;
+  inset-inline-start: -1px;
+  background-color: #0075ff;
+  border-color: #0075ff;
 }
 
 input[type="range"]::slider-thumb {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: #007aff;
+  background: #0075ff;
 
   /* The thumb is placed by setting `inset-inline-start` to the value's position within the
      input's padding box. Adjust inline direction by width so thumb is centered on range value. */
-  margin-inline-start: -8px;
+  margin-inline-start: -8px !important;
 }
 
 input[type="range"]:disabled::slider-fill,
@@ -279,123 +287,31 @@ input[type="range"]:disabled::slider-thumb {
 }
 
 /* Checkbox and radio button inputs */
-input[type="checkbox"],
-input[type="radio"] {
-  margin-inline: 4px 2px;
-
-  /* Offset the outline a bit so that it doesn't just make the rounded border thicker. */
-  outline-offset: 0.4px;
-
-  /* Allow for centering the bullet or check. */
-  position: relative;
+input:is([type="checkbox"], [type="radio"]) {
+  background: none;
+  border: none;
+  padding: 0;
+  width: 13px;
+  height: 13px;
 }
 
 input[type="checkbox"] {
-  border: 1px solid grey;
+  -moz-default-appearance: checkbox;
+  margin: 3px 3px 3px 4px;
 }
-
-input[type="checkbox"]:disabled {
-  border-color: lightgrey;
-}
-
-input[type="checkbox"] {
-  display: inline-block;
-  position: relative;
-
-  width: 14px;
-  height: 14px;
-  max-width: 14px;
-  max-height: 14px;
-  min-width: 14px;
-  min-height: 14px;
-
-  border-radius: 2px;
-
-  /* This prevents the baseline from escaping and changing the baseline of the containing line. */
-  overflow: hidden;
-}
-
-input[type="checkbox"]::before {
-  content: "";
-  font-size: 12px;
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-}
-
-input[type="checkbox"]:disabled::before {
-  color: grey;
-}
-
-input[type="checkbox"]:checked::before {
-  content: "✔";
-}
-
-input[type="checkbox"]:indeterminate::before {
-  content: "—";
-}
+input[type="checkbox"]:disabled { -moz-default-appearance: -moz-checkbox-disabled; }
+input[type="checkbox"]:checked { -moz-default-appearance: -moz-checkbox-checked; }
+input[type="checkbox"]:checked:disabled { -moz-default-appearance: -moz-checkbox-checked-disabled; }
+input[type="checkbox"]:indeterminate { -moz-default-appearance: -moz-checkbox-indeterminate; }
 
 input[type="radio"] {
-  display: inline-block;
-
-  /* TODO: According to https://wpt.fyi/results/css/css-grid/stretch-grid-item-radio-input.html,
-     radio buttons should be able to grow / shrink depending of the width/height of the input
-     element. These values should probably be changed once `aspect-ratio` has been supported
-     for non-replaced elements.
-  */
-  min-height: 14px;
-  min-width: 14px;
-  height: 14px;
-  width: 14px;
-}
-
-/* This creates the ring of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements. */
-input[type="radio"]::before {
-  content: "";
-  background: transparent;
-
-  /* TODO: The ring should be able to grow & shrink according to min(width, height).
-    However, this is currently not possible to be implemented as `aspect-ratio` hasn't
-    been supported for non-replaced elements.
-  */
-  width: 10px;
-  height: 10px;
-
-  /* Center the bullet in the containing block. */
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  border: 2px solid grey;
+  -moz-default-appearance: radio;
+  margin: 3px 3px 0 5px;
   border-radius: 50%;
 }
-
-/* This creates the bullet of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements.*/
-input[type="radio"]::after {
-  content: "";
-  background: transparent;
-
-  /* TODO:  The bullet should be able to grow & shrink according to min(width, height).
-  However, this is currently not possible to be implemented as `aspect-ratio` hasn't been supported for non-replaced elements. */
-  width: 8px;
-  height: 8px;
-
-  /* Center the bullet in the containing block. */
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
-}
-
-input[type="radio"]:checked::after {
-  background: black;
-}
-
-input[type="radio"]:checked:disabled::after {
-  background: grey;
-}
+input[type="radio"]:disabled { -moz-default-appearance: -moz-radio-disabled; }
+input[type="radio"]:checked { -moz-default-appearance: -moz-radio-checked; }
+input[type="radio"]:checked:disabled { -moz-default-appearance: -moz-radio-checked-disabled; }
 
 center { text-align: -moz-center; }
 
@@ -406,10 +322,9 @@ canvas, embed, iframe, img, video {
   overflow-clip-margin: 0 !important;
 }
 
-input:not([type=radio i], [type=checkbox i], [type=reset i], [type=button i], [type=submit i], [type=file i], [type=range i]) {
+input:not([type=radio i], [type=checkbox i], [type=reset i], [type=button i], [type=submit i], [type=file i], [type=range i], [type=color i], [type=image i]) {
   cursor: text;
   overflow: hidden !important;
-  white-space: pre;
 }
 
 input:is([type=submit i], [type=reset i], [type=button i], [type=checkbox i], [type=radio i], [type=color i]) {
@@ -500,10 +415,12 @@ details[open]::details-content {
 
 meter {
   display: inline-block;
-  width: 100px;
-  height: 12px;
-  border-radius: 6px;
-  background: linear-gradient(#e6e6e6, #e6e6e6, #eeeeee 20%, #cccccc 45%, #cccccc 55%);
+  box-sizing: border-box;
+  width: 5em;
+  height: 1em;
+  vertical-align: -0.2em;
+  border-radius: 3px;
+  background: rgb(239, 239, 239);
   overflow: clip;
 }
 
@@ -513,13 +430,13 @@ meter div {
 }
 
 meter:-moz-meter-optimum div {
-  background: linear-gradient(#ad7, #ad7, #cea 20%, #7a3 45%, #7a3 55%);
+  background: rgb(16, 124, 16);
 }
 meter:-moz-meter-sub-optimum div {
-  background: linear-gradient(#fe7, #fe7, #ffc 20%, #db3 45%, #db3 55%);
+  background: rgb(255, 185, 0);
 }
 meter:-moz-meter-sub-sub-optimum div {
-  background: linear-gradient(#f77, #f77, #fcc 20%, #d44 45%, #d44 55%);
+  background: rgb(216, 59, 1);
 }
 
 /* https://html.spec.whatwg.org/#the-details-and-summary-elements */
@@ -538,17 +455,48 @@ details[open] > summary:first-of-type {
 /* Styles for the <progress> element */
 progress {
   display: inline-block;
-  width: 200px;
-  height: 6px;
-  border-radius: 3px;
-  border: 1px solid rgba(0, 0, 0, 0.5);
+  box-sizing: border-box;
+  width: 10em;
+  height: 1em;
+  vertical-align: -0.2em;
+  border-radius: 4px;
+  background: rgb(239, 239, 239);
+  overflow: clip;
 }
 
 progress::-moz-progress-bar {
   display: block;
   height: 100%;
-  background-color: #7a3;
+  background-color: #0075ff;
 }
+
+search, optgroup, option { display: block; }
+optgroup { font-weight: bolder; }
+option { padding: 0 2px 1px; white-space: nowrap; min-height: 1.2em; font-weight: normal; }
+
+/* Cambio local de Oxido: las listas que se ven enteras, con `multiple` o con `size`. */
+select:is([multiple], [size]:not([size=""], [size="0"], [size="1"])) {
+  -moz-default-appearance: listbox;
+  box-sizing: border-box;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+select:is([multiple], [size]:not([size=""], [size="0"], [size="1"])) option:checked {
+  background-color: rgb(206, 206, 206);
+  color: rgb(16, 16, 16);
+}
+select:is([multiple], [size]:not([size=""], [size="0"], [size="1"])) option:disabled { color: GrayText; }
+select:is([multiple], [size]:not([size=""], [size="0"], [size="1"])) optgroup::before {
+  content: attr(label);
+  display: block;
+  min-height: 1.2em;
+  padding: 0 2px 1px;
+  white-space: nowrap;
+}
+select:is([multiple], [size]:not([size=""], [size="0"], [size="1"])) optgroup > option { padding-left: 20px; }
+
+fieldset { padding-inline: 0.75em; }
+legend { width: fit-content; }
 
 slot {
   display: contents;

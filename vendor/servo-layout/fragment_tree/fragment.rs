@@ -27,6 +27,7 @@ use webrender_api::{FontInstanceKey, ImageKey};
 use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
 use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
+use crate::flow::inline::ellipsis::SharedTruncation;
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
@@ -138,6 +139,8 @@ pub(crate) struct TextFragment {
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
+    /// Cambio local de Oxido: la parte que no se pinta por `text-overflow` o `line-clamp`.
+    pub truncation: SharedTruncation,
 }
 
 #[derive(MallocSizeOf)]

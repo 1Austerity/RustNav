@@ -490,7 +490,11 @@ impl SpecificShadowTree<HTMLInputElement, RangeInputType> for RangeInputShadowTr
         self.slider_thumb.set_attribute(
             cx,
             &local_name!("style"),
-            AttrValue::String(format!("inset-inline-start: {percent}% !important;")),
+            // Cambio local de Oxido: el tirador no se sale de la barra en los extremos.
+            AttrValue::String(format!(
+                "inset-inline-start: calc({percent}% + {}px) !important;",
+                8.0 - 0.16 * percent
+            )),
         );
         self.slider_fill.set_attribute(
             cx,

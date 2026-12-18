@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
@@ -30,6 +30,9 @@ use style_traits::DevicePixel;
 use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
+
+use crate::counters::{CounterMap, CounterSnapshot};
+use crate::dom_traversal::NodeAndStyleInfo;
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
@@ -63,9 +66,21 @@ pub(crate) struct LayoutContext<'a> {
 
     /// The device dimensions on which this layout is running, in device pixels.
     pub device_size: Size2D<f32, DevicePixel>,
+
+    /// Cambio local de Oxido: los valores de los contadores de CSS. Se conocen después de los
+    /// estilos y antes de construir las cajas.
+    pub counters: OnceLock<Arc<CounterMap>>,
 }
 
 impl LayoutContext<'_> {
+    /// Cambio local de Oxido: los contadores que ve un pseudoelemento.
+    pub(crate) fn counters_for(&self, info: &NodeAndStyleInfo<'_>) -> CounterSnapshot {
+        self.counters
+            .get()
+            .map(|counters| counters.get(info))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn should_parallelize(&self, number_of_jobs: usize) -> bool {
         self.allow_parallel_layout && number_of_jobs >= self.parallelism_job_count_minimum
     }

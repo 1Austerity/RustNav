@@ -13,9 +13,10 @@ const AHORRO: Duration = Duration::from_micros(1_000_000 / 30);
 /// Tiempo sin ratón ni teclado a partir del cual se ahorra.
 const SIN_TOCAR: Duration = Duration::from_secs(10);
 
-/// Separación entre fotogramas según se esté usando la ventana.
-pub fn separacion(con_foco: bool, sin_tocar: Duration, pantalla_completa: bool) -> Duration {
-    if con_foco && (pantalla_completa || sin_tocar < SIN_TOCAR) {
+/// Separación entre fotogramas según se esté usando la ventana. `mirando` es que hay un
+/// vídeo en marcha o la página está a pantalla completa: no hace falta tocar nada.
+pub fn separacion(con_foco: bool, sin_tocar: Duration, mirando: bool) -> Duration {
+    if con_foco && (mirando || sin_tocar < SIN_TOCAR) {
         FLUIDO
     } else {
         AHORRO

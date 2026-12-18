@@ -552,6 +552,17 @@ impl Performance {
         // NOTE: We store all performance values on the document
         let end_time = window.Document().performance_timing_attribute(name)?;
 
+        // Cambio local de Oxido: los tiempos de red no se guardan hasta acabar la carga, pero las
+        // páginas los usan desde sus primeros scripts. Mientras tanto vale el inicio de la navegación.
+        let end_time = end_time.or_else(|| {
+            matches!(
+                name,
+                "fetchStart" | "domainLookupStart" | "domainLookupEnd" | "connectStart" |
+                    "connectEnd" | "requestStart" | "responseStart" | "domLoading"
+            )
+            .then_some(self.time_origin)
+        });
+
         // Step 5. If endTime is 0, throw an InvalidAccessError.
         let Some(end_time) = end_time else {
             return Err(Error::InvalidAccess(Some(format!(

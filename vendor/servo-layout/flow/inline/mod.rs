@@ -69,6 +69,7 @@
 //!
 
 pub mod construct;
+pub(crate) mod ellipsis;
 mod full_width;
 pub mod inline_box;
 pub mod line;
@@ -107,6 +108,7 @@ use style::Zero;
 use style::computed_values::line_break::T as LineBreak;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+use style::computed_values::overflow_wrap::T as OverflowWrap;
 use style::computed_values::word_break::T as WordBreak;
 use style::context::{QuirksMode, SharedStyleContext};
 use style::properties::ComputedValues;
@@ -125,6 +127,7 @@ use crate::SharedStyle;
 use crate::cell::{ArcRefCell, WeakRefCell};
 use crate::containing_block::{ConstraintSpace, ContainingBlock, IndefiniteContainingBlock};
 use crate::context::LayoutContext;
+use crate::display_list::native_control::is_native_checkbox_or_radio;
 use crate::dom::WeakLayoutBox;
 use crate::dom_traversal::NodeAndStyleInfo;
 use crate::flow::float::{FloatBox, SequentialLayoutState};
@@ -1406,14 +1409,26 @@ impl InlineFormattingContextLayout<'_> {
                 start_positioning_context_length,
             );
 
-        let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
+        let line = PositioningFragment::new_anonymous(
             self.root_nesting_level.style.clone(),
             physical_line_rect,
             FragmentChildren::Logical(fragments),
             true, /* is_line_box */
+        );
+        // Cambio local de Oxido: `text-overflow: ellipsis`.
+        if ellipsis::applies_to(self.containing_block().style) {
+            ellipsis::truncate_line(
+                &line,
+                &self.root_nesting_level.style,
+                Some(&self.ifc.shared_inline_styles),
+                self.layout_context,
+                false, /* always_add */
+            );
+        }
+        self.fragments.push(WithLogicalRect::new(
+            Fragment::Positioning(line),
+            logical_line_rect,
         ));
-        self.fragments
-            .push(WithLogicalRect::new(fragment, logical_line_rect));
     }
 
     fn available_line_space(&self) -> Au {
@@ -1851,6 +1866,83 @@ impl InlineFormattingContextLayout<'_> {
         ));
     }
 
+    /// Cambio local de Oxido: si ese texto no cabe ni en una línea para él solo, empieza línea
+    /// nueva si hace falta y devuelve el trozo que cabe y lo que queda.
+    /// <https://drafts.csswg.org/css-text/#overflow-wrap-property>
+    fn split_overflowing_text(
+        &mut self,
+        slice: &Arc<ShapedTextSlice>,
+    ) -> Option<(Arc<ShapedTextSlice>, Arc<ShapedTextSlice>)> {
+        let content_advance =
+            slice.total_advance() - slice.removable_advance() - slice.hangable_advance();
+        let reserved = self.current_line_segment.inline_size + self.cloneable_inline_box_pbm_size.end;
+        let line_width = self.containing_block().inline_size();
+        let indent = if self.current_line.has_content {
+            self.cloneable_inline_box_pbm_size.start
+        } else {
+            self.current_line.inline_position
+        };
+        if indent + reserved + content_advance <= line_width {
+            return None;
+        }
+
+        // Primero se aprovecha la oportunidad de salto normal que hay antes de la palabra.
+        if self.current_line.has_content {
+            self.rewind_trailing_inline_box_starts();
+            self.process_line_break(
+                false, /* forced_line_break */
+                false, /* for_block_level */
+            );
+        }
+
+        let advances = slice.cluster_advances();
+        let reserved = self.current_line.inline_position +
+            self.current_line_segment.inline_size +
+            self.cloneable_inline_box_pbm_size.end;
+        if self.sequential_layout_state.is_some() {
+            let smallest = LogicalVec2 {
+                inline: reserved + advances.first().copied().unwrap_or_default(),
+                block: self
+                    .current_inline_container_state()
+                    .nested_strut_block_sizes
+                    .resolve(),
+            };
+            self.new_potential_line_size_causes_line_break(&smallest);
+        }
+        let available = self.available_line_space() - reserved;
+
+        let mut used = Au::zero();
+        let mut fitting = 0;
+        for advance in &advances {
+            used += *advance;
+            if used > available {
+                break;
+            }
+            fitting += 1;
+        }
+        if fitting == advances.len() {
+            return None;
+        }
+        if fitting == 0 {
+            if self.current_line_segment.has_content {
+                // Lo que ya había en la línea llena el hueco: la palabra sigue en la siguiente.
+                self.break_inside_word();
+                return self.split_overflowing_text(slice);
+            }
+            fitting = 1;
+        }
+        slice.split_after_clusters(fitting)
+    }
+
+    /// Cambio local de Oxido: termina la línea en mitad de una palabra.
+    fn break_inside_word(&mut self) {
+        self.commit_current_segment_to_line();
+        self.process_line_break(
+            false, /* forced_line_break */
+            false, /* for_block_level */
+        );
+    }
+
     /// If the current line is empty and this [`InlineFormattingContext`] has a selection, push an
     /// empty [`LineItem::TextRun`] so that text carets can be placed on otherwise empty lines.
     fn possibly_push_empty_text_run_to_line_for_text_caret(&mut self) {
@@ -2189,7 +2281,6 @@ impl InlineFormattingContext {
         });
         options.word_option = Some(match word_break {
             WordBreak::Normal | WordBreak::KeepAll => LineBreakWordOption::Normal,
-            // TODO: also apply `overflow-wrap: anywhere` for `break-word` once overflow-wrap is supported
             WordBreak::BreakWord => LineBreakWordOption::Normal,
             WordBreak::BreakAll => LineBreakWordOption::BreakAll,
         });
@@ -2684,17 +2775,19 @@ impl InlineContainerState {
         // when `line-height` is normal.
         let mut ascent = font_metrics.ascent;
         let mut descent = font_metrics.descent;
-        if style.get_font().line_height == LineHeight::Normal {
-            let half_leading_from_line_gap =
-                (font_metrics.line_gap - descent - ascent).scale_by(0.5);
-            ascent += half_leading_from_line_gap;
-            descent += half_leading_from_line_gap;
-        }
 
         // The ascent and descent we use for computing the line's final line height isn't
         // the same the ascent and descent we use for finding the baseline. For finding
         // the baseline we want the content rect.
         let size_for_baseline_positioning = BaselineRelativeSize { ascent, descent };
+
+        // Cambio local de Oxido: el espacio de encima del texto es siempre un número entero de
+        // píxeles, como en los demás navegadores, y lo que sobra va debajo.
+        let floor = |length: Au| Au::from_f32_px(length.to_f32_px().floor());
+        if style.get_font().line_height == LineHeight::Normal {
+            ascent += floor((font_metrics.line_gap - descent - ascent).scale_by(0.5));
+            descent = font_metrics.line_gap - ascent;
+        }
 
         // From https://drafts.csswg.org/css-inline/#inline-height
         // > When its computed line-height is not normal, its layout bounds are derived solely
@@ -2714,7 +2807,7 @@ impl InlineContainerState {
         if style.get_font().line_height != LineHeight::Normal {
             ascent = font_metrics_of_first_font.ascent;
             descent = font_metrics_of_first_font.descent;
-            let half_leading = (line_height - (ascent + descent)).scale_by(0.5);
+            let half_leading = floor((line_height - (ascent + descent)).scale_by(0.5));
             // We want the sum of `ascent` and `descent` to equal `line_height`.
             // If we just add `half_leading` to both, then we may not get `line_height`
             // due to precision limitations of `Au`. Instead, we set `descent` to
@@ -2907,6 +3000,12 @@ impl IndependentFormattingContext {
             .pick_baseline(&fragment.baselines(container_writing_mode))
             .map(|baseline| pbm_sums.block_start + baseline)
             .unwrap_or(size.block);
+        // Cambio local de Oxido: ver display_list/native_control.rs.
+        let baseline_offset = if is_native_checkbox_or_radio(self.style()) {
+            size.block - fragment.margin().bottom
+        } else {
+            baseline_offset
+        };
 
         let (block_sizes, baseline_offset_in_parent) =
             self.get_block_sizes_and_baseline_offset(layout, size.block, baseline_offset);
@@ -3305,6 +3404,10 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         let style_text = parent_style.get_inherited_text();
         let can_wrap = style_text.text_wrap_mode == TextWrapMode::Wrap;
 
+        let breaks_anywhere = can_wrap &&
+            (style_text.overflow_wrap == OverflowWrap::Anywhere ||
+                style_text.word_break == WordBreak::BreakWord);
+
         // TODO: This should take account whether or not the first and last character prevent
         // linebreaks after atomics as in layout.
         let break_at_start = segment.break_at_start && self.had_content_yet_for_min_content;
@@ -3339,7 +3442,23 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             if run.has_non_hangable_non_removable_content() {
                 self.commit_pending_opening_pbm_for_inline_boxes();
                 self.commit_pending_whitespace();
-                self.add_inline_size(advance - removable_advance - hangable_advance);
+                let content_advance = advance - removable_advance - hangable_advance;
+                // Cambio local de Oxido: si la palabra se puede partir por cualquier letra, el
+                // ancho mínimo es el de la letra más ancha.
+                if breaks_anywhere {
+                    self.current_line.max_content += content_advance;
+                    let advances = run.cluster_advances();
+                    let last_index = advances.len().saturating_sub(1);
+                    for (index, cluster_advance) in advances.into_iter().enumerate() {
+                        self.current_line.min_content += cluster_advance;
+                        if index != last_index {
+                            let min_content = mem::take(&mut self.current_line.min_content);
+                            self.paragraph.min_content.max_assign(min_content);
+                        }
+                    }
+                } else {
+                    self.add_inline_size(content_advance);
+                }
             }
 
             self.pending_whitespace.min_content += hangable_advance;

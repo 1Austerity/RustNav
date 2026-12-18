@@ -16,6 +16,7 @@ mod seguridad;
 mod teclado;
 mod ui;
 mod ventana;
+mod video;
 
 use std::cell::Cell;
 use std::error::Error;
@@ -23,7 +24,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use servo::{
-    EventLoopWaker, Opts, PrefValue, Preferences, ServoBuilder,
+    EventLoopWaker, Opts, PrefValue, Preferences, ServoBuilder, UserContentManager, UserScript,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -37,7 +38,7 @@ use crate::delegado::DelegadoMotor;
 use crate::ventana::{Evento, Nucleo, Peticion, Ventana};
 
 /// Cada cuánto se guardan los datos y se revisan las pestañas inactivas.
-const MANTENIMIENTO: Duration = Duration::from_secs(5);
+const MANTENIMIENTO: Duration = Duration::from_secs(if cfg!(feature = "pruebas") { 1 } else { 5 });
 
 /// Páginas anteriores y siguientes que cada pestaña mantiene vivas. Las demás se
 /// recargan al volver a ellas; con las 20 de Servo, navegar un rato llenaba la memoria.
@@ -111,11 +112,48 @@ impl App {
         }
 
         let mut preferencias = Preferences::default();
+        // El motor se presenta como «x86_64 … Servo/0.9.0 Firefox/153.0», un formato que no usa
+        // nadie: algunas webs no lo entienden y niegan la entrada (Canva). Este es el habitual.
+        // Tampoco lleva el nombre propio al final: con él, WhatsApp pide «actualizar Firefox».
+        preferencias.user_agent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
+                .into();
         for nombre in FUNCIONES_WEB {
             preferencias.set_value(nombre, PrefValue::Bool(true));
         }
         // Colores de los degradados SVG escritos en la hoja de estilos.
         stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
+        // Iconos y degradados con máscara, y texto relleno con el fondo.
+        stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+        // Contención, escala, desplazamiento suave y otras que las páginas usan a diario.
+        stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.scrollbar-styling.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.forced-color-adjust.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-wrap-style.pretty.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-underline-position.enabled", true);
+        // El aspecto propio de los controles, y que las páginas puedan quitarlo.
+        stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
+        // Contadores y numeración de listas.
+        stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
+        // `:has()` y `:nth-child(… of …)`.
+        stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
+        // Textos recortados con puntos suspensivos y palabras largas que se parten.
+        stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.word-break.break-word.enabled", true);
+        preferencias.fonts_monospace = "Consolas".into();
         preferencias.session_history_max_length = PAGINAS_EN_MEMORIA;
         preferencias.network_enforce_tls_enabled = almacen.ajustes.solo_https;
         if almacen.ajustes.seguridad_reforzada {
@@ -131,6 +169,7 @@ impl App {
             preferencias.devtools_server_listen_address = "127.0.0.1:7000".into();
         }
 
+        video::preparar();
         let servo = ServoBuilder::default()
             .opts(opciones)
             .preferences(preferencias)
@@ -141,8 +180,15 @@ impl App {
             permitir_herramientas: Cell::new(herramientas),
         }));
 
+        let contenidos = Rc::new(UserContentManager::new(&servo));
+        contenidos.add_script(Rc::new(UserScript::new(
+            include_str!("compat.js").into(),
+            None,
+        )));
+
         Nucleo {
             servo,
+            contenidos,
             solo_https: almacen.ajustes.solo_https,
             almacen,
             descargas: Vec::new(),
@@ -299,6 +345,8 @@ impl ApplicationHandler<Evento> for App {
                 for ventana in &mut self.ventanas {
                     ventana.suspender_inactivas(nucleo);
                     ventana.ajustar_ritmo();
+                    #[cfg(feature = "pruebas")]
+                    ventana.consultar();
                 }
                 nucleo.almacen.guardar();
             }

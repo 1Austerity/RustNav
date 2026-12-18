@@ -14,7 +14,7 @@ use servo::{
     InputEvent, JSValue, LoadStatus, MouseButton as BotonServo, MouseButtonAction, PrefValue,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, OffscreenRenderingContext,
     RenderingContext, Servo, StorageType, Theme, TouchEvent, TouchEventType, TouchId,
-    TouchPointerType, WebViewBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+    TouchPointerType, UserContentManager, WebViewBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
 };
 use url::Url;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -51,6 +51,8 @@ pub struct Nucleo {
     pub siguiente_id: u64,
     /// Valor de «solo HTTPS» que el motor tiene aplicado.
     pub solo_https: bool,
+    /// Lo que se ejecuta en cada página antes que sus propios scripts (`compat.js`).
+    pub contenidos: Rc<UserContentManager>,
 }
 
 impl Nucleo {
@@ -195,10 +197,12 @@ impl Ventana {
             avisos: RefCell::default(),
             ventana: ventana.clone(),
             lienzo,
+            contenidos: nucleo.contenidos.clone(),
             bloquear: Cell::new(nucleo.almacen.ajustes.bloquear_rastreadores),
             bloquear_emergentes: Cell::new(nucleo.almacen.ajustes.bloquear_emergentes),
             sin_escudo: RefCell::new(nucleo.almacen.ajustes.sitios_sin_escudo.clone()),
             gesto: Cell::new(None),
+            reproduciendo: std::cell::RefCell::default(),
         });
 
         Ok(Self {
@@ -304,6 +308,7 @@ impl Ventana {
         .url(url)
         .hidpi_scale_factor(Scale::new(self.ventana.scale_factor() as f32))
         .delegate(self.delegado.clone())
+        .user_content_manager(nucleo.contenidos.clone())
         .build();
         vista.set_page_zoom(self.pestanas[i].zoom);
         // Siempre claro: con el tema oscuro, el motor aclara el texto pero deja el
@@ -1029,7 +1034,19 @@ impl Ventana {
                 pestana.vista = None;
                 pestana.cargando = false;
                 pestana.pendientes.clear();
-                pestana.contenido = Contenido::Fallo(motivo);
+                // Un fallo suelto se arregla volviendo a cargar. Si se repite, se avisa.
+                let reciente = pestana
+                    .ultimo_fallo
+                    .replace(Instant::now())
+                    .is_some_and(|cuando| cuando.elapsed() < Duration::from_secs(60));
+                if reciente || pestana.contenido != Contenido::Web {
+                    pestana.contenido = Contenido::Fallo(motivo);
+                } else {
+                    self.crear_vista(nucleo, i);
+                    if i == self.activa {
+                        self.seleccionar(nucleo, i);
+                    }
+                }
             },
             Aviso::Notificacion(n) => {
                 self.estado.avisar(format!("{}: {}", n.title, n.body));
@@ -1108,12 +1125,35 @@ impl Ventana {
         }
     }
 
+    /// Ejecuta en la página el JavaScript del archivo RUSTNAV_JS y anota el resultado.
+    #[cfg(feature = "pruebas")]
+    pub fn consultar(&self) {
+        let Some(ruta) = std::env::var_os("RUSTNAV_JS") else {
+            return;
+        };
+        let (Some(vista), Ok(codigo)) =
+            (&self.pestana().vista, std::fs::read_to_string(&ruta))
+        else {
+            return;
+        };
+        let _ = std::fs::remove_file(&ruta);
+        vista.evaluate_javascript(codigo, |r| log::error!("JS> {r:?}"));
+    }
+
+    /// La pestaña tiene un vídeo o una canción en marcha.
+    fn reproduce(&self, pestana: &Pestana) -> bool {
+        pestana
+            .vista
+            .as_ref()
+            .is_some_and(|vista| self.delegado.reproduce(vista.id()))
+    }
+
     /// Las animaciones van más despacio cuando nadie usa la ventana.
     pub fn ajustar_ritmo(&self) {
         self.ritmo.fijar(ritmo::separacion(
             self.con_foco,
             self.ultimo_uso.elapsed(),
-            self.completa || self.completa_web,
+            self.completa || self.completa_web || self.reproduce(self.pestana()),
         ));
     }
 
@@ -1155,6 +1195,13 @@ impl Ventana {
         let limite = Duration::from_secs(minutos * 60);
         let _ = self.lienzo_ventana.make_current();
         for (i, pestana) in self.pestanas.iter_mut().enumerate() {
+            let suena = pestana
+                .vista
+                .as_ref()
+                .is_some_and(|vista| self.delegado.reproduce(vista.id()));
+            if suena {
+                pestana.ultima_vez = Instant::now();
+            }
             if i != self.activa
                 && pestana.vista.is_some()
                 && pestana.contenido == Contenido::Web

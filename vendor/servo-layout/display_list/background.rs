@@ -41,6 +41,12 @@ pub(crate) fn get_cyclic<T>(values: &[T], layer_index: usize) -> &T {
     &values[layer_index % values.len()]
 }
 
+/// Cambio local de Oxido: si la capa solo se ve a través del texto (`background-clip: text`).
+/// Esas las pinta `mask::paint_text_background`.
+pub(super) fn is_clipped_to_text(style: &ComputedValues, layer_index: usize) -> bool {
+    *get_cyclic(&style.get_background().background_clip.0, layer_index) == Clip::Text
+}
+
 pub(super) struct BackgroundPainter<'a> {
     pub style: &'a ComputedValues,
     pub positioning_area_override: Option<units::LayoutRect>,
@@ -107,7 +113,7 @@ impl<'a> BackgroundPainter<'a> {
             Clip::BorderBox => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::BorderArea | Clip::Text => unreachable!("Should be disabled behind a pref"),
+            Clip::BorderArea | Clip::Text => None,
         }
     }
 
@@ -178,7 +184,45 @@ pub(super) fn layout_layer(
     let positioning_area = painter.positioning_area(fragment_builder, builder, layer_index);
     let common =
         painter.common_properties(fragment_builder, builder, state, layer_index, painting_area);
+    let b = painter.style.get_background();
+    let tiling = layout_tiling(
+        painting_area,
+        positioning_area,
+        get_cyclic(&b.background_size.0, layer_index),
+        get_cyclic(&b.background_repeat.0, layer_index),
+        get_cyclic(&b.background_position_x.0, layer_index),
+        get_cyclic(&b.background_position_y.0, layer_index),
+        natural_sizes,
+    )?;
+    Some(BackgroundLayer {
+        common,
+        bounds: tiling.bounds,
+        tile_size: tiling.tile_size,
+        tile_spacing: tiling.tile_spacing,
+        repeat: tiling.repeat,
+        blend_mode: *get_cyclic(&b.background_blend_mode.0, layer_index),
+    })
+}
 
+/// Cambio local de Oxido: dónde caen las baldosas de una capa. Lo comparten los fondos,
+/// las máscaras y el texto relleno con el fondo.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tiling {
+    pub bounds: units::LayoutRect,
+    pub tile_size: units::LayoutSize,
+    pub tile_spacing: units::LayoutSize,
+    pub repeat: bool,
+}
+
+pub(super) fn layout_tiling(
+    painting_area: units::LayoutRect,
+    positioning_area: units::LayoutRect,
+    size: &Size,
+    &RepeatXY(repeat_x, repeat_y): &RepeatXY,
+    position_x: &LengthPercentage,
+    position_y: &LengthPercentage,
+    natural_sizes: NaturalSizes,
+) -> Option<Tiling> {
     // https://drafts.csswg.org/css-backgrounds/#background-size
     enum ContainOrCover {
         Contain,
@@ -204,8 +248,7 @@ pub(super) fn layout_layer(
         tile_size
     };
 
-    let b = painter.style.get_background();
-    let mut tile_size = match get_cyclic(&b.background_size.0, layer_index) {
+    let mut tile_size = match size {
         Size::Contain => size_contain_or_cover(ContainOrCover::Contain),
         Size::Cover => size_contain_or_cover(ContainOrCover::Cover),
         Size::ExplicitSize { width, height } => {
@@ -257,11 +300,10 @@ pub(super) fn layout_layer(
         return None;
     }
 
-    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&b.background_repeat.0, layer_index);
     let result_x = layout_1d(
         &mut tile_size.width,
         repeat_x,
-        get_cyclic(&b.background_position_x.0, layer_index),
+        position_x,
         painting_area.min.x - positioning_area.min.x,
         painting_area.size().width,
         positioning_area.size().width,
@@ -269,7 +311,7 @@ pub(super) fn layout_layer(
     let result_y = layout_1d(
         &mut tile_size.height,
         repeat_y,
-        get_cyclic(&b.background_position_y.0, layer_index),
+        position_y,
         painting_area.min.y - positioning_area.min.y,
         painting_area.size().height,
         positioning_area.size().height,
@@ -280,14 +322,11 @@ pub(super) fn layout_layer(
     );
     let tile_spacing = units::LayoutSize::new(result_x.tile_spacing, result_y.tile_spacing);
 
-    let blend_mode = *get_cyclic(&b.background_blend_mode.0, layer_index);
-    Some(BackgroundLayer {
-        common,
+    Some(Tiling {
         bounds,
         tile_size,
         tile_spacing,
         repeat: result_x.repeat || result_y.repeat,
-        blend_mode,
     })
 }
 

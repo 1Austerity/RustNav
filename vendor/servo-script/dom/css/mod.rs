@@ -6,6 +6,7 @@
 pub(crate) mod css;
 pub(crate) mod cssconditionrule;
 pub(crate) mod cssfontfacedescriptors;
+pub(crate) mod csscounterstylerule;
 pub(crate) mod cssfontfacerule;
 pub(crate) mod cssfontfeaturevaluesmap;
 pub(crate) mod cssfontfeaturevaluesrule;
@@ -25,6 +26,7 @@ pub(crate) mod cssstyledeclaration;
 pub(crate) mod cssstylerule;
 pub(crate) mod cssstylesheet;
 pub(crate) mod cssstylevalue;
+pub(crate) mod csscontainerrule;
 pub(crate) mod csssupportsrule;
 pub(crate) mod fontface;
 pub(crate) mod fontfaceset;

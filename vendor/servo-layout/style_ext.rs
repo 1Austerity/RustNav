@@ -6,6 +6,7 @@ use app_units::Au;
 use layout_api::{AxesOverflow, LayoutElementType, LayoutNode, LayoutNodeType};
 use malloc_size_of_derive::MallocSizeOf;
 use servo_config::pref;
+use style::values::specified::box_::Contain;
 use style::Zero;
 use style::color::AbsoluteColor;
 use style::computed_values::direction::T as Direction;
@@ -21,6 +22,7 @@ use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::properties::longhands::column_span::computed_value::T as ColumnSpan;
 use style::servo::selector_parser::PseudoElement;
 use style::values::CSSFloat;
+use style::values::computed::ContainerType;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
@@ -359,6 +361,10 @@ pub(crate) trait ComputedValuesExt {
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
+    /// Cambio local de Oxido: el ancho no depende del contenido, por `container-type`.
+    fn contains_inline_size(&self) -> bool;
+    /// Cambio local de Oxido: el alto tampoco depende del contenido.
+    fn contains_block_size(&self) -> bool;
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_containing_block_for_absolute_descendants(
         &self,
@@ -648,6 +654,16 @@ impl ComputedValuesExt for ComputedValues {
 
         let mut overflow = AxesOverflow::from(self);
 
+        // Cambio local de Oxido: la contención de pintado recorta lo que se sale.
+        if self.get_box().get_contain().contains(Contain::PAINT) {
+            if overflow.x == Overflow::Visible {
+                overflow.x = Overflow::Clip;
+            }
+            if overflow.y == Overflow::Visible {
+                overflow.y = Overflow::Clip;
+            }
+        }
+
         // From <https://www.w3.org/TR/css-overflow-4/#overflow-control>:
         // "On replaced elements, the used values of all computed values other than visible is clip."
         if fragment_flags.contains(FragmentFlags::IS_REPLACED) {
@@ -730,6 +746,7 @@ impl ComputedValuesExt for ComputedValues {
             !effects.filter.0.is_empty() ||
             !effects.clip.is_auto() ||
             self.get_svg().clip_path != ClipPath::None ||
+            self.has_mask_image() ||
             self.get_box().isolation == ComputedIsolation::Isolate ||
             effects.mix_blend_mode != ComputedMixBlendMode::Normal
         {
@@ -768,8 +785,25 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
-        // TODO: We need to handle CSS Contain here.
-        false
+        // Cambio local de Oxido: <https://drafts.csswg.org/css-contain/#containment-types>
+        self.get_box()
+            .get_contain()
+            .intersects(Contain::LAYOUT | Contain::PAINT) ||
+            self.contains_inline_size()
+    }
+
+    fn contains_inline_size(&self) -> bool {
+        self.get_box()
+            .get_container_type()
+            .is_size_container_type() ||
+            self.get_box().get_contain().contains(Contain::INLINE_SIZE)
+    }
+
+    fn contains_block_size(&self) -> bool {
+        self.get_box()
+            .get_container_type()
+            .intersects(ContainerType::SIZE) ||
+            self.get_box().get_contain().contains(Contain::BLOCK_SIZE)
     }
 
     /// Whether or not the `overflow` value of this style establishes a scroll container.
@@ -796,6 +830,16 @@ impl ComputedValuesExt for ComputedValues {
         let will_change_bits = self.get_will_change().bits;
         if will_change_bits
             .intersects(WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL | WillChangeBits::OPACITY)
+        {
+            return true;
+        }
+
+        // Cambio local de Oxido: ver `establishes_containing_block_for_all_descendants`.
+        if self
+            .get_box()
+            .get_contain()
+            .intersects(Contain::LAYOUT | Contain::PAINT) &&
+            !self.is_inline_box(fragment_flags)
         {
             return true;
         }
@@ -882,6 +926,11 @@ impl ComputedValuesExt for ComputedValues {
         // > A computed value of other than `none` results in the creation of a stacking context.
         // Note `will-change: clip-path` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.
         if self.get_svg().clip_path != ClipPath::None {
+            return true;
+        }
+
+        // Cambio local de Oxido: lo mismo con `mask-image`.
+        if self.has_mask_image() {
             return true;
         }
 
@@ -1003,8 +1052,12 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
-        // TODO: We need to handle CSS Contain here.
-        false
+        // Cambio local de Oxido: la contención de disposición y de pintado encierra a todos los
+        // descendientes.
+        self.get_box()
+            .get_contain()
+            .intersects(Contain::LAYOUT | Contain::PAINT) &&
+            !self.is_inline_box(fragment_flags)
     }
 
     /// Return true if this style indicates that a box should be in the top layer.

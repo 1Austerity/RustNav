@@ -23,7 +23,7 @@ use style::servo::selector_parser::PseudoElement;
 use style::values::computed::{AlignmentBaseline, BaselineShift};
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::specified::align::AlignFlags;
-use style::values::specified::length::compute_unitless_value_as_servo_character_width;
+use style::values::computed::Length;
 use style::values::specified::{Display, TextAlignKeyword};
 
 use crate::cell::ArcRefCell;
@@ -34,7 +34,7 @@ use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::flow::float::{Clear, FloatBox, FloatSide, PlacementAmongFloats, SequentialLayoutState};
 use crate::flow::inline::text_run::get_font_for_first_font_for_style;
-use crate::flow::inline::{InlineContainerStateFlags, line_height};
+use crate::flow::inline::{InlineContainerStateFlags, ellipsis, line_height};
 use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
@@ -56,6 +56,7 @@ use crate::sizing::{
 use crate::style_ext::{
     AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
 };
+mod columns;
 mod construct;
 pub mod float;
 pub mod inline;
@@ -398,6 +399,13 @@ impl OutsideMarker {
         }
         .unwrap_or_default();
 
+        // Cambio local de Oxido: la separación entre la viñeta y el texto.
+        let gap = LayoutStyle::Default(style)
+            .padding_border_margin(containing_block)
+            .margin
+            .inline_end
+            .auto_is(Au::zero);
+
         // Position the marker beyond the inline start of the border box list item. This needs to
         // take into account the border and padding of the item.
         //
@@ -412,6 +420,7 @@ impl OutsideMarker {
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 inline: -max_inline_size -
+                    gap -
                     (pbm_of_list_item.border.inline_start +
                         pbm_of_list_item.padding.inline_start),
                 block: Zero::zero(),
@@ -487,6 +496,20 @@ impl BlockFormattingContext {
         lazy_block_size: &LazySize,
         base: Option<&LayoutBoxBase>,
     ) -> IndependentFormattingContextLayoutResult {
+        // Cambio local de Oxido: contenido en varias columnas.
+        let in_columns = base.and_then(|base| {
+            columns::layout(
+                &self.contents,
+                layout_context,
+                positioning_context,
+                containing_block,
+                &base.style,
+            )
+        });
+        if let Some(result) = in_columns {
+            return result;
+        }
+
         let mut sequential_layout_state =
             if self.contains_floats || !layout_context.allow_parallel_layout {
                 Some(SequentialLayoutState::new(containing_block.inline_size()))
@@ -524,13 +547,29 @@ impl BlockFormattingContext {
             sequential_layout_state.calculate_clearance(Clear::Both, &CollapsedMargin::zero())
         });
 
-        let content_block_size = flow_layout.content_block_size +
+        let mut content_block_size = flow_layout.content_block_size +
             flow_layout.collapsible_margins_in_children.end.solve() +
             clearance.unwrap_or_default();
+
+        // Cambio local de Oxido: `-webkit-line-clamp`.
+        if let Some(style) = base.map(|base| &base.style) &&
+            let Some(max_lines) = ellipsis::line_clamp(style)
+        {
+            let FragmentChildren::Logical(fragments) = &flow_layout.fragments;
+            let fragments = fragments
+                .iter()
+                .map(|fragment| (&fragment.fragment, fragment.logical_rect.start_corner.block));
+            if let Some(clamped_size) =
+                ellipsis::clamp_lines(fragments, max_lines, style, layout_context)
+            {
+                content_block_size = clamped_size;
+            }
+        }
 
         let intrinsic_block_size = self
             .textarea_size
             .as_ref()
+            .filter(|textarea_size| textarea_size.rows > 0)
             .and_then(|textarea_size| {
                 // Use the "textarea effective height" as the intrinsic block size.
                 //
@@ -585,6 +624,15 @@ impl BlockFormattingContext {
             );
             if align_offset.is_zero() {
                 return;
+            }
+            // Cambio local de Oxido: la línea base se mueve con el contenido.
+            for baseline in [
+                &mut flow_layout.baselines.first,
+                &mut flow_layout.baselines.last,
+            ] {
+                if let Some(baseline) = baseline {
+                    *baseline += align_offset;
+                }
             }
 
             // Create an `AnonymousFragment` that contains the fragments of the contents,
@@ -722,10 +770,27 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
             // scrollbar size into consideration (but we don't have a scrollbar yet!)
             //
             // <https://html.spec.whatwg.org/multipage/#textarea-effective-width>
-            let effective_width = compute_unitless_value_as_servo_character_width(
-                textarea_size.columns as f32,
-                constraint_space.style.get_font().font_size.computed_size(),
-            );
+            // Cambio local de Oxido: ancho de la letra `monospace` por defecto y hueco de la
+            // barra, que es lo que mide en los demás navegadores.
+            let font_size = constraint_space.style.get_font().font_size.computed_size();
+            let effective_width = if textarea_size.rows > 0 {
+                font_size.px() * 0.55 * textarea_size.columns as f32 + 15.
+            } else {
+                let (average, maximum) = get_font_for_first_font_for_style(
+                    &constraint_space.style,
+                    &layout_context.font_context,
+                )
+                .map(|font| {
+                    let metrics = font.metrics();
+                    (metrics.average_advance.to_f32_px(), metrics.max_advance.to_f32_px())
+                })
+                .filter(|(average, _)| *average > 0.)
+                .unwrap_or((font_size.px() * 0.5, 0.));
+                (average * textarea_size.columns.saturating_sub(1) as f32 +
+                    maximum.round().max(average))
+                .ceil()
+            };
+            let effective_width = Length::new(effective_width);
             return InlineContentSizesResult {
                 sizes: Au::from(effective_width).into(),
                 depends_on_block_constraints: false,
@@ -1901,9 +1966,24 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         })
     };
     let justify_self = resolve_justify_self(style, containing_block.style, has_inline_parent);
+    // Cambio local de Oxido: con `aspect-ratio` y una altura conocida, el ancho automático sale
+    // de la proporción en vez de ocupar todo el espacio.
+    // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-automatic>
+    let ratio_dependent_inline_size = match (preferred_aspect_ratio, tentative_block_size) {
+        (Some(ratio), SizeConstraint::Definite(block_size))
+            if !content_box_sizes.block.preferred.is_initial() &&
+                justify_self == AlignFlags::NORMAL =>
+        {
+            Some(ratio.compute_dependent_size(LogicalAxis::Inline, block_size))
+        },
+        _ => None,
+    };
     let inline_size = content_box_sizes.inline.resolve(
         LogicalAxis::Inline,
-        automatic_inline_size(justify_self, context),
+        ratio_dependent_inline_size.map_or_else(
+            || automatic_inline_size(justify_self, context),
+            Size::Numeric,
+        ),
         Au::zero,
         inline_stretch_size,
         get_inline_content_sizes,

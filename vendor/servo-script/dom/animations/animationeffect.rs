@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use cssparser::Parser;
+use js::context::JSContext;
 use dom_struct::dom_struct;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
@@ -13,15 +14,19 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, Fallible};
 use script_bindings::num::Finite;
 use script_bindings::reflector::Reflector;
-use script_bindings::root::Dom;
+use script_bindings::root::{Dom, DomRoot};
 use script_bindings::str::DOMString;
 use style::parser::Parse;
 use style::stylesheets::CssRuleType;
-use style::values::generics::easing::TimingKeyword;
+use style::values::computed::TimingFunction as ComputedTimingFunction;
+use style::values::generics::easing::{BeforeFlag, TimingKeyword};
 use style::values::specified::TimingFunction;
 use style_traits::{ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
+use crate::dom::animation::Animation;
+use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::document::Document;
 use crate::dom::Window;
 use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
 
@@ -34,6 +39,36 @@ pub(crate) struct AnimationEffect {
     window: Dom<Window>,
 
     specified_timing_properties: DomRefCell<SpecifiedTimingProperties>,
+
+    /// Cambio local de Oxido: la animación que usa este efecto.
+    animation: MutNullableDom<Animation>,
+}
+
+/// Cambio local de Oxido: lee una función de ritmo, como `ease-out`.
+pub(crate) fn parse_easing(document: &Document, easing: &str) -> Option<TimingFunction> {
+    let mut parser = Parser::new(easing);
+    let urlextradata = document.url().into_url().into();
+    let parser_context = parser_context_for_document(
+        document,
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &urlextradata,
+    );
+    parser
+        .parse_entirely(|parser| TimingFunction::parse(&parser_context, parser))
+        .ok()
+}
+
+/// El valor de una función de ritmo en un punto.
+pub(crate) fn apply_easing(
+    easing: &ComputedTimingFunction,
+    progress: f64,
+    before: bool,
+    duration_in_ms: f64,
+) -> f64 {
+    let flag = if before { BeforeFlag::Set } else { BeforeFlag::Unset };
+    let epsilon = 1. / (200. * (duration_in_ms / 1000.).max(0.001));
+    easing.calculate_output(progress, flag, epsilon)
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -77,17 +112,121 @@ impl AnimationEffect {
                 start_delay: Default::default(),
                 end_delay: Default::default(),
                 fill_mode: FillMode::None,
-                iteration_count: Default::default(),
+                iteration_count: 1.,
                 iteration_start: Default::default(),
                 iteration_duration: IterationDurationOrAuto::Auto,
                 playback_direction: PlaybackDirection::Normal,
                 easing_function: TimingFunction::Keyword(TimingKeyword::Linear),
             }),
+            animation: Default::default(),
         }
     }
 
     pub(crate) fn window(&self) -> &Window {
         &self.window
+    }
+
+    pub(crate) fn set_animation(&self, animation: Option<&Animation>) {
+        self.animation.set(animation);
+    }
+
+    pub(crate) fn animation(&self) -> Option<DomRoot<Animation>> {
+        self.animation.get()
+    }
+
+    pub(crate) fn duration(&self) -> f64 {
+        self.specified_timing_properties
+            .borrow()
+            .iteration_duration
+            .computed_value()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#active-duration>
+    fn active_duration(&self) -> f64 {
+        let duration = self.duration();
+        let iterations = self.specified_timing_properties.borrow().iteration_count;
+        if duration == 0. || iterations == 0. {
+            0.
+        } else {
+            duration * iterations
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#end-time>
+    pub(crate) fn end_time(&self) -> f64 {
+        let active = self.active_duration();
+        let timing = self.specified_timing_properties.borrow();
+        (*timing.start_delay + active + *timing.end_delay).max(0.)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#transformed-progress> y la vuelta por la
+    /// que va. `None` si en ese momento el efecto no se aplica.
+    pub(crate) fn progress(
+        &self,
+        local_time: Option<f64>,
+        playback_rate: f64,
+    ) -> Option<(f64, f64)> {
+        let local = local_time?;
+        let active_duration = self.active_duration();
+        let end = self.end_time();
+        let duration = self.duration();
+        let timing = self.specified_timing_properties.borrow();
+        let delay = *timing.start_delay;
+        let before_active = delay.min(end).max(0.);
+        let active_after = (delay + active_duration).min(end).max(0.);
+        let before = local < before_active || (playback_rate < 0. && local == before_active);
+        let after =
+            !before && (local > active_after || (playback_rate >= 0. && local == active_after));
+
+        let active_time = if before {
+            if !matches!(timing.fill_mode, FillMode::Backwards | FillMode::Both) {
+                return None;
+            }
+            (local - delay).max(0.)
+        } else if after {
+            if !matches!(timing.fill_mode, FillMode::Forwards | FillMode::Both) {
+                return None;
+            }
+            (local - delay).min(active_duration).max(0.)
+        } else {
+            local - delay
+        };
+
+        let iterations = timing.iteration_count;
+        let overall = *timing.iteration_start +
+            if duration == 0. {
+                if before { 0. } else { iterations }
+            } else {
+                active_time / duration
+            };
+        let mut simple = if overall.is_infinite() {
+            *timing.iteration_start % 1.
+        } else {
+            overall % 1.
+        };
+        if simple == 0. && !before && active_time == active_duration && iterations != 0. {
+            simple = 1.;
+        }
+        let iteration = if after && iterations.is_infinite() {
+            f64::INFINITY
+        } else if simple == 1. {
+            overall.floor() - 1.
+        } else {
+            overall.floor()
+        };
+        let reversed = match timing.playback_direction {
+            PlaybackDirection::Normal => false,
+            PlaybackDirection::Reverse => true,
+            PlaybackDirection::Alternate => iteration % 2. == 1.,
+            PlaybackDirection::Alternate_reverse => iteration % 2. != 1.,
+        };
+        let directed = if reversed { 1. - simple } else { simple };
+        let easing = timing.easing_function.to_computed_value_without_context();
+        let before_flag = (before && !reversed) || (after && reversed);
+        Some((
+            apply_easing(&easing, directed, before_flag, duration),
+            iteration,
+        ))
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
@@ -151,19 +290,7 @@ impl AnimationEffect {
             .easing
             .as_ref()
             .map(|easing| {
-                let easing = easing.str();
-                let mut parser = Parser::new(&easing);
-
-                // None of these values should matter
-                let document = self.window.Document();
-                let urlextradata = document.url().into_url().into();
-                let parser_context = parser_context_for_document(
-                    &document,
-                    CssRuleType::Style,
-                    ParsingMode::DEFAULT,
-                    &urlextradata,
-                );
-                TimingFunction::parse(&parser_context, &mut parser).map_err(|_| ())
+                parse_easing(&self.window.Document(), &easing.str()).ok_or(())
             })
             .transpose()
         else {
@@ -240,6 +367,11 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-getcomputedtiming>
     fn GetComputedTiming(&self) -> ComputedEffectTiming {
         // > Returns the calculated timing properties for this animation effect.
+        let end_time = self.end_time();
+        let active_duration = self.active_duration();
+        let local_time = self.animation.get().and_then(|animation| animation.current_time());
+        let rate = self.animation.get().map_or(1., |animation| animation.playback_rate());
+        let progress = self.progress(local_time, rate);
         let specified_timing_properties = self.specified_timing_properties.borrow();
 
         // > while getTiming() can return the string auto, getComputedTiming() must return a number
@@ -274,20 +406,23 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                 iterationStart: specified_timing_properties.iteration_start,
                 iterations: specified_timing_properties.iteration_count,
             },
-            // FIXME: These are just placeholder values
-            endTime: None,
-            activeDuration: None,
-            localTime: None,
-            progress: None,
-            currentIteration: None,
+            endTime: Some(end_time),
+            activeDuration: Some(active_duration),
+            localTime: Some(local_time.and_then(Finite::new)),
+            progress: Some(progress.and_then(|(progress, _)| Finite::new(progress))),
+            currentIteration: Some(progress.map(|(_, iteration)| iteration)),
         }
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-updatetiming>
-    fn UpdateTiming(&self, timing: &OptionalEffectTiming) -> Fallible<()> {
+    fn UpdateTiming(&self, cx: &mut JSContext, timing: &OptionalEffectTiming) -> Fallible<()> {
         // > Updates the specified timing properties of this animation effect by performing the procedure
         // > to update the timing properties of an animation effect passing the timing parameter as input.
-        self.update_the_timing_properties(timing)
+        self.update_the_timing_properties(timing)?;
+        if let Some(animation) = self.animation() {
+            animation.changed(cx, false);
+        }
+        Ok(())
     }
 }
 

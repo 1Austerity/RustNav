@@ -41,6 +41,7 @@ use crate::dom::csp::CspReporting;
 use crate::dom::document::RefreshRedirectDue;
 use crate::dom::eventsource::EventSourceTimeoutCallback;
 use crate::dom::geolocation::geolocation::GeolocationTimeoutCallback;
+use crate::dom::window::idledeadline::IdleCallback;
 use crate::dom::globalscope::GlobalScope;
 #[cfg(feature = "testbinding")]
 use crate::dom::testbinding::TestBindingCallback;
@@ -77,6 +78,17 @@ type RunStepsActiveMap = FxHashMap<TimerKey, RunStepsDeadline>;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, JSTraceable, MallocSizeOf, Ord, PartialEq, PartialOrd)]
 pub(crate) struct OneshotTimerHandle(i32);
+
+impl OneshotTimerHandle {
+    /// Cambio local de Oxido: el número que ve la página con `requestIdleCallback`.
+    pub(crate) fn to_raw(self) -> u32 {
+        self.0 as u32
+    }
+
+    pub(crate) fn from_raw(handle: u32) -> Self {
+        Self(handle as i32)
+    }
+}
 
 #[derive(DenyPublicFields, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -210,6 +222,8 @@ pub(crate) enum OneshotTimerCallback {
     EventSourceTimeout(EventSourceTimeoutCallback),
     /// <https://www.w3.org/TR/geolocation/#dom-positionoptions-timeout>
     GeolocationTimeout(GeolocationTimeoutCallback),
+    /// Cambio local de Oxido: `requestIdleCallback`.
+    Idle(IdleCallback),
     #[cfg(feature = "testbinding")]
     TestBindingCallback(TestBindingCallback),
     RefreshRedirectDue(RefreshRedirectDue),
@@ -234,6 +248,7 @@ impl OneshotTimerCallback {
             OneshotTimerCallback::XhrTimeout(callback) => callback.invoke(cx),
             OneshotTimerCallback::EventSourceTimeout(callback) => callback.invoke(),
             OneshotTimerCallback::GeolocationTimeout(callback) => callback.invoke(),
+            OneshotTimerCallback::Idle(callback) => callback.invoke(cx, global),
             #[cfg(feature = "testbinding")]
             OneshotTimerCallback::TestBindingCallback(callback) => callback.invoke(cx),
             OneshotTimerCallback::RefreshRedirectDue(callback) => callback.invoke(cx, global),

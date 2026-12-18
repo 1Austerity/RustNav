@@ -31,7 +31,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::GenericBindings::CharacterDataBinding::CharacterData_Binding::CharacterDataMethods;
 use crate::dom::bindings::codegen::GenericBindings::HTMLOptGroupElementBinding::HTMLOptGroupElement_Binding::HTMLOptGroupElementMethods;
 use crate::dom::bindings::codegen::UnionTypes::{
-    HTMLElementOrLong, HTMLOptionElementOrHTMLOptGroupElement,
+    ElementOrText, HTMLElementOrLong, HTMLOptionElementOrHTMLOptGroupElement,
 };
 use crate::dom::bindings::error::ErrorResult;
 use crate::dom::bindings::inheritance::Castable;
@@ -52,6 +52,9 @@ use crate::dom::html::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
 use crate::dom::html::htmloptionscollection::HTMLOptionsCollection;
+use crate::dom::html::htmlslotelement::HTMLSlotElement;
+use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElementMethods;
+use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 use crate::dom::node::{ChildrenMutation, Node, NodeTraits,  UnbindContext};
 use crate::dom::nodelist::NodeList;
 use crate::dom::shadowroot::ShadowRoot;
@@ -64,26 +67,40 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 
 const DEFAULT_SELECT_SIZE: u32 = 0;
 
+// Cambio local de Oxido: medidas de los demás navegadores. Los valores de `appearance` marcan qué
+// piezas desaparecen con `appearance: none` (ver `adjust_for_redesigned_control` en stylo).
 const SELECT_BOX_STYLE: &str = "
     display: flex;
     align-items: center;
     height: 100%;
-    gap: 4px;
+    appearance: inherit;
 ";
 
-const TEXT_CONTAINER_STYLE: &str = "flex: 1;";
+const TEXT_CONTAINER_STYLE: &str = "
+    flex: 1;
+    min-width: 0;
+    min-height: 1lh;
+    overflow: clip;
+    padding: 1px 0 1px 4px;
+    appearance: menulist;
+";
+
+/// Las opciones de una lista abierta. A la derecha queda el hueco de la barra de desplazamiento.
+const LIST_STYLE: &str = "white-space: normal; padding-inline-end: 15px;";
+const HIDDEN_STYLE: &str = "display: none;";
+
+/// Todas las opciones, sin que se vean: el ancho de la lista es el de la más larga.
+const SIZER_STYLE: &str = "height: 0; overflow: hidden; visibility: hidden; white-space: pre;";
 
 const CHEVRON_CONTAINER_STYLE: &str = "
-    background-image: url('data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"180\" height=\"180\" viewBox=\"0 0 180 180\"> <path d=\"M10 50h160L90 130z\" style=\"fill:currentcolor\"/> </svg>');
-    background-size: 100%;
+    appearance: menulist-button;
+    flex: none;
+    background-image: url('data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><path d=\"M4 6l4 4 4-4\" fill=\"none\" stroke=\"currentcolor\" stroke-width=\"1.8\"/></svg>');
+    background-size: 14px 14px;
     background-repeat: no-repeat;
     background-position: center;
-
-    vertical-align: middle;
-    line-height: 1;
-    display: inline-block;
-    width: 0.75em;
-    height: 0.75em;
+    width: 16px;
+    height: 14px;
 ";
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -133,13 +150,22 @@ pub(crate) struct HTMLSelectElement {
     user_validity: Cell<bool>,
     validity_state: MutNullableDom<ValidityState>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// Desde qué opción se extiende la selección con mayúsculas en una lista abierta.
+    selection_anchor: Cell<usize>,
 }
 
 /// Holds handles to all elements in the UA shadow tree
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
+    /// Lo que se ve de una lista desplegable.
+    select_box: Dom<Element>,
+    /// Lo que se ve de una lista abierta, con las propias opciones dentro.
+    list: Dom<Element>,
+    options: Dom<HTMLSlotElement>,
     selected_option: Dom<Text>,
+    /// Los textos de todas las opciones, para dar el ancho.
+    sizer: Dom<Text>,
 }
 
 impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
@@ -153,6 +179,18 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .AppendChild(cx, select_box.upcast::<Node>())
             .unwrap();
 
+        let list = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+        list.set_string_attribute(cx, &local_name!("style"), HIDDEN_STYLE.into());
+        shadow_root
+            .upcast::<Node>()
+            .AppendChild(cx, list.upcast::<Node>())
+            .unwrap();
+        let options = self.create_element_in_ua_shadowroot(cx, local_name!("slot"));
+        let options = DomRoot::downcast::<HTMLSlotElement>(options).unwrap();
+        list.upcast::<Node>()
+            .AppendChild(cx, options.upcast::<Node>())
+            .unwrap();
+
         let text_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
         text_container.set_string_attribute(cx, &local_name!("style"), TEXT_CONTAINER_STYLE.into());
         select_box
@@ -160,6 +198,19 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .AppendChild(cx, text_container.upcast::<Node>())
             .unwrap();
 
+        let sizer_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+        sizer_container.set_string_attribute(cx, &local_name!("style"), SIZER_STYLE.into());
+        text_container
+            .upcast::<Node>()
+            .AppendChild(cx, sizer_container.upcast::<Node>())
+            .unwrap();
+        let sizer = Text::new(cx, DOMString::new(), &document);
+        sizer_container
+            .upcast::<Node>()
+            .AppendChild(cx, sizer.upcast::<Node>())
+            .unwrap();
+
+        // El texto va el último porque la lista se apoya en su última línea.
         let text = Text::new(cx, DOMString::new(), &document);
         text_container
             .upcast::<Node>()
@@ -181,7 +232,11 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .shadow_tree
             .safe_borrow_mut(cx.no_gc())
             .insert(ShadowTree {
+                select_box: select_box.as_traced(),
+                list: list.as_traced(),
+                options: options.as_traced(),
                 selected_option: text.as_traced(),
+                sizer: sizer.as_traced(),
             });
     }
 
@@ -210,6 +265,7 @@ impl HTMLSelectElement {
             user_validity: Cell::new(false),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
+            selection_anchor: Default::default(),
         }
     }
 
@@ -441,8 +497,92 @@ impl HTMLSelectElement {
         }
     }
 
+    /// Cambio local de Oxido: si se ve como una lista abierta, en vez de desplegable.
+    fn is_list_box(&self) -> bool {
+        self.Multiple() || self.display_size() > 1
+    }
+
+    /// Cambio local de Oxido: una pulsación sobre una opción de una lista abierta.
+    fn select_in_list_box(&self, cx: &mut JSContext, event: &MouseEvent) {
+        let Some(target) = event
+            .upcast::<Event>()
+            .GetTarget()
+            .and_then(DomRoot::downcast::<Node>)
+        else {
+            return;
+        };
+        let Some(option) = target
+            .inclusive_ancestors(ShadowIncluding::No)
+            .find_map(DomRoot::downcast::<HTMLOptionElement>)
+        else {
+            return;
+        };
+        if option.is_option_disabled(cx.no_gc()) {
+            return;
+        }
+        let options: Vec<DomRoot<HTMLOptionElement>> = self
+            .list_of_options(cx.no_gc())
+            .map(|option| option.as_rooted())
+            .collect();
+        let Some(index) = options.iter().position(|other| *other == option) else {
+            return;
+        };
+        let anchor = self.selection_anchor.get();
+        let range = anchor.min(index)..=anchor.max(index);
+        let extends = self.Multiple() && event.ShiftKey();
+        let toggles = self.Multiple() && event.CtrlKey();
+        let mut changed = false;
+        for (i, other) in options.iter().enumerate() {
+            let selected = if extends {
+                range.contains(&i) && !other.is_option_disabled(cx.no_gc())
+            } else if toggles {
+                other.Selected() != (i == index)
+            } else {
+                i == index
+            };
+            if other.set_selectedness(cx.no_gc(), selected) {
+                other.set_dirtiness(true);
+                changed = true;
+            }
+        }
+        if !extends {
+            self.selection_anchor.set(index);
+        }
+        if changed {
+            self.update_shadow_tree(cx);
+            self.send_update_notifications();
+        }
+    }
+
     pub(crate) fn update_shadow_tree(&self, cx: &mut JSContext) {
+        let mut labels = String::new();
+        for option in self.list_of_options(cx.no_gc()) {
+            let label = option.displayed_label();
+            labels.push_str(&itertools::join(label.str().split_whitespace(), " "));
+            labels.push('\n');
+        }
+
+        let is_list = self.is_list_box();
+        let options = if is_list {
+            self.upcast::<Node>()
+                .children()
+                .filter_map(DomRoot::downcast::<Element>)
+                .map(ElementOrText::Element)
+                .collect()
+        } else {
+            vec![]
+        };
+
         let shadow_tree = self.shadow_tree(cx);
+        for (part, style) in [
+            (&shadow_tree.select_box, if is_list { HIDDEN_STYLE } else { SELECT_BOX_STYLE }),
+            (&shadow_tree.list, if is_list { LIST_STYLE } else { HIDDEN_STYLE }),
+        ] {
+            if *part.get_string_attribute(&local_name!("style")).str() != *style {
+                part.set_string_attribute(cx, &local_name!("style"), style.into());
+            }
+        }
+        shadow_tree.options.Assign(cx, options);
 
         let selected_options = self.selected_options(cx.no_gc());
         let selected_options_count = selected_options.len();
@@ -466,6 +606,11 @@ impl HTMLSelectElement {
             .selected_option
             .upcast::<CharacterData>()
             .SetData(cx, displayed_text.trim().into());
+
+        let sizer = shadow_tree.sizer.upcast::<CharacterData>();
+        if *sizer.Data().str() != *labels {
+            sizer.SetData(cx, labels.into());
+        }
     }
 
     pub(crate) fn selected_option<'b>(
@@ -958,7 +1103,9 @@ impl VirtualMethods for HTMLSelectElement {
         match *attr.local_name() {
             local_name!("multiple") => {
                 self.multiple_attribute_mutated(cx, mutation);
+                self.update_shadow_tree(cx);
             },
+            local_name!("size") => self.update_shadow_tree(cx),
             local_name!("required") => {
                 self.update_related_validity_states(cx);
 
@@ -1012,6 +1159,16 @@ impl VirtualMethods for HTMLSelectElement {
         self.update_shadow_tree(cx);
     }
 
+    fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
+        matches!(
+            attr.local_name(),
+            &local_name!("multiple") | &local_name!("size")
+        ) || self
+            .super_type()
+            .unwrap()
+            .attribute_affects_presentational_hints(attr)
+    }
+
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {
         match *local_name {
             local_name!("size") => AttrValue::from_u32(value.into(), DEFAULT_SELECT_SIZE),
@@ -1043,7 +1200,11 @@ impl VirtualMethods for HTMLSelectElement {
             mouse_event.button() == MouseButton::Primary &&
             *event.type_() == *"mousedown"
         {
-            self.show_menu(cx);
+            if self.is_list_box() {
+                self.select_in_list_box(cx, mouse_event);
+            } else {
+                self.show_menu(cx);
+            }
         }
     }
 }

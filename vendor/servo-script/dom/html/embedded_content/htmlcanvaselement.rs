@@ -127,7 +127,9 @@ impl HTMLCanvasElement {
 
     fn recreate_contexts_after_resize(&self) {
         if let Some(ref context) = *self.context_mode.borrow() {
-            context.resize()
+            context.resize();
+            // Cambio local de Oxido: cambiar el tamaño borra el lienzo y hay que enseñarlo así.
+            context.mark_as_dirty();
         }
     }
 
@@ -309,6 +311,9 @@ impl HTMLCanvasElement {
         self.set_rendering_context(cx.no_gc(), || {
             RenderingContext::WebGL(Dom::from_ref(&*context))
         });
+        // Cambio local de Oxido: hasta que la página dibuja, el lienzo se ve transparente (o
+        // negro si se pidió sin alfa). Sin presentarlo una vez, siempre salía un bloque negro.
+        self.mark_as_dirty();
         Some(context)
     }
 
@@ -337,6 +342,8 @@ impl HTMLCanvasElement {
         self.set_rendering_context(cx.no_gc(), || {
             RenderingContext::WebGL2(Dom::from_ref(&*context))
         });
+        // Cambio local de Oxido: igual que con WebGL 1.
+        self.mark_as_dirty();
         Some(context)
     }
 

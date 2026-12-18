@@ -148,6 +148,13 @@ impl IndependentFormattingContext {
         // current layout and not the set that was calculated during previous layouts.
         self.base.base_fragment_info = node_and_style_info.into();
 
+        // Cambio local de Oxido: una celda sigue siendo una celda al cambiar su contenido. Si no,
+        // dejaba de alinearse en vertical.
+        let is_table_cell = matches!(
+            &self.contents,
+            IndependentFormattingContextContents::Flow(flow) if flow.is_table_cell
+        );
+
         self.contents = Self::construct_contents(
             layout_context,
             node_and_style_info,
@@ -156,6 +163,9 @@ impl IndependentFormattingContext {
             contents,
             self.propagated_data,
         );
+        if let IndependentFormattingContextContents::Flow(flow) = &mut self.contents {
+            flow.is_table_cell = is_table_cell;
+        }
 
         self.base.clear_fragments_and_dirty_fragment_cache();
         *self.base.cached_inline_content_size.borrow_mut() = None;
@@ -218,6 +228,16 @@ impl IndependentFormattingContext {
                 non_replaced_contents
             },
             Contents::NonReplaced(non_replaced_contents) => non_replaced_contents,
+        };
+
+        // Cambio local de Oxido: un campo de texto es siempre una caja normal por dentro, aunque la
+        // página le ponga `display: flex`.
+        let display_inside = if node_and_style_info.node.textarea_size().is_some() {
+            DisplayInside::FlowRoot {
+                is_list_item: false,
+            }
+        } else {
+            display_inside
         };
 
         match display_inside {
@@ -387,7 +407,8 @@ impl IndependentFormattingContext {
             containing_block,
             auto_minimum,
             auto_block_size_stretches_to_containing_block,
-            self.is_replaced(),
+            // Cambio local de Oxido: los campos con ancho en porcentaje también pueden encoger.
+            self.base.base_fragment_info.flags.is_compressible_replaced(),
             true, /* establishes_containing_block */
             skippable_for_block_percentage_quirk,
             |padding_border_sums| self.preferred_aspect_ratio(padding_border_sums),
@@ -552,7 +573,7 @@ impl IndependentFormattingContext {
             required = ?containing_block_for_children.size,
         );
         let mut child_positioning_context = PositioningContext::default();
-        let result = self.layout_without_caching(
+        let mut result = self.layout_without_caching(
             layout_context,
             &mut child_positioning_context,
             containing_block_for_children,
@@ -560,6 +581,10 @@ impl IndependentFormattingContext {
             preferred_aspect_ratio,
             lazy_block_size,
         );
+        // Cambio local de Oxido.
+        if self.base.style.contains_block_size() {
+            result.content_block_size = Au(0);
+        }
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
             &child_positioning_context,

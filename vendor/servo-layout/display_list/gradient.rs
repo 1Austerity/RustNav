@@ -32,6 +32,119 @@ pub(super) fn build(
     size: Size2D<f32, LayoutPixel>,
     builder: &mut super::DisplayListBuilder,
 ) -> WebRenderGradient {
+    let ResolvedGradient {
+        shape,
+        stops,
+        extend_mode,
+    } = resolve(style, gradient, size);
+    match shape {
+        GradientShape::Linear { start, end } => WebRenderGradient::Linear(
+            builder
+                .wr()
+                .create_gradient(start, end, stops, extend_mode),
+        ),
+        GradientShape::Radial { center, radii } => WebRenderGradient::Radial(
+            builder
+                .wr()
+                .create_radial_gradient(center, radii, stops, extend_mode),
+        ),
+        GradientShape::Conic { center, angle } => WebRenderGradient::Conic(
+            builder
+                .wr()
+                .create_conic_gradient(center, angle, stops, extend_mode),
+        ),
+    }
+}
+
+/// Cambio local de Oxido: la geometría y los colores de un degradado, sin pasar por
+/// WebRender. Las máscaras y `background-clip: text` evalúan el color punto a punto.
+pub(super) enum GradientShape {
+    Linear {
+        start: units::LayoutPoint,
+        end: units::LayoutPoint,
+    },
+    Radial {
+        center: units::LayoutPoint,
+        radii: units::LayoutSize,
+    },
+    Conic {
+        center: units::LayoutPoint,
+        angle: f32,
+    },
+}
+
+pub(super) struct ResolvedGradient {
+    pub shape: GradientShape,
+    pub stops: Vec<wr::GradientStop>,
+    pub extend_mode: ExtendMode,
+}
+
+impl ResolvedGradient {
+    /// El color, con el alfa premultiplicado, en un punto del recuadro del degradado.
+    pub(super) fn sample(&self, point: units::LayoutPoint) -> [f32; 4] {
+        let mut offset = match self.shape {
+            GradientShape::Linear { start, end } => {
+                let line = end - start;
+                let length = line.square_length();
+                if length > 0. {
+                    (point - start).dot(line) / length
+                } else {
+                    f32::INFINITY
+                }
+            },
+            GradientShape::Radial { center, radii } => {
+                if radii.width > 0. && radii.height > 0. {
+                    let vector = point - center;
+                    (vector.x / radii.width).hypot(vector.y / radii.height)
+                } else {
+                    f32::INFINITY
+                }
+            },
+            GradientShape::Conic { center, angle } => {
+                let vector = point - center;
+                ((vector.x.atan2(-vector.y) - angle) / std::f32::consts::TAU).rem_euclid(1.)
+            },
+        };
+
+        let premultiply = |color: wr::ColorF| {
+            [
+                color.r * color.a,
+                color.g * color.a,
+                color.b * color.a,
+                color.a,
+            ]
+        };
+        let (Some(first), Some(last)) = (self.stops.first(), self.stops.last()) else {
+            return [0.; 4];
+        };
+        if self.extend_mode == ExtendMode::Repeat {
+            let period = last.offset - first.offset;
+            if period > 0. && offset.is_finite() {
+                offset = first.offset + (offset - first.offset).rem_euclid(period);
+            }
+        }
+        if offset < first.offset {
+            return premultiply(first.color);
+        }
+        if offset >= last.offset {
+            return premultiply(last.color);
+        }
+        let next = self
+            .stops
+            .partition_point(|stop| stop.offset <= offset)
+            .clamp(1, self.stops.len() - 1);
+        let (start, end) = (&self.stops[next - 1], &self.stops[next]);
+        let progress = (offset - start.offset) / (end.offset - start.offset).max(f32::EPSILON);
+        let (start, end) = (premultiply(start.color), premultiply(end.color));
+        std::array::from_fn(|index| start[index] + (end[index] - start[index]) * progress)
+    }
+}
+
+pub(super) fn resolve(
+    style: &ComputedValues,
+    gradient: &Gradient,
+    size: Size2D<f32, LayoutPixel>,
+) -> ResolvedGradient {
     match gradient {
         Gradient::Linear {
             items,
@@ -46,7 +159,6 @@ pub(super) fn build(
             color_interpolation_method,
             *flags,
             size,
-            builder,
         ),
         Gradient::Radial {
             shape,
@@ -63,7 +175,6 @@ pub(super) fn build(
             color_interpolation_method,
             *flags,
             size,
-            builder,
         ),
         Gradient::Conic {
             angle,
@@ -79,21 +190,19 @@ pub(super) fn build(
             items,
             *flags,
             size,
-            builder,
         ),
     }
 }
 
 /// <https://drafts.csswg.org/css-images-3/#linear-gradients>
-pub(super) fn build_linear(
+fn build_linear(
     style: &ComputedValues,
     items: &[GradientItem<Color, LengthPercentage>],
     line_direction: &LineDirection,
     color_interpolation_method: &ColorInterpolationMethod,
     flags: GradientFlags,
     gradient_box: Size2D<f32, LayoutPixel>,
-    builder: &mut super::DisplayListBuilder,
-) -> WebRenderGradient {
+) -> ResolvedGradient {
     use style::values::specified::position::HorizontalPositionKeyword::*;
     use style::values::specified::position::VerticalPositionKeyword::*;
     use units::LayoutVector2D as Vec2;
@@ -181,17 +290,18 @@ pub(super) fn build_linear(
         gradient_items_to_color_stops(style, items, Au::from_f32_px(gradient_line_length));
     let stops = create_webrender_stops(&mut color_stops, color_interpolation_method, extend_mode);
 
-    WebRenderGradient::Linear(builder.wr().create_gradient(
-        start_point,
-        end_point,
+    ResolvedGradient {
+        shape: GradientShape::Linear {
+            start: start_point,
+            end: end_point,
+        },
         stops,
         extend_mode,
-    ))
+    }
 }
 
 /// <https://drafts.csswg.org/css-images-3/#radial-gradients>
-#[expect(clippy::too_many_arguments)]
-pub(super) fn build_radial(
+fn build_radial(
     style: &ComputedValues,
     items: &[GradientItem<Color, LengthPercentage>],
     shape: &EndingShape,
@@ -199,8 +309,7 @@ pub(super) fn build_radial(
     color_interpolation_method: &ColorInterpolationMethod,
     flags: GradientFlags,
     gradient_box: Size2D<f32, LayoutPixel>,
-    builder: &mut super::DisplayListBuilder,
-) -> WebRenderGradient {
+) -> ResolvedGradient {
     let center = units::LayoutPoint::new(
         center
             .horizontal
@@ -287,16 +396,14 @@ pub(super) fn build_radial(
         gradient_items_to_color_stops(style, items, Au::from_f32_px(gradient_line_length));
     let stops = create_webrender_stops(&mut color_stops, color_interpolation_method, extend_mode);
 
-    WebRenderGradient::Radial(builder.wr().create_radial_gradient(
-        center,
-        radii,
+    ResolvedGradient {
+        shape: GradientShape::Radial { center, radii },
         stops,
         extend_mode,
-    ))
+    }
 }
 
 /// <https://drafts.csswg.org/css-images-4/#conic-gradients>
-#[expect(clippy::too_many_arguments)]
 fn build_conic(
     style: &ComputedValues,
     angle: Angle,
@@ -305,8 +412,7 @@ fn build_conic(
     items: &[GradientItem<Color, AngleOrPercentage>],
     flags: GradientFlags,
     gradient_box: Size2D<f32, LayoutPixel>,
-    builder: &mut super::DisplayListBuilder<'_>,
-) -> WebRenderGradient {
+) -> ResolvedGradient {
     let center = units::LayoutPoint::new(
         center
             .horizontal
@@ -327,12 +433,14 @@ fn build_conic(
     let mut color_stops = conic_gradient_items_to_color_stops(style, items);
     let stops = create_webrender_stops(&mut color_stops, color_interpolation_method, extend_mode);
 
-    WebRenderGradient::Conic(builder.wr().create_conic_gradient(
-        center,
-        angle.radians(),
+    ResolvedGradient {
+        shape: GradientShape::Conic {
+            center,
+            angle: angle.radians(),
+        },
         stops,
         extend_mode,
-    ))
+    }
 }
 
 fn conic_gradient_items_to_color_stops(

@@ -80,6 +80,8 @@ pub(crate) struct WebGLShader {
     gl_type: u32,
     source: DomRefCell<TracedDOMString>,
     info_log: DomRefCell<TracedDOMString>,
+    /// Cambio local de Oxido: para `WEBGL_debug_shaders`.
+    translated_source: DomRefCell<TracedDOMString>,
     attached_counter: Cell<u32>,
     compilation_status: Cell<ShaderCompilationStatus>,
     droppable: DroppableWebGLShader,
@@ -95,6 +97,7 @@ impl WebGLShader {
             gl_type: shader_type,
             source: Default::default(),
             info_log: Default::default(),
+            translated_source: Default::default(),
             attached_counter: Cell::new(0),
             compilation_status: Cell::new(ShaderCompilationStatus::NotCompiled),
             droppable: DroppableWebGLShader {
@@ -252,6 +255,8 @@ impl WebGLShader {
             Ok(()) => {
                 let translated_source = validator.object_code();
                 debug!("Shader translated: {}", translated_source);
+                *self.translated_source.borrow_mut() =
+                    DOMString::from(translated_source.clone()).traced();
                 // NOTE: At this point we should be pretty sure that the compilation in the paint thread
                 // will succeed.
                 // It could be interesting to retrieve the info log from the paint thread though
@@ -262,6 +267,7 @@ impl WebGLShader {
             },
             Err(error) => {
                 self.compilation_status.set(ShaderCompilationStatus::Failed);
+                *self.translated_source.borrow_mut() = Default::default();
                 debug!("Shader {} compilation failed: {}", self.id(), error);
             },
         }
@@ -302,6 +308,11 @@ impl WebGLShader {
     /// glGetShaderInfoLog
     pub(crate) fn info_log(&self) -> DOMString {
         self.info_log.borrow().clone().root()
+    }
+
+    /// <https://www.khronos.org/registry/webgl/extensions/WEBGL_debug_shaders/>
+    pub(crate) fn translated_source(&self) -> DOMString {
+        self.translated_source.borrow().clone().root()
     }
 
     /// Get the shader source

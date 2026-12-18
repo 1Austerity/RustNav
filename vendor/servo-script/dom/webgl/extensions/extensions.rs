@@ -440,6 +440,7 @@ impl WebGLExtensions {
         self.register::<ext::webglcompressedtextureetc1::WEBGLCompressedTextureETC1>();
         self.register::<ext::webglcompressedtextures3tc::WEBGLCompressedTextureS3TC>();
         self.register::<ext::webgldebugrendererinfo::WEBGLDebugRendererInfo>();
+        self.register::<ext::webgldebugshaders::WEBGLDebugShaders>();
     }
 
     pub(crate) fn enable_element_index_uint(&self) {

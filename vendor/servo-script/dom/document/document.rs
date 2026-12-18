@@ -96,6 +96,7 @@ use url::{Host, Position};
 
 use crate::css::stylesheet_loader::StylesheetContextId;
 use crate::css::stylesheet_set::StylesheetSetRef;
+use crate::dom::animation::Animation;
 use crate::dom::animationtimeline::AnimationTimeline;
 use crate::dom::attr::Attr;
 use crate::dom::beforeunloadevent::BeforeUnloadEvent;
@@ -446,6 +447,23 @@ pub(crate) struct NavigationTiming {
     pub(crate) top_level_dom_complete: Cell<Option<CrossProcessInstant>>,
 }
 
+/// Cambio local de Oxido: un desplazamiento suave en marcha.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+pub(crate) struct SmoothScroll {
+    #[no_trace]
+    #[ignore_malloc_size_of = "Defined in webrender"]
+    pub(crate) scroll_id: webrender_api::ExternalScrollId,
+    pub(crate) element: Option<Dom<Element>>,
+    pub(crate) start: (f32, f32),
+    pub(crate) target: (f32, f32),
+    /// Dónde se dejó la última vez: si ya no está ahí, la ha movido el usuario.
+    pub(crate) last: (f32, f32),
+    #[ignore_malloc_size_of = "Instant"]
+    pub(crate) started_at: std::time::Instant,
+    pub(crate) seconds: f32,
+}
+
 /// <https://dom.spec.whatwg.org/#document>
 #[dom_struct]
 pub(crate) struct Document {
@@ -527,6 +545,8 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#list-of-animation-frame-callbacks>
     /// List of animation frame callbacks
     animation_frame_list: DomRefCell<VecDeque<(u32, Option<AnimationFrameCallback>)>>,
+    /// Cambio local de Oxido: los desplazamientos suaves que están en marcha.
+    smooth_scrolls: DomRefCell<Vec<SmoothScroll>>,
     /// Whether we're in the process of running animation callbacks.
     ///
     /// Tracking this is not necessary for correctness. Instead, it is an optimization to avoid
@@ -2020,7 +2040,46 @@ impl Document {
     /// Whether or not this `Document` has any active requestAnimationFrame callbacks
     /// registered.
     pub(crate) fn has_active_request_animation_frame_callbacks(&self) -> bool {
-        !self.animation_frame_list.borrow().is_empty()
+        !self.animation_frame_list.borrow().is_empty() || !self.smooth_scrolls.borrow().is_empty()
+    }
+
+    /// Cambio local de Oxido: empieza un desplazamiento suave, que avanza en cada fotograma.
+    pub(crate) fn start_smooth_scroll(&self, scroll: SmoothScroll) {
+        let was_animating = self.has_active_request_animation_frame_callbacks();
+        self.smooth_scrolls.borrow_mut().push(scroll);
+        if !was_animating {
+            self.window().send_to_constellation(
+                ScriptToConstellationMessage::ChangeRunningAnimationsState(
+                    AnimationState::AnimationCallbacksPresent,
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn abort_smooth_scroll(&self, scroll_id: webrender_api::ExternalScrollId) {
+        self.smooth_scrolls
+            .borrow_mut()
+            .retain(|scroll| scroll.scroll_id != scroll_id);
+    }
+
+    /// Cambio local de Oxido: avanza los desplazamientos suaves.
+    pub(crate) fn advance_smooth_scrolls(&self, cx: &mut JSContext) {
+        if self.smooth_scrolls.borrow().is_empty() {
+            return;
+        }
+        rooted_vec!(let mut scrolls <- self.smooth_scrolls.take().into_iter());
+        for scroll in scrolls.drain(..) {
+            if let Some(scroll) = self.window().advance_smooth_scroll(cx, scroll) {
+                let mut current = self.smooth_scrolls.borrow_mut();
+                // La página puede haber empezado otro entretanto.
+                if !current
+                    .iter()
+                    .any(|other| other.scroll_id == scroll.scroll_id)
+                {
+                    current.push(scroll);
+                }
+            }
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
@@ -2078,7 +2137,7 @@ impl Document {
         }
         self.running_animation_callbacks.set(false);
 
-        if self.animation_frame_list.borrow().is_empty() {
+        if !self.has_active_request_animation_frame_callbacks() {
             self.window().send_to_constellation(
                 ScriptToConstellationMessage::ChangeRunningAnimationsState(
                     AnimationState::AnimationCallbacksAbsent,
@@ -4447,6 +4506,7 @@ impl Document {
             asap_scripts_set: Default::default(),
             animation_frame_ident: Cell::new(0),
             animation_frame_list: DomRefCell::new(VecDeque::new()),
+            smooth_scrolls: Default::default(),
             running_animation_callbacks: Cell::new(false),
             loader: DomRefCell::new(doc_loader),
             current_parser: Default::default(),
@@ -4817,7 +4877,11 @@ impl Document {
             "domComplete" => self.navigation_timing().dom_complete.get(),
             "loadEventStart" => self.navigation_timing().load_event_start.get(),
             "loadEventEnd" => self.navigation_timing().load_event_end.get(),
-            "redirectStart" | "redirectEnd" | "secureConnectionStart" | "responseEnd" => self
+            // Cambio local de Oxido: estos faltaban y `performance.measure` fallaba con ellos.
+            "domLoading" => self.navigation_timing().dom_interactive.get(),
+            "fetchStart" | "domainLookupStart" | "domainLookupEnd" | "connectStart" |
+            "connectEnd" | "requestStart" | "responseStart" | "redirectStart" | "redirectEnd" |
+            "secureConnectionStart" | "responseEnd" => self
                 .resource_fetch_timing()
                 .as_ref()
                 .and_then(|resource_fetch_timing| match name {
@@ -4825,6 +4889,18 @@ impl Document {
                     "redirectEnd" => resource_fetch_timing.redirect_end,
                     "secureConnectionStart" => resource_fetch_timing.secure_connection_start,
                     "responseEnd" => resource_fetch_timing.response_end,
+                    "fetchStart" => resource_fetch_timing.fetch_start,
+                    "domainLookupStart" | "domainLookupEnd" => resource_fetch_timing
+                        .domain_lookup_start
+                        .or(resource_fetch_timing.fetch_start),
+                    "connectStart" => resource_fetch_timing
+                        .connect_start
+                        .or(resource_fetch_timing.fetch_start),
+                    "connectEnd" => resource_fetch_timing
+                        .connect_end
+                        .or(resource_fetch_timing.fetch_start),
+                    "requestStart" => resource_fetch_timing.request_start,
+                    "responseStart" => resource_fetch_timing.response_start,
                     _ => None,
                 }),
             _ => {
@@ -5365,6 +5441,7 @@ impl Document {
         self.animation_manager
             .update_for_new_timeline_value(&self.window, current_timeline_value);
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
+        self.animation_manager.tick_script_animations(&self.window, cx);
 
         // > 3. Perform a microtask checkpoint.
         self.window().perform_a_microtask_checkpoint(cx);
@@ -7656,6 +7733,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         )
     }
 
+    fn GetAnimations(&self) -> Vec<DomRoot<Animation>> {
+        self.animation_manager.script_animations()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-document-timeline>
     fn Timeline(&self) -> DomRoot<DocumentTimeline> {
         self.timeline.as_rooted()
     }

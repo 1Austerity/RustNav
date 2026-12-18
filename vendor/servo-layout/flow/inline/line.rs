@@ -459,7 +459,9 @@ impl LineItemLayout<'_, '_> {
                 block: if self.is_phantom_line {
                     Au::zero()
                 } else {
-                    inline_box_state.base.font_metrics.line_gap
+                    // Cambio local de Oxido: sin el hueco entre líneas, como en los demás navegadores.
+                    inline_box_state.base.font_metrics.ascent +
+                        inline_box_state.base.font_metrics.descent
                 },
             },
         };
@@ -520,7 +522,7 @@ impl LineItemLayout<'_, '_> {
         };
         let font_metrics = &inline_box_state.base.font_metrics;
         let style = &inline_box_state.base.style;
-        let line_gap = font_metrics.line_gap;
+        let line_gap = font_metrics.ascent + font_metrics.descent;
 
         // The baseline offset that we have in `Self::baseline_offset` is relative to the line
         // baseline, so we need to make it relative to the line block start.
@@ -578,7 +580,7 @@ impl LineItemLayout<'_, '_> {
         let content_rect = LogicalRect {
             start_corner,
             size: LogicalVec2 {
-                block: font_metrics.line_gap,
+                block: font_metrics.ascent + font_metrics.descent,
                 inline: inline_advance,
             },
         };
@@ -601,6 +603,7 @@ impl LineItemLayout<'_, '_> {
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
+                    truncation: Default::default(),
                 })),
                 content_rect,
             ));

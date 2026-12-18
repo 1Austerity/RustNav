@@ -11,12 +11,12 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use html5ever::{local_name, ns};
+use html5ever::{LocalName, local_name, ns};
 use js::context::NoGC;
 use style::color::ColorSpace;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::values::generics::svg::SVGPaintKind;
-use style::values::computed::SVGPaint;
+use style::values::computed::{SVGPaint, TransformBox};
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::inheritance::Castable;
@@ -34,7 +34,7 @@ const REFERENCIAS_MAXIMAS: usize = 256;
 
 /// Propiedades heredadas que siempre salen del estilo calculado: el motor ya
 /// incorpora en él los atributos equivalentes.
-const HEREDADAS: [(&str, LonghandId); 18] = [
+const HEREDADAS: [(&str, LonghandId); 21] = [
     ("color", LonghandId::Color),
     ("fill", LonghandId::Fill),
     ("fill-opacity", LonghandId::FillOpacity),
@@ -53,10 +53,10 @@ const HEREDADAS: [(&str, LonghandId); 18] = [
     ("font-family", LonghandId::FontFamily),
     ("font-size", LonghandId::FontSize),
     ("font-weight", LonghandId::FontWeight),
+    ("font-style", LonghandId::FontStyle),
+    ("letter-spacing", LonghandId::LetterSpacing),
+    ("word-spacing", LonghandId::WordSpacing),
 ];
-/// Las últimas (desde `clip-rule`) no reciben del motor el valor del atributo:
-/// el atributo solo se sustituye si la hoja de estilos dice otra cosa.
-const PRIMERA_SIN_ATRIBUTO: usize = 13;
 
 type Valores = [String; HEREDADAS.len()];
 
@@ -104,6 +104,10 @@ fn calcular(estilo: &ComputedValues) -> Valores {
         LonghandId::Color => color_css(estilo.get_inherited_text().color),
         LonghandId::Fill => pintura(estilo, propiedad, &svg.fill),
         LonghandId::Stroke => pintura(estilo, propiedad, &svg.stroke),
+        LonghandId::LetterSpacing | LonghandId::WordSpacing => {
+            let valor = texto_de(estilo, propiedad);
+            if valor == "normal" { "0".to_owned() } else { valor }
+        },
         _ => texto_de(estilo, propiedad),
     })
 }
@@ -154,6 +158,9 @@ struct Serializador<'a> {
     no_gc: &'a NoGC,
     /// Centro del `viewBox`, para `transform-origin: center`.
     caja: (f32, f32, f32, f32),
+    /// Lo que ocupa el dibujo en la página, si ya se sabe.
+    medida: Option<(f32, f32)>,
+    recortes: usize,
     salida: String,
     escritos: HashSet<String>,
     pedidos: Vec<String>,
@@ -179,18 +186,64 @@ impl Serializador<'_> {
         }
     }
 
-    fn transformacion(&self, estilo: &ComputedValues) -> Option<String> {
+    /// Lo que ocupa el propio elemento (`transform-box: fill-box`).
+    fn caja_propia(elemento: &Element) -> Option<(f32, f32, f32, f32)> {
+        let numero = |nombre: &str| {
+            elemento
+                .get_string_attribute(&LocalName::from(nombre))
+                .str()
+                .trim()
+                .trim_end_matches("px")
+                .parse::<f32>()
+                .ok()
+        };
+        let o = |nombre: &str| numero(nombre).unwrap_or(0.);
+        let nombre: &str = elemento.local_name();
+        match nombre {
+            "rect" | "image" | "use" => Some((o("x"), o("y"), numero("width")?, numero("height")?)),
+            "circle" => {
+                let r = numero("r")?;
+                Some((o("cx") - r, o("cy") - r, r * 2., r * 2.))
+            },
+            "ellipse" => {
+                let (rx, ry) = (numero("rx")?, numero("ry")?);
+                Some((o("cx") - rx, o("cy") - ry, rx * 2., ry * 2.))
+            },
+            "line" => {
+                let (x1, y1, x2, y2) = (o("x1"), o("y1"), o("x2"), o("y2"));
+                Some((x1.min(x2), y1.min(y2), (x1 - x2).abs(), (y1 - y2).abs()))
+            },
+            "path" => {
+                let trazo = elemento.get_string_attribute(&local_name!("d"));
+                let trazo = kurbo::BezPath::from_svg(&trazo.str()).ok()?;
+                let caja = kurbo::Shape::bounding_box(&trazo);
+                Some((
+                    caja.x0 as f32,
+                    caja.y0 as f32,
+                    caja.width() as f32,
+                    caja.height() as f32,
+                ))
+            },
+            _ => None,
+        }
+    }
+
+    fn transformacion(&self, elemento: &Element, estilo: &ComputedValues) -> Option<String> {
         let caja = estilo.get_box();
         if caja.transform.0.is_empty() {
             return None;
         }
         let (m, _) = caja.transform.to_transform_3d_matrix(None).ok()?;
         let origen = &caja.transform_origin;
-        let (x, y, ancho, alto) = self.caja;
+        let propia = match estilo.get_box().transform_box {
+            TransformBox::ViewBox => None,
+            _ => Self::caja_propia(elemento),
+        };
+        let (x, y, ancho, alto) = propia.unwrap_or(self.caja);
         let punto = |valor: &style::values::computed::LengthPercentage, inicio: f32, total: f32| {
             let base = style::values::computed::Length::new(total);
             let desplazamiento = valor.resolve(base).px();
-            if valor.has_percentage() {
+            if propia.is_some() || valor.has_percentage() {
                 inicio + desplazamiento
             } else {
                 desplazamiento
@@ -212,6 +265,24 @@ impl Serializador<'_> {
         ))
     }
 
+    /// Escribe el recorte y devuelve su identificador.
+    fn recorte_con_trazado(&mut self, valor: &str) -> Option<String> {
+        let dentro = valor.trim().strip_prefix("path(")?;
+        let regla = if dentro.trim_start().starts_with("evenodd") {
+            "evenodd"
+        } else {
+            "nonzero"
+        };
+        let inicio = dentro.find('"')? + 1;
+        let trazado = &dentro[inicio..inicio + dentro[inicio..].find('"')?];
+        self.recortes += 1;
+        let id = format!("rustnav-recorte-{}", self.recortes);
+        let _ = write!(self.salida, "<clipPath id=\"{id}\"><path clip-rule=\"{regla}\" d=\"");
+        escapar(&mut self.salida, trazado);
+        self.salida.push_str("\"/></clipPath>");
+        Some(id)
+    }
+
     /// `padre` son los valores heredados ya escritos. `None` en la raíz.
     fn elemento(&mut self, elemento: &Element, padre: Option<&Valores>, nivel: usize) {
         let es_raiz = nivel == 0;
@@ -231,6 +302,11 @@ impl Serializador<'_> {
         let estilo = estilo.as_deref();
         let valores = estilo.map(calcular);
 
+        // `clip-path: path("…")` en CSS se escribe como un recorte normal del dibujo.
+        let recorte = estilo
+            .filter(|_| !es_raiz && !es_definicion(nombre))
+            .and_then(|estilo| self.recorte_con_trazado(&texto_de(estilo, LonghandId::ClipPath)));
+
         self.salida.push('<');
         self.salida.push_str(nombre);
         if es_raiz {
@@ -246,21 +322,12 @@ impl Serializador<'_> {
             for (i, (propiedad, _)) in HEREDADAS.iter().enumerate() {
                 let cambia = match padre {
                     Some(padre) => padre[i] != valores[i],
-                    None => {
-                        i < PRIMERA_SIN_ATRIBUTO ||
-                            !elemento
-                                .attrs()
-                                .borrow()
-                                .iter()
-                                .any(|atributo| &**atributo.name() == *propiedad)
-                    },
+                    None => true,
                 };
                 if cambia {
                     self.atributo(propiedad, &valores[i]);
                 }
-                if cambia || i < PRIMERA_SIN_ATRIBUTO {
-                    puestos.insert((*propiedad).to_owned());
-                }
+                puestos.insert((*propiedad).to_owned());
             }
             puestos.insert("opacity".to_owned());
             puestos.insert("display".to_owned());
@@ -271,7 +338,14 @@ impl Serializador<'_> {
                     puestos.insert(propiedad.to_owned());
                 }
                 // Sin `viewBox`, una unidad del dibujo es un píxel de la página.
-                if !elemento.has_attribute(&local_name!("viewBox")) {
+                if !elemento.has_attribute(&local_name!("viewBox")) &&
+                    let Some((ancho, alto)) = self.medida
+                {
+                    self.atributo("width", &ancho.to_string());
+                    self.atributo("height", &alto.to_string());
+                    puestos.insert("width".to_owned());
+                    puestos.insert("height".to_owned());
+                } else if !elemento.has_attribute(&local_name!("viewBox")) {
                     for (propiedad, id) in [
                         ("width", LonghandId::Width),
                         ("height", LonghandId::Height),
@@ -291,27 +365,55 @@ impl Serializador<'_> {
                 if estilo.get_box().display.is_none() && !es_definicion(nombre) {
                     self.atributo("display", "none");
                 }
-                if let Some(matriz) = self.transformacion(estilo) {
+                if let Some(recorte) = &recorte {
+                    self.salida.push_str(&format!(" clip-path=\"url(#{recorte})\""));
+                    puestos.insert("clip-path".to_owned());
+                }
+                // Lo que se ha puesto con CSS en vez de con atributos.
+                for (propiedad, id) in [
+                    ("clip-path", LonghandId::ClipPath),
+                    ("mask", LonghandId::MaskImage),
+                ] {
+                    if let Some(referencia) = texto_de(estilo, id)
+                        .starts_with("url(")
+                        .then(|| url_local(&texto_de(estilo, id)))
+                        .flatten()
+                    {
+                        self.atributo(propiedad, &referencia);
+                        puestos.insert(propiedad.to_owned());
+                    }
+                }
+                let filtro = texto_de(estilo, LonghandId::Filter);
+                if filtro != "none" && !filtro.contains("url(") {
+                    self.atributo("filter", &filtro);
+                    puestos.insert("filter".to_owned());
+                }
+                let mezcla = texto_de(estilo, LonghandId::MixBlendMode);
+                if mezcla != "normal" {
+                    self.atributo("style", &format!("mix-blend-mode:{mezcla}"));
+                }
+                if nombre == "mask" && texto_de(estilo, LonghandId::MaskType) == "alpha" {
+                    self.atributo("mask-type", "alpha");
+                    puestos.insert("mask-type".to_owned());
+                }
+                if matches!(nombre, "text" | "tspan") {
+                    let linea = texto_de(estilo, LonghandId::DominantBaseline);
+                    if linea != "auto" {
+                        self.atributo("dominant-baseline", &linea);
+                        puestos.insert("dominant-baseline".to_owned());
+                    }
+                }
+                if let Some(matriz) = self.transformacion(elemento, estilo) {
                     self.atributo("transform", &matriz);
                     puestos.insert("transform".to_owned());
                 }
             }
             if nombre == "stop" {
-                let svg = estilo.get_svg();
-                let en_estilo = elemento.has_attribute(&local_name!("style")) ||
-                    elemento.has_attribute(&local_name!("class"));
-                let opacidad = texto_de(estilo, LonghandId::StopOpacity);
-                let color = color_css(estilo.resolve_color(&svg.stop_color));
-                if color != "rgb(0,0,0)" ||
-                    (en_estilo && !elemento.has_attribute(&local_name!("stop-color")))
-                {
-                    self.atributo("stop-color", &color);
-                    puestos.insert("stop-color".to_owned());
-                }
-                if opacidad != "1" {
-                    self.atributo("stop-opacity", &opacidad);
-                    puestos.insert("stop-opacity".to_owned());
-                }
+                let color = color_css(estilo.resolve_color(&estilo.get_svg().stop_color));
+                self.atributo("stop-color", &color);
+                self.atributo("stop-opacity", &texto_de(estilo, LonghandId::StopOpacity));
+                puestos.insert("stop-color".to_owned());
+                puestos.insert("stop-opacity".to_owned());
             }
         }
 
@@ -432,10 +534,13 @@ pub(crate) fn serializar(
     no_gc: &NoGC,
     raiz: &Element,
     caja: Option<(f32, f32, f32, f32)>,
+    medida: Option<(f32, f32)>,
 ) -> String {
     let mut serializador = Serializador {
         no_gc,
         caja: caja.unwrap_or_default(),
+        medida,
+        recortes: 0,
         salida: String::with_capacity(1024),
         escritos: HashSet::new(),
         pedidos: Vec::new(),

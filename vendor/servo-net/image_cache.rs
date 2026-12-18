@@ -293,6 +293,9 @@ impl Encaje {
 
 /// Cambio local de Oxido: hasta este tamaño, un `<svg>` de la página se dibuja en el acto.
 const SVG_INMEDIATO: i32 = 160 * 160;
+/// Cambio local de Oxido: y hasta este otro si sustituye a uno que ya se está viendo.
+/// Prepararlo aparte dejaría un hueco: los fondos animados parpadeaban.
+const SVG_INMEDIATO_SI_SUSTITUYE: i32 = 2600 * 1600;
 
 /// Cambio local de Oxido: los `<svg>` de la propia página llegan ya como dirección `data:`
 /// terminada en `#svg-…` (ver svgsvgelement.rs). Pedirlos como si vinieran de la red
@@ -1159,11 +1162,17 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::Image(result.clone());
         }
 
+        let mut sustituye = false;
+        // Cambio local de Oxido: el dibujo nuevo se queda con la clave del que sustituye. Las
+        // claves llegan por lotes: al agotarse uno, el dibujo viejo ya estaba borrado y el nuevo
+        // esperaba, así que todo `<svg>` animado parpadeaba.
+        let mut clave_anterior = None;
         if let Some(svg_id) = svg_id &&
             let Some(old_mapped_image_id) =
                 self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
             old_mapped_image_id != image_id
         {
+            sustituye = true;
             store.vector_images.remove(&old_mapped_image_id);
             // Cambio local de Oxido: se borran todos los tamaños, y también de la gráfica.
             let anteriores = store
@@ -1173,6 +1182,16 @@ impl ImageCache for ImageCacheImpl {
                 .cloned()
                 .collect::<Vec<_>>();
             for (id, size) in anteriores {
+                if clave_anterior.is_none() &&
+                    let Some(clave) = store
+                        .rasterized_vector_images
+                        .get(&(id, size))
+                        .and_then(|tarea| tarea.result.as_ref()?.id)
+                {
+                    clave_anterior = Some(clave);
+                    store.rasterized_vector_images.remove(&(id, size));
+                    continue;
+                }
                 store.remove_rasterized_vector_image(&id, &size);
             }
             store
@@ -1199,7 +1218,17 @@ impl ImageCache for ImageCacheImpl {
                 .min(MAX_SVG_PIXMAP_DIMENSION);
             tiny_skia::IntSize::from_wh(width, height).or(natural_tinyskia_size)
         };
+        // Si al final no se usa, hay que soltarla para no dejar la imagen en la gráfica.
+        let soltar_clave = |store: &ImageCacheStore| {
+            if let Some(clave) = clave_anterior {
+                store.paint_api.update_images(
+                    store.webview_id.into(),
+                    vec![ImageUpdate::DeleteImage(clave)].into(),
+                );
+            }
+        };
         let Some(tinyskia_requested_size) = tinyskia_requested_size else {
+            soltar_clave(&store);
             debug!(
                 "Asked for requested size {:?} which has zero size, and natural size {:?} has zero dimension. Not returning image",
                 requested_size, natural_size
@@ -1208,6 +1237,7 @@ impl ImageCache for ImageCacheImpl {
         };
 
         if natural_tinyskia_size.is_none() {
+            soltar_clave(&store);
             debug!("SVG natural size has zero dimension. Not returning image");
             return RasterizationResult::InvalidSvgParameters;
         }
@@ -1216,6 +1246,7 @@ impl ImageCache for ImageCacheImpl {
             .svg_rasterization_task_store
             .is_or_set_being_rasterized(image_id, requested_size)
         {
+            soltar_clave(&store);
             return RasterizationResult::PendingRasterization;
         }
 
@@ -1223,7 +1254,9 @@ impl ImageCache for ImageCacheImpl {
             requested_size
                 .width
                 .checked_mul(requested_size.height)
-                .is_some_and(|area| area <= SVG_INMEDIATO);
+                .is_some_and(|area| {
+                    area <= SVG_INMEDIATO || (sustituye && area <= SVG_INMEDIATO_SI_SUSTITUYE)
+                });
         drop(store);
 
         let store = self.store.clone();
@@ -1294,8 +1327,43 @@ impl ImageCache for ImageCacheImpl {
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
 
             match resvg_result {
-                Ok(rasterized_image) => {
+                Ok(mut rasterized_image) => {
                     let mut store = store.lock();
+                    if let Some(clave) = clave_anterior {
+                        store
+                            .svg_rasterization_task_store
+                            .remove_being_rasterized(image_id, requested_size);
+                        // Mientras se dibujaba aparte han podido descartarlo.
+                        let descartado = store
+                            .key_cache
+                            .evicted_images
+                            .remove(&(image_id, requested_size)) ||
+                            !store
+                                .rasterized_vector_images
+                                .contains_key(&(image_id, requested_size));
+                        if descartado {
+                            store.paint_api.update_images(
+                                store.webview_id.into(),
+                                vec![ImageUpdate::DeleteImage(clave)].into(),
+                            );
+                            return;
+                        }
+                        let (descriptor, datos, _) =
+                            rasterized_image.webrender_image_descriptor_and_data_for_frame(0);
+                        store.paint_api.update_images(
+                            store.webview_id.into(),
+                            vec![ImageUpdate::UpdateImage(
+                                clave,
+                                descriptor,
+                                SerializableImageData::Raw(datos),
+                                None,
+                            )]
+                            .into(),
+                        );
+                        rasterized_image.id = Some(clave);
+                        store.complete_load_svg(rasterized_image, image_id, requested_size);
+                        return;
+                    }
                     store.load_image_with_keycache(PendingKey::Svg((
                         image_id,
                         rasterized_image,
@@ -1305,6 +1373,12 @@ impl ImageCache for ImageCacheImpl {
                 Err(_) => {
                     warn!("resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}");
                     let mut store = store.lock();
+                    if let Some(clave) = clave_anterior {
+                        store.paint_api.update_images(
+                            store.webview_id.into(),
+                            vec![ImageUpdate::DeleteImage(clave)].into(),
+                        );
+                    }
                     // Clean up data for this rasterization request.
                     store
                         .svg_rasterization_task_store

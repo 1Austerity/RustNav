@@ -13,7 +13,10 @@ use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::str::DOMString;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
-use style::properties::{PropertyDeclaration, longhands};
+use style::properties::{
+    PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands,
+    parse_one_declaration_into,
+};
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::generics::NonNegative;
 use style::values::specified;
@@ -42,6 +45,19 @@ use crate::dom::svg::svgpathelement::SVGPathElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
+
+/// Cambio local de Oxido: atributos de SVG que equivalen a una propiedad de CSS y que el
+/// motor no tenía en cuenta.
+const ATRIBUTOS_DE_ESTILO: [&str; 8] = [
+    "color",
+    "stop-color",
+    "stop-opacity",
+    "clip-rule",
+    "text-anchor",
+    "font-family",
+    "font-size",
+    "font-weight",
+];
 
 #[dom_struct]
 pub(crate) struct SVGElement {
@@ -133,7 +149,7 @@ impl VirtualMethods for SVGElement {
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
-        matches!(
+        ATRIBUTOS_DE_ESTILO.contains(&&**attr.local_name()) || matches!(
             attr.local_name(),
             &local_name!("fill") |
                 &local_name!("fill-opacity") |
@@ -405,6 +421,11 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             push,
         );
 
+        // Cambio local de Oxido: los que faltaban.
+        for nombre in ATRIBUTOS_DE_ESTILO {
+            self.atributo_generico(&parser_context, nombre, push);
+        }
+
         // Parse geometry attributes based on element type
         // <circle>: https://svgwg.org/svg2-draft/shapes.html#CircleElement
         if element.downcast::<SVGCircleElement>().is_some() {
@@ -481,6 +502,41 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         }
     }
 
+    /// Cambio local de Oxido: lee el atributo como si fuera una línea de CSS. Es más
+    /// lento que `parse_svg_attribute`, pero entiende `var()`.
+    fn atributo_generico(
+        self,
+        contexto: &ParserContext,
+        nombre: &str,
+        push: &mut impl FnMut(PropertyDeclaration),
+    ) {
+        let element = self.upcast::<Element>();
+        let Some(valor) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(nombre)) else {
+            return;
+        };
+        let Ok(id) = PropertyId::parse_enabled_for_all_content(nombre) else {
+            return;
+        };
+        let mut declaraciones = SourcePropertyDeclaration::default();
+        if parse_one_declaration_into(
+            &mut declaraciones,
+            id,
+            valor,
+            Origin::Author,
+            contexto.url_data,
+            None,
+            contexto.parsing_mode,
+            contexto.quirks_mode,
+            CssRuleType::Style,
+        )
+        .is_ok()
+        {
+            for declaracion in declaraciones.drain().declarations {
+                push(declaracion);
+            }
+        }
+    }
+
     fn parse_svg_attribute<F>(
         self,
         parser_context: &ParserContext,
@@ -495,6 +551,11 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
     {
         let element = self.upcast::<Element>();
         if let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(attr_name)) {
+            // Cambio local de Oxido: los colores de muchas webs vienen en variables.
+            if value.contains("var(") {
+                self.atributo_generico(parser_context, attr_name, push);
+                return;
+            }
             let mut parser = cssparser::Parser::new(value);
             if let Ok(property) =
                 parser.parse_entirely(|parse_input| parse(parser_context, parse_input))

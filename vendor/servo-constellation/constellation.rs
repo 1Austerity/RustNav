@@ -3192,7 +3192,15 @@ where
         }
 
         for webview_id in webview_ids {
-            self.handle_panic_in_webview(webview_id, &reason, &backtrace);
+            // Cambio local de Oxido: si solo ha fallado un marco incrustado (un anuncio, por
+            // ejemplo), se queda en blanco y el resto de la página sigue funcionando.
+            let is_top_level = self
+                .browsing_contexts
+                .get(&BrowsingContextId::from(webview_id))
+                .is_none_or(|context| crashed_pipelines.contains(&context.pipeline_id));
+            if is_top_level {
+                self.handle_panic_in_webview(webview_id, &reason, &backtrace);
+            }
         }
 
         for pipeline_id in crashed_pipelines {

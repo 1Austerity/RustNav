@@ -80,6 +80,8 @@ pub struct Pestana {
     pub pendientes: VecDeque<Pendiente>,
     /// La pestaña empezó en la página de inicio: «atrás» puede volver a ella.
     pub desde_inicio: bool,
+    /// Cuándo dejó de funcionar la página por última vez.
+    pub ultimo_fallo: Option<Instant>,
 }
 
 impl Pestana {
@@ -100,6 +102,7 @@ impl Pestana {
             ultima_vez: Instant::now(),
             pendientes: VecDeque::new(),
             desde_inicio: false,
+            ultimo_fallo: None,
         }
     }
 

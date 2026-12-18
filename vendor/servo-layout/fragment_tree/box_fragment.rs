@@ -305,7 +305,22 @@ impl BoxFragment {
         //
         // This applies even if there is no baseline set, so we unconditionally set the value here
         // and ignore anything that is set via [`Self::with_baselines`].
-        if style.establishes_scroll_container(self.base.flags) {
+        //
+        // Cambio local de Oxido: los campos de texto y los botones se apoyan en su texto aunque
+        // recorten lo que no cabe, como en los demás navegadores.
+        let is_control = self
+            .base
+            .flags
+            .intersects(FragmentFlags::IS_INPUT_ELEMENT | FragmentFlags::IS_BUTTON);
+        if is_control && baselines.last.is_none() && self.base.flags.contains(FragmentFlags::IS_BUTTON)
+        {
+            // Un botón vacío se apoya en el final de su contenido.
+            let bottom =
+                LogicalVec2::from_physical_size(&self.content_rect().size, writing_mode).block;
+            baselines.first = Some(bottom);
+            baselines.last = Some(bottom);
+        }
+        if !is_control && style.establishes_scroll_container(self.base.flags) {
             let content_rect_size =
                 LogicalVec2::from_physical_size(&self.content_rect().size, writing_mode);
             let padding = LogicalSides::from_physical(&self.sides.padding, writing_mode);

@@ -219,6 +219,10 @@ package = "mozjs"
 version = "=0.9.0"
 package = "servo-jstraceable-derive"
 
+# Cambio local de Oxido: medidas de los trazos SVG (ya la usaba el motor).
+[dependencies.kurbo]
+version = "0.13.2"
+
 [dependencies.keyboard-types]
 version = "0.8.3"
 features = [
@@ -249,6 +253,10 @@ version = "0.40"
 [dependencies.media]
 version = "=0.9.0"
 package = "servo-media-thread"
+
+# Cambio local de Oxido: vídeo por fragmentos (ver dom/media/mediasource.rs).
+[dependencies.medios]
+path = "../../medios"
 
 [dependencies.metrics]
 version = "=0.9.0"

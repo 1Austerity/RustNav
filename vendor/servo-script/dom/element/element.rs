@@ -81,6 +81,10 @@ use xml5ever::serialize::TraversalScope::{
 use crate::conversions::Convert;
 use crate::css::stylesheet_loader::StylesheetOwner;
 use crate::dom::accessors::AttrStrRef;
+use script_bindings::codegen::GenericBindings::AnimatableBinding::GetAnimationsOptions;
+use style::properties::OwnedPropertyDeclarationId;
+use style::properties::animated_properties::AnimationValueMap;
+
 use crate::dom::activation::Activatable;
 use crate::dom::animation::Animation;
 use crate::dom::animations::keyframeeffect::KeyframeEffect;
@@ -1067,6 +1071,110 @@ impl Element {
         self.style_without_reflow()
     }
 
+    /// Cambio local de Oxido: las animaciones hechas con `animate()` que afectan al elemento.
+    pub(crate) fn script_animations(&self) -> Vec<DomRoot<Animation>> {
+        self.rare_data()
+            .as_ref()
+            .map(|data| {
+                data.script_animations
+                    .iter()
+                    .map(|animation| animation.as_rooted())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Apunta una animación de script que afecta al elemento.
+    pub(crate) fn track_script_animation(&self, cx: &mut JSContext, animation: &Animation) {
+        if !animation.is_relevant() {
+            return;
+        }
+        let mut data = self.ensure_rare_data(cx.no_gc());
+        if !data
+            .script_animations
+            .iter()
+            .any(|other| &**other == animation)
+        {
+            data.script_animations.push(Dom::from_ref(animation));
+        }
+    }
+
+    pub(crate) fn forget_script_animation(&self, cx: &mut JSContext, animation: &Animation) {
+        if let Some(data) = self.rare_data_mut().as_mut() {
+            data.script_animations
+                .retain(|other| &**other != animation);
+        }
+        self.update_script_animations(cx, false);
+    }
+
+    /// Calcula qué estilo resulta ahora de las animaciones de script y, si ha cambiado, pide
+    /// que se vuelva a pintar. Con `flush` se puede calcular el estilo del elemento.
+    pub(crate) fn update_script_animations(&self, cx: &mut JSContext, flush: bool) {
+        let animations = self.script_animations();
+        if animations.is_empty() &&
+            self.rare_data()
+                .as_ref()
+                .is_none_or(|data| data.script_animation_rule.is_none())
+        {
+            return;
+        }
+
+        // Las que ya no hacen nada se olvidan; también las terminadas que otra posterior,
+        // también terminada, tapa por completo.
+        // <https://drafts.csswg.org/web-animations-1/#replacing-animations>
+        let mut covered: Vec<OwnedPropertyDeclarationId> = Vec::new();
+        let mut kept = Vec::new();
+        for animation in animations.into_iter().rev() {
+            if !animation.is_relevant() {
+                continue;
+            }
+            if let Some(effect) = animation.keyframe_effect() {
+                effect.resolve(cx, flush);
+                if animation.is_finished() {
+                    let properties = effect.animated_properties();
+                    if !properties.is_empty() && properties.iter().all(|id| covered.contains(id)) {
+                        animation.mark_as_removed();
+                        continue;
+                    }
+                    covered.extend(properties);
+                }
+            }
+            kept.push(animation);
+        }
+        kept.reverse();
+
+        let mut values = AnimationValueMap::default();
+        for animation in &kept {
+            if let Some(effect) = animation.keyframe_effect() {
+                effect.sample(animation, &mut values);
+            }
+        }
+        let block = (!values.is_empty())
+            .then(|| PropertyDeclarationBlock::from_animation_value_map(&values));
+
+        let document = self.owner_document();
+        let lock = document.style_shared_author_lock();
+        {
+            let mut data = self.ensure_rare_data(cx.no_gc());
+            data.script_animations = kept
+                .iter()
+                .map(|animation| Dom::from_ref(&**animation))
+                .collect();
+            let unchanged = match (&data.script_animation_rule, &block) {
+                (Some(old), Some(new)) => old.read_with(&lock.read()) == new,
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            data.script_animation_rule = block.map(|block| ServoArc::new(lock.wrap(block)));
+        }
+        let node = self.upcast::<Node>();
+        node.set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
+        node.dirty(cx.no_gc(), NodeDamage::Style);
+    }
+
     /// Do the same kind of query as [`Self::style`], but do not force a reflow. This is for
     /// callers that have just run another query and know the style data is already current.
     pub(crate) fn style_without_reflow(&self) -> Option<ServoArc<ComputedValues>> {
@@ -1427,35 +1535,9 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        // Textual input, specifically text entry and domain specific input has
-        // a default preferred size.
-        //
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
-        let size = self
-            .downcast::<HTMLInputElement>()
-            .and_then(|input_element| {
-                // FIXME(pcwalton): More use of atoms, please!
-                match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
-                    Some("reset") | Some("button") => None,
-                    // Others
-                    _ => match input_element.size_for_layout() {
-                        0 => None,
-                        s => Some(s as i32),
-                    },
-                }
-            });
-
-        if let Some(size) = size {
-            let value = specified::NoCalcLength::from_servo_character_width(size);
-            push(PropertyDeclaration::Width(
-                specified::Size::LengthPercentage(NonNegative(
-                    specified::LengthPercentage::Length(value),
-                )),
-            ));
-        }
+        // Cambio local de Oxido: el ancho de los campos de texto ya no se pone como `width`, porque
+        // se perdía en cuanto la página escribía otro y el texto de ayuda ensanchaba el campo. Es su
+        // ancho natural: ver `get_textarea_size`.
 
         let width = if let Some(this) = self.downcast::<HTMLEmbedElement>() {
             this.width()
@@ -1641,6 +1723,33 @@ impl<'dom> LayoutDom<'dom, Element> {
             }
         }
 
+        // Cambio local de Oxido: el alto de una lista abierta, en número de opciones.
+        if self.is::<HTMLSelectElement>() {
+            let multiple = self
+                .get_attr_for_layout(&ns!(), &local_name!("multiple"))
+                .is_some();
+            let size = self
+                .get_attr_for_layout(&ns!(), &local_name!("size"))
+                .map_or(0, AttrValue::as_uint);
+            let rows = match size {
+                0 if multiple => 4,
+                size => size,
+            };
+            if multiple || rows > 1 {
+                let height = format!("height: calc({rows} * (1.2em + 1px) + 2px)");
+                let parsed = parse_style_attribute(
+                    &height,
+                    &UrlExtraData(document.url_for_layout().get_arc()),
+                    None,
+                    document.quirks_mode(),
+                    CssRuleType::Style,
+                );
+                for declaration in parsed.declarations() {
+                    push(declaration.clone());
+                }
+            }
+        }
+
         let property_declaration_block = property_declaration_block?;
 
         let shared_lock = &document.shared_style_locks().author;
@@ -1696,6 +1805,31 @@ impl<'dom> LayoutDom<'dom, Element> {
                 rows: element.get_rows(),
                 columns: element.get_cols(),
             })
+            .or_else(|| self.get_text_input_size())
+    }
+
+    /// Cambio local de Oxido: medida natural de un campo de texto de una línea (sin filas, porque
+    /// su alto sí sale del contenido).
+    fn get_text_input_size(self) -> Option<TextAreaSize> {
+        let input = self.downcast::<HTMLInputElement>()?;
+        let kind = self
+            .get_attr_val_for_layout(&ns!(), &local_name!("type"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(
+            &*kind,
+            "hidden" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" |
+                "reset" | "button" | "date" | "time" | "month" | "week" | "datetime-local"
+        ) {
+            return None;
+        }
+        Some(TextAreaSize {
+            rows: 0,
+            columns: match input.size_for_layout() {
+                0 => 20,
+                size => size,
+            },
+        })
     }
 
     #[inline]
@@ -1802,6 +1936,49 @@ impl<'dom> LayoutDom<'dom, Element> {
     #[inline]
     pub(crate) fn get_selector_flags(self) -> ElementSelectorFlags {
         self.unsafe_get().get_selector_flags()
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    pub(crate) fn container_size_for_layout(
+        self,
+    ) -> Option<euclid::default::Size2D<app_units::Au>> {
+        unsafe {
+            self.unsafe_get()
+                .rare_data
+                .borrow_for_layout()
+                .as_ref()?
+                .container_size
+        }
+    }
+
+    /// Apunta el tamaño de un contenedor y devuelve el que tenía.
+    ///
+    /// # Safety
+    ///
+    /// Solo desde el hilo principal, sin ningún otro trabajo de estilo o maquetación en marcha.
+    #[expect(unsafe_code)]
+    pub(crate) unsafe fn replace_container_size_for_layout(
+        self,
+        size: Option<euclid::default::Size2D<app_units::Au>>,
+    ) -> Option<euclid::default::Size2D<app_units::Au>> {
+        let rare_data = unsafe { self.unsafe_get().rare_data.borrow_mut_for_layout() };
+        std::mem::replace(&mut rare_data.get_or_insert_default().container_size, size)
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    pub(crate) fn script_animation_rule_for_layout(
+        self,
+    ) -> Option<&'dom ServoArc<Locked<PropertyDeclarationBlock>>> {
+        unsafe {
+            self.unsafe_get()
+                .rare_data
+                .borrow_for_layout()
+                .as_ref()?
+                .script_animation_rule
+                .as_ref()
+        }
     }
 
     #[inline]
@@ -3124,7 +3301,7 @@ impl Element {
     }
 
     #[inline]
-    fn get_selector_flags(&self) -> ElementSelectorFlags {
+    pub(crate) fn get_selector_flags(&self) -> ElementSelectorFlags {
         ElementSelectorFlags::from_bits_retain(self.selector_flags.load(Ordering::Relaxed))
     }
 
@@ -5202,8 +5379,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         keyframes: *mut JSObject,
         options: UnrestrictedDoubleOrKeyframeAnimationOptions,
-    ) -> DomRoot<Animation> {
+    ) -> Fallible<DomRoot<Animation>> {
         let window = self.owner_window();
+        rooted!(&in(cx) let keyframes = keyframes);
+        let id = match &options {
+            UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) => {
+                options.id.clone()
+            },
+            _ => DOMString::new(),
+        };
 
         // Step 1. Let target be the object on which this method was called.
         let target = self;
@@ -5215,12 +5399,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => opts
                 .timeline
                 .as_ref()
-                .and_then(|inner| inner.as_ref().map(Dom::as_rooted)),
+                .map(|inner| inner.as_ref().map(Dom::as_rooted)),
             _ => None,
         };
         let timeline = timeline.unwrap_or_else(|| {
             let document = self.owner_document();
-            DomRoot::upcast(document.Timeline())
+            Some(DomRoot::upcast(document.Timeline()))
         });
 
         // Step 2. Construct a new KeyframeEffect object effect in the relevant Realm
@@ -5240,8 +5424,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 )
             },
         };
-        let effect =
-            KeyframeEffect::Constructor(cx, &window, None, Some(target), keyframes, parent_options);
+        let effect = KeyframeEffect::Constructor(
+            cx,
+            &window,
+            None,
+            Some(target),
+            keyframes.get(),
+            parent_options,
+        )?;
 
         // Step 4. Construct a new Animation object, animation, in the relevant Realm of target by using
         // the same procedure as the Animation() constructor, passing effect and timeline as arguments of
@@ -5251,16 +5441,30 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             &window,
             None,
             Some(effect.upcast()),
-            Some(Some(&timeline)),
+            Some(timeline.as_deref()),
         );
 
-        // TODO: Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
+        // Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
         // to animation’s id attribute.
+        animation.set_id(id);
 
-        // TODO: Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
+        // Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
+        animation.play(cx)?;
 
         // Step 7. Return animation.
-        animation
+        Ok(animation)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
+    fn GetAnimations(&self, options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
+        if !options.subtree {
+            return self.script_animations();
+        }
+        self.upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<Element>)
+            .flat_map(|element| element.script_animations())
+            .collect()
     }
 }
 
@@ -5509,6 +5713,18 @@ impl VirtualMethods for Element {
         }
 
         self.register_current_id_and_name_attribute(cx);
+
+        // Cambio local de Oxido: retoma las animaciones que se quedaron esperando.
+        if self.rare_data().as_ref().is_some_and(|data| !data.script_animations.is_empty()) {
+            let document = self.owner_document();
+            for animation in self.script_animations() {
+                document.animation_manager().track_script_animation(
+                    cx.no_gc(),
+                    document.window(),
+                    &animation,
+                );
+            }
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

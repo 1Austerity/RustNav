@@ -138,7 +138,13 @@ impl FontFaceSet {
                     .font_context()
                     .add_template_to_font_context(family_name, template);
                 match global.downcast::<Window>() {
-                    Some(window) => window.Document().dirty_all_nodes(cx.no_gc()),
+                    Some(window) => {
+                        window.Document().dirty_all_nodes(cx.no_gc());
+                        crate::dom::svg::svgsvgelement::SVGSVGElement::fuentes_cambiadas(
+                            cx.no_gc(),
+                            &window.Document(),
+                        );
+                    },
                     None => self.maybe_switch_worker_set_to_loaded(cx),
                 }
             },

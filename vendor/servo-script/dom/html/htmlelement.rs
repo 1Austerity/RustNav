@@ -2360,6 +2360,17 @@ impl VirtualMethods for HTMLElement {
             (&local_name!("accesskey"), ..) => {
                 self.update_assigned_access_key();
             },
+            // Cambio local de Oxido: los atributos que cambian la numeración de una lista.
+            (&local_name!("value"), ..) if *element.local_name() == local_name!("li") => {
+                self.upcast::<Node>()
+                    .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+            },
+            (&local_name!("start") | &local_name!("reversed"), ..)
+                if *element.local_name() == local_name!("ol") =>
+            {
+                self.upcast::<Node>()
+                    .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+            },
             // https://html.spec.whatwg.org/multipage/#the-popover-attribute
             (&local_name!("popover"), mutation) => {
                 // > If element's popover visibility state is in the showing state and oldValue and

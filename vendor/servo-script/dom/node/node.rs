@@ -22,6 +22,7 @@ use euclid::{Point2D, Rect};
 use html5ever::serialize::HtmlSerializer;
 use html5ever::{Namespace, Prefix, QualName, ns, serialize as html_serialize};
 use js::context::{JSContext, NoGC};
+use selectors::matching::ElementSelectorFlags;
 use js::jsapi::JSObject;
 use js::rust::HandleObject;
 use keyboard_types::Modifiers;
@@ -308,6 +309,65 @@ impl Node {
 
     pub(crate) fn layout_data(&self) -> &DomRefCell<Option<Box<GenericLayoutData>>> {
         &self.layout_data
+    }
+
+    /// Cambio local de Oxido: marca los elementos que dependen de un hijo añadido, o que se va a
+    /// quitar, por un selector `:has()`.
+    #[expect(unsafe_code)]
+    fn note_relative_selector_mutation(&self, no_gc: &NoGC, child: &Node, inserted: bool) {
+        if !self.is_connected() {
+            return;
+        }
+        // Un texto solo cuenta para `:empty`: cuando es lo único que tiene el elemento, lo que
+        // cambia es el propio elemento.
+        let changed = if child.is::<Element>() {
+            child
+        } else if self.children_count() == 1 && self.is::<Element>() {
+            self
+        } else {
+            return;
+        };
+        let uses_relative_selectors = |node: &Node| {
+            node.downcast::<Element>().is_some_and(|element| {
+                element.get_selector_flags().intersects(
+                    ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR |
+                        ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT |
+                        ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+                )
+            })
+        };
+        // Casi ninguna página usa `:has()` donde cambia, y con esto no les cuesta nada.
+        if !uses_relative_selectors(self) &&
+            !child
+                .inclusively_preceding_siblings_unrooted(no_gc)
+                .filter(|node| node.is::<Element>())
+                .nth(1)
+                .is_some_and(|node| uses_relative_selectors(&node)) &&
+            !child
+                .inclusively_following_siblings_unrooted(no_gc)
+                .filter(|node| node.is::<Element>())
+                .nth(1)
+                .is_some_and(|node| uses_relative_selectors(&node))
+        {
+            return;
+        }
+
+        let document = self.owner_doc();
+        if !document.has_browsing_context() {
+            return;
+        }
+        let window = document.window();
+        let invalidations = with_layout_state(|| {
+            window
+                .layout()
+                .invalidations_for_mutation(changed.to_trusted_node_address(), inserted)
+        });
+        for (TrustedNodeAddress(address), hint) in invalidations {
+            let node = unsafe { &*(address as *const Node) };
+            if let Some(element) = node.downcast::<Element>() {
+                document.ensure_pending_restyle(element).hint.insert(hint);
+            }
+        }
     }
 
     /// Adds a new child to the end of this node's list of children.
@@ -3110,6 +3170,10 @@ impl Node {
             }
         }
 
+        for kid in new_nodes {
+            parent.note_relative_selector_mutation(cx.no_gc(), kid, true /* inserted */);
+        }
+
         Self::maybe_dirty_visible_selection_for_newly_inserted_nodes(cx.no_gc(), parent, new_nodes);
 
         if let SuppressObserver::Unsuppressed = suppress_observers {
@@ -3300,6 +3364,8 @@ impl Node {
         }
 
         // TODO: Step 4. Pre-removing steps for node iterators
+
+        parent.note_relative_selector_mutation(cx.no_gc(), node, false /* inserted */);
 
         // Step 5.
         let old_previous_sibling = node.GetPreviousSibling();

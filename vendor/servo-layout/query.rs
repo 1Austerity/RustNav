@@ -25,6 +25,7 @@ use servo_base::text::Utf32CodeUnits;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
 use style::Zero;
+use style::computed_values::box_sizing::T as BoxSizing;
 use style::computed_values::display::T as Display;
 use style::computed_values::position::T as Position;
 use style::computed_values::visibility::T as Visibility;
@@ -194,6 +195,12 @@ pub fn process_node_scroll_area_request(
         Some(node) => node
             .fragments_for_pseudo(None)
             .first()
+            // Cambio local de Oxido: un elemento inline no tiene zona de desplazamiento.
+            .filter(|fragment| {
+                fragment
+                    .retrieve_box_fragment()
+                    .is_none_or(|fragment| !fragment.with_style().is_inline_box())
+            })
             .map(|fragment| fragment.scrolling_area(layout_thread))
             .unwrap_or_default(),
         None => tree
@@ -412,11 +419,13 @@ pub fn process_resolved_style_request(
                 .unwrap_or_default()
         });
         match longhand_id {
+            // Cambio local de Oxido: con `box-sizing: border-box`, la medida incluye el relleno y
+            // el borde, igual que al escribirla.
             LonghandId::Width if resolved_size_should_be_used_value(fragment) => {
-                content_rect.size.width
+                content_rect.size.width + box_sizing_extra(fragment, style).width
             },
             LonghandId::Height if resolved_size_should_be_used_value(fragment) => {
-                content_rect.size.height
+                content_rect.size.height + box_sizing_extra(fragment, style).height
             },
             LonghandId::MarginBottom => margins.bottom,
             LonghandId::MarginTop => margins.top,
@@ -435,6 +444,25 @@ pub fn process_resolved_style_request(
         .first()
         .map(resolve_for_fragment)
         .unwrap_or_else(|| computed_style(None))
+}
+
+/// Cambio local de Oxido: lo que hay que sumar al contenido según `box-sizing`.
+fn box_sizing_extra(fragment: &Fragment, style: &ComputedValues) -> crate::geom::PhysicalSize<Au> {
+    use crate::geom::PhysicalSize;
+
+    if style.get_position().box_sizing != BoxSizing::BorderBox {
+        return PhysicalSize::zero();
+    }
+    fragment
+        .retrieve_box_fragment()
+        .map(|fragment| {
+            let (padding, border) = (fragment.padding(), fragment.border());
+            PhysicalSize::new(
+                padding.left + padding.right + border.left + border.right,
+                padding.top + padding.bottom + border.top + border.bottom,
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn resolved_size_should_be_used_value(fragment: &Fragment) -> bool {

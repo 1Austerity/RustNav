@@ -13,10 +13,11 @@ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Ve
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
+use paint_api::CrossProcessPaintApi;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::id::{PipelineId, ScrollTreeNodeId};
+use servo_base::id::{PipelineId, ScrollTreeNodeId, WebViewId};
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 use servo_url::ServoUrl;
@@ -75,12 +76,15 @@ mod clip;
 mod conversions;
 mod gradient;
 mod hit_test;
+mod mask;
+pub(crate) mod native_control;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
 mod stacking_context;
 
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+pub(crate) use mask::{MaskImageCache, TextBackground};
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
 };
@@ -154,6 +158,11 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// Cambio local de Oxido: las máscaras dibujadas y lo necesario para crear más.
+    mask_images: &'a mut MaskImageCache,
+    paint_api: &'a CrossProcessPaintApi,
+    webview_id: WebViewId,
 }
 
 struct InspectorHighlight {
@@ -206,7 +215,11 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        mask_images: &mut MaskImageCache,
+        paint_api: &CrossProcessPaintApi,
+        webview_id: WebViewId,
     ) -> BuiltDisplayList {
+        mask_images.begin_display_list();
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
         let pipeline_id = paint_info.pipeline_id;
@@ -252,6 +265,9 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),
+            mask_images,
+            paint_api,
+            webview_id,
         };
 
         // Clear any caret color from previous display list constructions.
@@ -521,7 +537,8 @@ impl DisplayListBuilder<'_> {
                     effects.backdrop_filter.0.is_empty() &&
                     effects.opacity == 1.0 &&
                     effects.mix_blend_mode == ComputedMixBlendMode::Normal &&
-                    style.get_svg().clip_path == ComputedClipPath::None
+                    style.get_svg().clip_path == ComputedClipPath::None &&
+                    !mask::style_has_mask(&style)
                 {
                     return false;
                 }
@@ -560,6 +577,18 @@ impl DisplayListBuilder<'_> {
         let clip_chain_id = match stacking_context.clip_id {
             ClipId::INVALID => None,
             clip_id => Some(self.clip_chain_id(clip_id)),
+        };
+        let clip_chain_id = match &stacking_context.fragment {
+            StackingContextFragments::Fragment(fragment) => match self.build_mask_clip(
+                &fragment.with_style(),
+                stacking_context.containing_block_origin,
+                stacking_context.scroll_tree_node_id,
+                clip_chain_id,
+            ) {
+                mask::MaskClip::Clip(clip_chain_id) => Some(clip_chain_id),
+                mask::MaskClip::None => clip_chain_id,
+            },
+            StackingContextFragments::Root => clip_chain_id,
         };
         let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
 
@@ -1191,7 +1220,7 @@ impl Fragment {
     ) {
         // NB: The order of painting text components (CSS Text Decoration Module Level 3) is:
         // shadows, underline, overline, text, text-emphasis, and then line-through.
-        let rect = fragment.base.rect().translate(state.origin.to_vector());
+        let mut rect = fragment.base.rect().translate(state.origin.to_vector());
         let mut baseline_origin = rect.origin;
         baseline_origin.y += fragment.font_metrics.ascent;
 
@@ -1201,6 +1230,27 @@ impl Fragment {
             baseline_origin,
             fragment.justification_adjustment,
         );
+
+        // Cambio local de Oxido: `text-overflow: ellipsis` y `-webkit-line-clamp`.
+        let truncation = fragment.truncation.borrow();
+        if let Some(truncation) = truncation.as_ref() {
+            let start = (rect.origin.x + truncation.visible_start).to_f32_px() - 0.02;
+            let end = (rect.origin.x + truncation.visible_end).to_f32_px() - 0.02;
+            builder
+                .glyph_buffer
+                .retain(|glyph| glyph.point.x >= start && glyph.point.x < end);
+            rect.origin.x += truncation.visible_start;
+            rect.size.width = truncation.visible_end - truncation.visible_start;
+            if let Some(ellipsis) = &truncation.ellipsis {
+                Self::build_display_list_for_ellipsis(
+                    ellipsis,
+                    fragment,
+                    builder,
+                    state,
+                    baseline_origin,
+                );
+            }
+        }
 
         if builder.glyph_buffer.is_empty() && !fragment.is_empty_for_text_cursor {
             return;
@@ -1251,6 +1301,15 @@ impl Fragment {
                 decoration,
             );
         }
+
+        mask::paint_text_background(
+            builder,
+            state,
+            &common,
+            glyph_bounds,
+            largest_advance.to_f32_px(),
+            fragment,
+        );
 
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
         // See <https://compat.spec.whatwg.org/#the-webkit-text-fill-color>.
@@ -1317,6 +1376,45 @@ impl Fragment {
         if !shadows.0.is_empty() {
             builder.wr().pop_all_shadows();
         }
+    }
+
+    /// Cambio local de Oxido: los puntos suspensivos de un texto recortado.
+    fn build_display_list_for_ellipsis(
+        ellipsis: &crate::flow::inline::ellipsis::Ellipsis,
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        mut origin: PhysicalPoint<Au>,
+    ) {
+        let style = match &ellipsis.styles {
+            Some(styles) => styles.style.borrow(),
+            None => fragment.style(),
+        };
+        origin.x += ellipsis.x;
+        let glyphs: Vec<_> = ellipsis
+            .glyphs
+            .iter()
+            .map(|(index, offset)| GlyphInstance {
+                index: *index,
+                point: LayoutPoint::new((origin.x + *offset).to_f32_px(), origin.y.to_f32_px()),
+            })
+            .collect();
+        let bounds = PhysicalRect::new(
+            PhysicalPoint::new(origin.x, origin.y - fragment.font_metrics.ascent),
+            PhysicalSize::new(ellipsis.advance, fragment.base.rect().size.height),
+        )
+        .inflate(ellipsis.advance, Au::zero())
+        .to_webrender();
+        let common = builder.common_properties(state, bounds, &style);
+        let color = style.resolve_color(style.get__webkit_text_fill_color());
+        builder.webrender_display_list_builder.push_text(
+            &common,
+            bounds,
+            &glyphs,
+            ellipsis.font_key,
+            rgba(color),
+            None,
+        );
     }
 
     fn build_display_list_for_text_decoration_line(
@@ -1648,6 +1746,8 @@ struct BuilderForBoxFragment<'a> {
     fragment: &'a BoxFragmentWithStyle<'a>,
     containing_block_origin: PhysicalPoint<Au>,
     border_rect: units::LayoutRect,
+    /// Cambio local de Oxido: el hueco que deja la leyenda en el borde de un `<fieldset>`.
+    legend_rect: Option<units::LayoutRect>,
     margin_rect: OnceCell<units::LayoutRect>,
     padding_rect: OnceCell<units::LayoutRect>,
     content_rect: OnceCell<units::LayoutRect>,
@@ -1657,17 +1757,42 @@ struct BuilderForBoxFragment<'a> {
     content_edge_clip_chain_id: RefCell<Option<ClipChainId>>,
 }
 
+/// Cambio local de Oxido: la caja de la leyenda de un `<fieldset>`, respecto a su contenido.
+fn legend_on_the_border(fragment: &BoxFragment) -> Option<PhysicalRect<Au>> {
+    let legend = fragment.children.iter().find_map(|child| match child {
+        Fragment::Box(child) if child.base.flags.contains(FragmentFlags::IS_LEGEND) => Some(child),
+        _ => None,
+    })?;
+    // La que el estilo ha subido hasta el borde: ver `adjust_for_legend` en stylo.
+    let rect = legend.border_rect();
+    let top = -(fragment.border().top + fragment.padding().top);
+    (fragment.border().top > Au::zero() && rect.origin.y == top).then_some(rect)
+}
+
 impl<'a> BuilderForBoxFragment<'a> {
     fn new(
         fragment: &'a BoxFragmentWithStyle<'a>,
         containing_block_origin: PhysicalPoint<Au>,
     ) -> Self {
-        let border_rect = fragment
+        let mut border_rect = fragment
             .border_rect()
             .translate(containing_block_origin.to_vector());
+        // Cambio local de Oxido: el borde de un `<fieldset>` pasa por el centro de su leyenda.
+        let legend_rect = legend_on_the_border(fragment).map(|legend| {
+            let legend = legend.translate(
+                containing_block_origin.to_vector() + fragment.content_rect().origin.to_vector(),
+            );
+            let offset = (legend.size.height - fragment.border().top) / 2;
+            if offset > Au::zero() {
+                border_rect.origin.y += offset;
+                border_rect.size.height -= offset;
+            }
+            legend.to_webrender()
+        });
         Self {
             fragment,
             containing_block_origin,
+            legend_rect,
             border_rect: border_rect.to_webrender(),
             border_radius: OnceCell::new(),
             margin_rect: OnceCell::new(),
@@ -1780,10 +1905,14 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
 
         self.build_backdrop_filter(builder, state);
-        self.build_background(builder, state);
-        self.build_box_shadow(builder, state);
-        if !self.fragment.is_table_grid_with_collapsed_borders() {
-            self.build_border(builder, state);
+        if self.build_native_control(builder, state) {
+            self.build_box_shadow(builder, state);
+        } else {
+            self.build_background(builder, state);
+            self.build_box_shadow(builder, state);
+            if !self.fragment.is_table_grid_with_collapsed_borders() {
+                self.build_border(builder, state);
+            }
         }
 
         let overflow = self
@@ -1842,7 +1971,9 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let b = painter.style.get_background();
         let background_color = painter.style.resolve_color(&b.background_color);
-        if background_color.alpha > 0.0 {
+        if background_color.alpha > 0.0 &&
+            !background::is_clipped_to_text(painter.style, b.background_image.0.len() - 1)
+        {
             // https://drafts.csswg.org/css-backgrounds/#background-color
             // “The background color is clipped according to the background-clip
             //  value associated with the bottom-most background image layer.”
@@ -1990,6 +2121,9 @@ impl<'a> BuilderForBoxFragment<'a> {
         let node = self.fragment.base.tag.map(|tag| tag.node);
         // Reverse because the property is top layer first, we want to paint bottom layer first.
         for (index, image) in b.background_image.0.iter().enumerate().rev() {
+            if background::is_clipped_to_text(style, index) {
+                continue;
+            }
             let Ok(resolved_image) = builder.image_resolver.resolve_image(node, image) else {
                 continue;
             };
@@ -2281,7 +2415,23 @@ impl<'a> BuilderForBoxFragment<'a> {
             radius: self.border_radius(),
             do_aa: true,
         });
-        let common = builder.common_properties(state, self.border_rect, style);
+        let mut common = builder.common_properties(state, self.border_rect, style);
+        if let Some(rect) = self.legend_rect {
+            let spatial_id = common.spatial_id;
+            let gap = builder.wr().define_clip_rounded_rect(
+                spatial_id,
+                ComplexClipRegion {
+                    rect,
+                    radii: wr::BorderRadius::zero(),
+                    mode: ClipMode::ClipOut,
+                },
+            );
+            let parent = match common.clip_chain_id {
+                ClipChainId::INVALID => None,
+                parent => Some(parent),
+            };
+            common.clip_chain_id = builder.wr().define_clip_chain(parent, [gap]);
+        }
         builder
             .wr()
             .push_border(&common, self.border_rect, border_widths, details)

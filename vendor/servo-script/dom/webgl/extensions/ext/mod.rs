@@ -23,3 +23,4 @@ pub(crate) mod webglcolorbufferfloat;
 pub(crate) mod webglcompressedtextureetc1;
 pub(crate) mod webglcompressedtextures3tc;
 pub(crate) mod webgldebugrendererinfo;
+pub(crate) mod webgldebugshaders;

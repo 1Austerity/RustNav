@@ -42,6 +42,7 @@ use wr::units::{LayoutPixel, LayoutSize};
 use super::ClipId;
 use super::clip::StackingContextTreeClipStore;
 use crate::display_list::conversions::ToWebRender;
+use crate::display_list::TextBackground;
 use crate::display_list::{
     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
 };
@@ -125,6 +126,8 @@ pub(crate) struct StackingContextParentInfo {
     perspective_node: Option<ScrollTreeNodeId>,
     /// The [`ContainerTimingRoots`] established by the parent box.
     container_timing_roots: ContainerTimingRoots,
+    /// Cambio local de Oxido: el fondo que rellena el texto, con `background-clip: text`.
+    text_background: Option<TextBackground>,
 }
 
 impl StackingContextParentInfo {
@@ -141,6 +144,7 @@ impl StackingContextParentInfo {
         &self,
         fragment: &BoxFragmentWithStyle,
         perspective_node: Option<ScrollTreeNodeId>,
+        containing_block: &ContainingBlock,
     ) -> Self {
         let style = fragment.style();
 
@@ -201,6 +205,12 @@ impl StackingContextParentInfo {
             container_timing_roots: ContainerTimingRootChain::for_contents_of(
                 &self.container_timing_roots,
                 &fragment.base,
+            ),
+            text_background: TextBackground::for_contents_of(
+                fragment,
+                containing_block.rect.origin,
+                containing_block.scroll_node_id,
+                &self.text_background,
             ),
         }
     }
@@ -511,6 +521,9 @@ pub struct StackingContext {
     #[conditional_malloc_size_of]
     pub(crate) container_timing_roots: ContainerTimingRoots,
 
+    /// Cambio local de Oxido: el fondo que rellena el texto, con `background-clip: text`.
+    pub(crate) text_background: Option<TextBackground>,
+
     /// If this [`StackingContext`] also created a WebRender reference frame, this field
     /// holds information about that reference frame.
     pub(crate) reference_frame_info: Option<StackingContextReferenceFrameInfo>,
@@ -532,6 +545,7 @@ impl StackingContext {
             z_index: 0,
             text_decorations: Default::default(),
             container_timing_roots: None,
+            text_background: None,
             reference_frame_info: None,
             participates_in_a_3d_rendering_context: false,
         }
@@ -561,6 +575,7 @@ impl StackingContext {
             z_index,
             text_decorations: parent_info.text_decorations.clone(),
             container_timing_roots: parent_info.container_timing_roots.clone(),
+            text_background: parent_info.text_background.clone(),
             reference_frame_info,
             participates_in_a_3d_rendering_context: parent_info
                 .participates_in_a_3d_rendering_context,
@@ -1000,7 +1015,7 @@ impl BoxFragmentWithStyle<'_> {
                 .new_for_non_absolute_descendants(&containing_block_for_descendants)
         };
 
-        let parent_info_for_children = parent_info.for_children(self, new_perspective_node);
+        let parent_info_for_children = parent_info.for_children(self, new_perspective_node, containing_block);
         for child in &self.children {
             child.build_stacking_context_tree(
                 stacking_context_tree,

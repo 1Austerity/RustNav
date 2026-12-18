@@ -43,6 +43,17 @@ ureq = "3"
 open = "5"
 log = "0.4"
 
+# Vídeo y sonido con el reproductor de Windows (ver src/video.rs)
+medios = { path = "medios" }
+servo-base = "=0.9.0"
+servo-malloc-size-of = "=0.9.0"
+servo-media = "=0.9.0"
+servo-media-dummy = "=0.9.0"
+
+[features]
+# Para las pruebas automáticas: vídeos en silencio y consultas en JavaScript.
+pruebas = []
+
 [build-dependencies]
 winresource = "0.1"
 
@@ -66,13 +77,25 @@ version = "0.25.0"
 # ANGLE con presentación "flip" (ver NativeWindow11Win32.cpp): sin ella la ventana
 # sale en blanco en algunos equipos.
 mozangle = { path = "vendor/mozangle" }
-# Corrige las listas desplegables (ver htmlselectelement.rs).
+# Formularios, SVG, MediaSource, animaciones, ventanas de otro origen y más (ver README.md).
 servo-script = { path = "vendor/servo-script" }
-# Pedir otra dirección cancela la que aún está cargando (ver constellation.rs).
+# Declara MediaSource y lo demás que se añade a servo-script.
+servo-script-bindings = { path = "vendor/servo-script-bindings" }
+# Pedir otra dirección cancela la que aún está cargando, y una página que falla se recupera
+# sola (ver constellation.rs).
 servo-constellation = { path = "vendor/servo-constellation" }
-# Estilo de lo que hay dentro de un <svg> y máscaras (ver LEEME.md).
+# SVG, máscaras, columnas, listas, flex y tamaño de los campos (ver README.md).
 servo-layout = { path = "vendor/servo-layout" }
-# Iconos SVG sin parpadeo (ver image_cache.rs).
+# Avisos entre documento y maquetación para `:has()` (ver has_invalidation.rs).
+servo-layout-api = { path = "vendor/servo-layout-api" }
+# Partir palabras largas, medidas y nombres de fuentes de Windows (ver glyph.rs y font_list.rs).
+servo-fonts = { path = "vendor/servo-fonts" }
+# Reglas @container y unidades cqw, cqh… (ver length.rs y rule_parser.rs).
+stylo = { path = "vendor/stylo" }
+stylo_atoms = { path = "vendor/stylo_atoms" }
+# IndexedDB no se cae al cancelar una base a medio crear (ver indexeddb/mod.rs).
+servo-storage = { path = "vendor/servo-storage" }
+# Dibujos SVG sin parpadeo, también los animados (ver image_cache.rs).
 servo-net = { path = "vendor/servo-net" }
 # Páginas de error en español.
 servo-default-resources = { path = "vendor/servo-default-resources" }

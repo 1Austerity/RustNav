@@ -159,6 +159,7 @@ use crate::event_loop::document_collection::DocumentCollection;
 use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_mutation_observers::ScriptMutationObservers;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::event_loop::svg_font::SvgFontResolver;
 use crate::event_loop::webdriver_handlers::{self, jsval_to_webdriver};
 use crate::fetch::network_listener::submit_timing;
@@ -487,6 +488,18 @@ impl Drop for ScriptMemoryFailsafe<'_> {
     }
 }
 
+/// Cambio local de Oxido: si el hilo de una página falla, se avisa para poder recuperarla. El
+/// registro de errores trata como un fallo lo que se anota mientras un hilo se está cayendo.
+struct FailureReporter;
+
+impl Drop for FailureReporter {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            log::error!("El hilo de la página ha fallado");
+        }
+    }
+}
+
 impl ScriptThreadFactory for ScriptThread {
     fn create(
         state: InitialScriptState,
@@ -510,6 +523,7 @@ impl ScriptThreadFactory for ScriptThread {
                 thread_state::initialize(ThreadState::SCRIPT);
                 PipelineNamespace::install(state.pipeline_namespace_id);
                 ScriptEventLoopId::install(state.id);
+                let _failure_reporter = FailureReporter;
                 let memory_profiler_sender = state.memory_profiler_sender.clone();
                 let reporter_name = format!("script-reporter-{script_thread_id:?}");
                 let (script_thread, mut cx) = ScriptThread::new(
@@ -1193,6 +1207,9 @@ impl ScriptThread {
 
             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
             let resized = document.window().run_the_resize_steps(cx);
+
+            // Cambio local de Oxido: los desplazamientos suaves en marcha.
+            document.advance_smooth_scrolls(cx);
 
             // > 9. For each doc of docs, run the scroll steps for doc.
             document.run_the_scroll_steps(cx);
@@ -3405,6 +3422,7 @@ impl ScriptThread {
 
         // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
         document.dirty_all_nodes(no_gc);
+        SVGSVGElement::fuentes_cambiadas(no_gc, &document);
 
         document
             .window()

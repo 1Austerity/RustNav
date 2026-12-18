@@ -113,6 +113,10 @@ use webrender_api::units::{DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint}
 use crate::dom::StatelessWorkletThreadPool;
 use crate::dom::bindings::callback::RootedCallback;
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
+use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{
+    IdleRequestCallback, IdleRequestOptions,
+};
+use crate::dom::window::idledeadline::{IDLE_DELAY, IdleCallback};
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
 };
@@ -155,7 +159,7 @@ use crate::dom::css::cssstyledeclaration::{
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::{
-    AbortReason, AnimationFrameCallback, Document, LocalDescendantNavigablesIterator,
+    AbortReason, AnimationFrameCallback, Document, LocalDescendantNavigablesIterator, SmoothScroll,
 };
 use crate::dom::element::Element;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -170,6 +174,7 @@ use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
 use crate::dom::mediaquerylistevent::MediaQueryListEvent;
 use crate::dom::messageevent::MessageEvent;
@@ -202,7 +207,9 @@ use crate::dom::worklet::Worklet;
 use crate::dom::workletglobalscope::WorkletGlobalScopeType;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
-use crate::event_loop::timers::{IsInterval, OneshotTimers, TimerCallback};
+use crate::event_loop::timers::{
+    IsInterval, OneshotTimerCallback, OneshotTimerHandle, OneshotTimers, TimerCallback,
+};
 use crate::event_loop::webdriver_handlers::find_node_by_unique_id_in_document;
 use crate::fetch::fetch;
 use crate::fetch::network_listener::{ResourceTimingListener, submit_timing};
@@ -428,6 +435,9 @@ pub(crate) struct Window {
     pending_images_for_rasterization: DomRefCell<
         HashMapTracedValues<PendingImageRasterizationKey, Vec<Dom<Node>>, FxBuildHasher>,
     >,
+
+    /// Cambio local de Oxido: direcciones `blob:` que llevan a un `MediaSource`.
+    fuentes_de_video: DomRefCell<HashMapTracedValues<String, Dom<MediaSource>, FxBuildHasher>>,
 
     /// Cambio local de Oxido: `<svg>` cuyo contenido ha cambiado (ver svgsvgelement.rs).
     svgs_pendientes: DomRefCell<Vec<Dom<Node>>>,
@@ -1972,6 +1982,28 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             }))
     }
 
+    /// <https://w3c.github.io/requestidlecallback/#the-requestidlecallback-method>
+    fn RequestIdleCallback(
+        &self,
+        callback: RootedCallback<IdleRequestCallback>,
+        _options: &IdleRequestOptions,
+    ) -> u32 {
+        self.as_global_scope()
+            .schedule_callback(
+                OneshotTimerCallback::Idle(IdleCallback {
+                    callback: callback.to_traced(),
+                }),
+                IDLE_DELAY,
+            )
+            .to_raw()
+    }
+
+    /// <https://w3c.github.io/requestidlecallback/#the-cancelidlecallback-method>
+    fn CancelIdleCallback(&self, handle: u32) {
+        self.as_global_scope()
+            .unschedule_callback(OneshotTimerHandle::from_raw(handle));
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-cancelanimationframe>
     fn CancelAnimationFrame(&self, ident: u32) -> ErrorResult {
         let doc = self.Document();
@@ -2691,11 +2723,12 @@ impl Window {
         x: f32,
         y: f32,
         scroll_id: ExternalScrollId,
-        _behavior: ScrollBehavior,
+        behavior: ScrollBehavior,
         element: Option<&Element>,
     ) {
         // Step 1. Abort any ongoing smooth scroll for box.
-        // TODO: Implement this when we have smooth scrolling.
+        let document = self.Document();
+        document.abort_smooth_scroll(scroll_id);
 
         // Step 2. Resolve all pending scroll Promises whose scroll container is box with
         // an interrupted scroll result.
@@ -2715,8 +2748,85 @@ impl Window {
         // then perform a smooth scroll of box to position; otherwise, perform an instant
         // scroll of box to position.
         //
-        // TODO(mrobinson, #18709): Add smooth scrolling support to WebRender so that we
-        // can properly process ScrollBehavior here.
+        // Cambio local de Oxido: el desplazamiento suave avanza en cada fotograma, desde aquí.
+        let is_smooth = match behavior {
+            ScrollBehavior::Smooth => true,
+            ScrollBehavior::Instant => false,
+            ScrollBehavior::Auto => {
+                let is_smooth = |element: &Element| {
+                    element.style_without_reflow().is_some_and(|style| {
+                        *style.get_box().get_scroll_behavior() ==
+                            style::values::computed::ScrollBehavior::Smooth
+                    })
+                };
+                match element {
+                    Some(element) => is_smooth(element),
+                    None => document
+                        .GetDocumentElement()
+                        .is_some_and(|element| is_smooth(&element)),
+                }
+            },
+        };
+        if is_smooth && !self.throttled() {
+            let start = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
+            let distance = (x - start.x).hypot(y - start.y);
+            if distance > 1. {
+                document.start_smooth_scroll(SmoothScroll {
+                    scroll_id,
+                    element: element.map(Dom::from_ref),
+                    start: (start.x, start.y),
+                    target: (x, y),
+                    last: (start.x, start.y),
+                    started_at: Instant::now(),
+                    seconds: (distance.sqrt() / 60.).min(0.75),
+                });
+                return;
+            }
+        }
+        self.perform_an_instant_scroll(cx, x, y, scroll_id, element);
+    }
+
+    /// Cambio local de Oxido: un paso de un desplazamiento suave. Lo devuelve si no ha terminado.
+    pub(crate) fn advance_smooth_scroll(
+        &self,
+        cx: &mut JSContext,
+        mut scroll: SmoothScroll,
+    ) -> Option<SmoothScroll> {
+        let scroll_id = scroll.scroll_id;
+        let current = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
+        if (current.x - scroll.last.0).abs() > 1.5 || (current.y - scroll.last.1).abs() > 1.5 {
+            return None;
+        }
+        let progress = if self.throttled() {
+            1.
+        } else {
+            (scroll.started_at.elapsed().as_secs_f32() / scroll.seconds).clamp(0., 1.)
+        };
+        let eased = progress * progress * (3. - 2. * progress);
+        let element = scroll.element.as_ref().map(|element| element.as_rooted());
+        self.perform_an_instant_scroll(
+            cx,
+            scroll.start.0 + (scroll.target.0 - scroll.start.0) * eased,
+            scroll.start.1 + (scroll.target.1 - scroll.start.1) * eased,
+            scroll_id,
+            element.as_deref(),
+        );
+        if progress >= 1. {
+            return None;
+        }
+        let current = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
+        scroll.last = (current.x, current.y);
+        Some(scroll)
+    }
+
+    fn perform_an_instant_scroll(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+        scroll_id: ExternalScrollId,
+        element: Option<&Element>,
+    ) {
         let (reflow_phases_run, _) = self.reflow(
             cx,
             ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
@@ -4091,10 +4201,29 @@ impl Window {
                 continue;
             }
             let svg = node.downcast::<SVGSVGElement>().unwrap();
+            svg.anotar_medida();
             if svg.serialize_and_cache_subtree(cx) {
                 node.dirty(cx.no_gc(), NodeDamage::Other);
             }
         }
+    }
+
+    /// Cambio local de Oxido: ver mediasource.rs.
+    pub(crate) fn publicar_fuente_de_video(&self, direccion: &str, fuente: &MediaSource) {
+        self.fuentes_de_video
+            .borrow_mut()
+            .insert(direccion.to_owned(), Dom::from_ref(fuente));
+    }
+
+    pub(crate) fn fuente_de_video(&self, direccion: &str) -> Option<DomRoot<MediaSource>> {
+        self.fuentes_de_video
+            .borrow()
+            .get(direccion)
+            .map(|fuente| DomRoot::from_ref(&**fuente))
+    }
+
+    pub(crate) fn retirar_fuente_de_video(&self, direccion: &str) -> bool {
+        self.fuentes_de_video.borrow_mut().remove(direccion).is_some()
     }
 
     /// Cambio local de Oxido: ver svgsvgelement.rs.
@@ -4336,6 +4465,7 @@ impl Window {
             pending_image_callbacks: Default::default(),
             pending_layout_images: Default::default(),
             pending_images_for_rasterization: Default::default(),
+            fuentes_de_video: DomRefCell::new(HashMapTracedValues::new_fx()),
             svgs_pendientes: Default::default(),
             unminified_css_dir: DomRefCell::new(if unminify_css {
                 Some(unminified_path("unminified-css"))

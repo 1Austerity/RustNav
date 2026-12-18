@@ -119,6 +119,18 @@ impl HTMLVideoElement {
         self.video_height.get()
     }
 
+    /// Cambio local de Oxido: la imagen es la misma que el vídeo, pero encogida.
+    pub(crate) fn is_reduced_frame(&self, width: u32, height: u32) -> bool {
+        let (Some(real_width), Some(real_height)) = (self.video_width.get(), self.video_height.get())
+        else {
+            return false;
+        };
+        let expected = real_height as f64 * width as f64 / real_width.max(1) as f64;
+        width.max(height) >= medios::LADO_MAYOR - 2 &&
+            real_width.max(real_height) > medios::LADO_MAYOR &&
+            (expected - height as f64).abs() <= 4.
+    }
+
     pub(crate) fn set_natural_dimensions(
         &self,
         no_gc: &NoGC,

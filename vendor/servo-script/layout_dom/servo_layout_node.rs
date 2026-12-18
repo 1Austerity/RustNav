@@ -63,6 +63,11 @@ unsafe impl Send for ServoLayoutNode<'_> {}
 unsafe impl Sync for ServoLayoutNode<'_> {}
 
 impl<'dom> ServoLayoutNode<'dom> {
+    /// Cambio local de Oxido: la dirección con la que se vuelve a crear este nodo con `new`.
+    pub fn trusted_address(&self) -> TrustedNodeAddress {
+        unsafe { self.node.unsafe_get().to_trusted_node_address() }
+    }
+
     /// Create a new [`ServoLayoutNode`] for this given [`TrustedNodeAddress`].
     ///
     /// # Safety

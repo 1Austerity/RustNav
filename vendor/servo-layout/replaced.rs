@@ -421,6 +421,24 @@ impl ReplacedContents {
         }
     }
 
+    /// Cambio local de Oxido: el icono que acompaña al texto de una imagen rota.
+    pub(crate) fn broken_image_icon(
+        node: ServoLayoutNode<'_>,
+        context: &LayoutContext,
+    ) -> Option<Self> {
+        let (mut image_info, _) = node.as_image()?;
+        image_info.image.as_ref()?;
+        image_info.showing_broken_image_icon = false;
+        Some(Self {
+            base_fragment_info: node.into(),
+            kind: ReplacedContentKind::Image(image_info),
+            is_content_replacement: false,
+            selected: Default::default(),
+            selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+            natural_size: NaturalSizes::from_width_and_height(16., 16.),
+        })
+    }
+
     #[inline]
     fn is_broken_image(&self) -> bool {
         matches!(&self.kind, ReplacedContentKind::Image(image_info) if image_info.showing_broken_image_icon)
@@ -641,6 +659,20 @@ impl ReplacedContents {
                 };
 
                 if !has_viewbox {
+                    // Cambio local de Oxido: sin `viewBox` el dibujo no se estira, se hace otro
+                    // con la medida que ocupa de verdad.
+                    let differs = |drawn: u32, used: Au| {
+                        (drawn as f32 - used.to_f32_px()).abs() > 1.0 && used > Au::zero()
+                    };
+                    if differs(vector_image.metadata.width, size.width) ||
+                        differs(vector_image.metadata.height, size.height)
+                    {
+                        layout_context
+                            .image_resolver
+                            .pending_svg_elements_for_serialization
+                            .lock()
+                            .push(self.base_fragment_info.tag.unwrap().node.into());
+                    }
                     rect = PhysicalSize::new(
                         vector_image
                             .metadata

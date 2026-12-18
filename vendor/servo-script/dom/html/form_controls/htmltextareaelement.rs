@@ -733,7 +733,7 @@ impl VirtualMethods for HTMLTextAreaElement {
                 // > - textarea elements that do not have a required attribute
                 element.set_state(cx.no_gc(), ElementState::OPTIONAL_, !required);
             },
-            local_name!("rows") => {
+            local_name!("rows") | local_name!("cols") => {
                 // So we can recalculate the effective height based on rows.
                 self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
             },

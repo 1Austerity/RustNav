@@ -21,8 +21,11 @@ use servo_base::text::{RangeAny, Utf8CodeUnits, Utf32CodeUnits, is_bidi_control}
 use smallvec::SmallVec;
 use style::computed_values::font_kerning::T as FontKerning;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
+use style::computed_values::overflow_wrap::T as OverflowWrap;
 use style::computed_values::text_rendering::T as TextRendering;
+use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+use style::computed_values::word_break::T as WordBreak;
 use style::font_face::FontLanguageOverride;
 use style::properties::ComputedValues;
 use style::values::computed::{
@@ -280,6 +283,14 @@ impl TextRunSegment {
             soft_wrap_policy = SegmentStartSoftWrapPolicy::Force;
         }
 
+        let may_break_words = {
+            let style = text_run.inline_styles().style.borrow();
+            let style = style.get_inherited_text();
+            style.text_wrap_mode == TextWrapMode::Wrap &&
+                (style.overflow_wrap != OverflowWrap::Normal ||
+                    style.word_break == WordBreak::BreakWord)
+        };
+
         let mut character_range_start = self.character_range.start;
         for (run_index, run) in self.runs.iter().enumerate() {
             let new_character_range_end = character_range_start + run.character_count();
@@ -291,11 +302,28 @@ impl TextRunSegment {
             }
 
             let run_start = text_run.run_data.character_range_in_ifc_text.start;
+            let mut piece = run.clone();
+            let mut piece_start = character_range_start;
+            // Cambio local de Oxido: `overflow-wrap` y `word-break: break-word`.
+            if may_break_words {
+                while let Some((head, tail)) = ifc.split_overflowing_text(&piece) {
+                    let head_end = piece_start + head.character_count();
+                    ifc.push_shaped_text_slice_to_unbreakable_segment(
+                        head,
+                        text_run,
+                        &self.info,
+                        piece_start - run_start..head_end - run_start,
+                    );
+                    ifc.break_inside_word();
+                    piece = tail;
+                    piece_start = head_end;
+                }
+            }
             ifc.push_shaped_text_slice_to_unbreakable_segment(
-                run.clone(),
+                piece,
                 text_run,
                 &self.info,
-                character_range_start - run_start..new_character_range_end - run_start,
+                piece_start - run_start..new_character_range_end - run_start,
             );
 
             character_range_start = new_character_range_end;

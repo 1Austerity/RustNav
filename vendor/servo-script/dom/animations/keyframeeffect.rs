@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::ffi::CString;
 use std::ops::ControlFlow;
 use std::ptr::NonNull;
@@ -22,10 +23,17 @@ use js::rust::{
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
-    BaseKeyframe, CompositeOperationOrAuto,
+    BaseKeyframe, CompositeOperation, CompositeOperationOrAuto,
 };
+use script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
+use script_bindings::codegen::GenericBindings::SVGElementBinding::SVGElementMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
-use script_bindings::codegen::GenericUnionTypes::UnrestrictedDoubleOrKeyframeEffectOptions;
+use script_bindings::codegen::GenericBindings::AnimationEffectBinding::OptionalEffectTiming;
+use script_bindings::codegen::GenericUnionTypes::{
+    UnrestrictedDoubleOrKeyframeEffectOptions, UnrestrictedDoubleOrString,
+};
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::conversions::StringificationBehavior;
 use script_bindings::error::{Error, Fallible};
 use script_bindings::inheritance::Castable;
@@ -36,7 +44,14 @@ use script_bindings::num::Finite;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
+use servo_arc::Arc as ServoArc;
 use style::parser::ParserContext;
+use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
+use style::properties::{ComputedValues, OwnedPropertyDeclarationId};
+use style::shared_lock::StylesheetGuards;
+use style::values::animated::{Animate, Procedure};
+use style::values::computed::TimingFunction;
+use style::values::generics::easing::TimingKeyword;
 use style::properties::generated::PropertyDeclaration;
 use style::properties::{
     Importance, LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
@@ -47,13 +62,18 @@ use style_traits::{CssWriter, ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
 use crate::dom::Document;
-use crate::dom::animationeffect::AnimationEffect;
+use crate::dom::animation::Animation;
+use crate::dom::animationeffect::{AnimationEffect, apply_easing, parse_easing};
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
     BaseComputedKeyframe, KeyframeEffectMethods,
 };
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::element::Element;
+use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::node::NodeTraits;
+use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::window::Window;
+use crate::layout_dom::ServoDangerousStyleElement;
 
 /// <https://drafts.csswg.org/web-animations-1/#keyframeeffect>
 #[dom_struct]
@@ -70,6 +90,35 @@ pub(crate) struct KeyframeEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
     keyframes: DomRefCell<Vec<Keyframe>>,
+
+    /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-pseudo-selector>
+    pseudo_element: DomRefCell<Option<TracedDOMString>>,
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+    composite: Cell<CompositeOperation>,
+
+    /// Cambio local de Oxido: los fotogramas clave ya convertidos en valores que se pueden
+    /// interpolar. Vacío hasta que el elemento tiene estilo.
+    #[no_trace]
+    #[ignore_malloc_size_of = "valores de estilo, pequeños"]
+    resolved: DomRefCell<Option<Vec<AnimatedProperty>>>,
+}
+
+/// Una propiedad animada y sus valores a lo largo de la animación.
+struct AnimatedProperty {
+    id: OwnedPropertyDeclarationId,
+    /// El valor que tendría el elemento sin la animación.
+    base: AnimationValue,
+    steps: Vec<Step>,
+}
+
+const LINEAR: TimingFunction = TimingFunction::Keyword(TimingKeyword::Linear);
+
+struct Step {
+    offset: f64,
+    easing: TimingFunction,
+    composite: CompositeOperation,
+    value: AnimationValue,
 }
 
 impl KeyframeEffect {
@@ -78,6 +127,9 @@ impl KeyframeEffect {
             animationeffect: AnimationEffect::new_inherited(window),
             target_element: Default::default(),
             keyframes: Default::default(),
+            pseudo_element: Default::default(),
+            composite: Cell::new(CompositeOperation::Replace),
+            resolved: Default::default(),
         }
     }
 
@@ -89,8 +141,230 @@ impl KeyframeEffect {
         reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited(window)), window, proto)
     }
 
-    pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
-        Self::new_with_proto(cx, window, None)
+
+    /// El elemento que se anima. Los pseudoelementos (`::before`…) aún no se admiten.
+    pub(crate) fn target(&self) -> Option<DomRoot<Element>> {
+        if self.pseudo_element.borrow().is_some() {
+            return None;
+        }
+        self.target_element.get()
+    }
+
+    /// Falta algún valor inicial o final, que sale del estilo actual del elemento.
+    fn has_implicit_keyframes(&self) -> bool {
+        let keyframes = self.keyframes.borrow();
+        let declares = |offset: f64, id: &PropertyId| {
+            keyframes
+                .iter()
+                .filter(|keyframe| keyframe.computed_offset == offset)
+                .flat_map(|keyframe| &keyframe.declarations)
+                .any(|declaration| &declaration.property_id == id)
+        };
+        keyframes
+            .iter()
+            .flat_map(|keyframe| &keyframe.declarations)
+            .any(|declaration| {
+                !declares(0., &declaration.property_id) || !declares(1., &declaration.property_id)
+            })
+    }
+
+    /// Convierte los fotogramas clave en valores que se pueden interpolar. Hace falta el
+    /// estilo del elemento; con `flush` se calcula si no lo tiene al día.
+    pub(crate) fn resolve(&self, cx: &mut JSContext, flush: bool) {
+        if self.resolved.borrow().is_some() || self.keyframes.borrow().is_empty() {
+            return;
+        }
+        let Some(target) = self.target() else {
+            return;
+        };
+        let mut style = target.style_without_reflow();
+        if flush && (style.is_none() || self.has_implicit_keyframes()) {
+            style = target.style(cx);
+        }
+        let Some(style) = style else {
+            return;
+        };
+        let resolved = self.resolve_with_style(&target, &style);
+        *self.resolved.borrow_mut() = Some(resolved);
+    }
+
+    fn resolve_with_style(
+        &self,
+        target: &Element,
+        base: &ServoArc<ComputedValues>,
+    ) -> Vec<AnimatedProperty> {
+        let document = target.owner_document();
+        let window = document.window();
+        let mut layout = window.layout_mut();
+        let stylist = layout.stylist_mut();
+        let locks = document.shared_style_locks();
+        let author = locks.author.read();
+        let ua_or_user = locks.ua_or_user.read();
+        let guards = StylesheetGuards {
+            author: &author,
+            ua_or_user: &ua_or_user,
+        };
+
+        let mut properties: Vec<AnimatedProperty> = Vec::new();
+        for keyframe in self.keyframes.borrow().iter() {
+            let mut block = PropertyDeclarationBlock::new();
+            for declaration in &keyframe.declarations {
+                for value in declaration.block.declarations() {
+                    block.push(value.to_physical(base.writing_mode), Importance::Normal);
+                }
+            }
+            if block.is_empty() {
+                continue;
+            }
+            let ids: Vec<OwnedPropertyDeclarationId> = block
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.id().to_owned())
+                .collect();
+            let style = stylist.compute_for_declarations::<ServoDangerousStyleElement<'_>>(
+                &guards,
+                base,
+                ServoArc::new(locks.author.wrap(block)),
+            );
+            let easing = parse_easing(&document, &keyframe.easing_function.str())
+                .map(|easing| easing.to_computed_value_without_context())
+                .unwrap_or(LINEAR);
+            let composite = match keyframe.composite {
+                CompositeOperationOrAuto::Auto => self.composite.get(),
+                CompositeOperationOrAuto::Replace => CompositeOperation::Replace,
+                CompositeOperationOrAuto::Add => CompositeOperation::Add,
+                CompositeOperationOrAuto::Accumulate => CompositeOperation::Accumulate,
+            };
+            for id in ids {
+                let Some(value) = AnimationValue::from_computed_values(id.as_borrowed(), &style)
+                else {
+                    continue;
+                };
+                let step = Step {
+                    offset: keyframe.computed_offset,
+                    easing: easing.clone(),
+                    composite,
+                    value,
+                };
+                if let Some(property) = properties.iter_mut().find(|property| property.id == id) {
+                    property.steps.push(step);
+                    continue;
+                }
+                let Some(base) = AnimationValue::from_computed_values(id.as_borrowed(), base)
+                else {
+                    continue;
+                };
+                properties.push(AnimatedProperty {
+                    id,
+                    base,
+                    steps: vec![step],
+                });
+            }
+        }
+
+        // Lo que no se dice al principio o al final es el valor que ya tiene el elemento.
+        for property in &mut properties {
+            let implicit = |offset| Step {
+                offset,
+                easing: LINEAR,
+                composite: CompositeOperation::Replace,
+                value: property.base.clone(),
+            };
+            let first = property.steps.first().is_none_or(|step| step.offset != 0.);
+            let last = property.steps.last().is_none_or(|step| step.offset != 1.);
+            let (start, end) = (implicit(0.), implicit(1.));
+            if first {
+                property.steps.insert(0, start);
+            }
+            if last {
+                property.steps.push(end);
+            }
+        }
+        properties
+    }
+
+    /// Las propiedades que anima, para saber si otra animación la tapa por completo.
+    pub(crate) fn animated_properties(&self) -> Vec<OwnedPropertyDeclarationId> {
+        self.resolved
+            .borrow()
+            .iter()
+            .flatten()
+            .map(|property| property.id.clone())
+            .collect()
+    }
+
+    /// Añade a `values` lo que vale cada propiedad en este momento de la animación.
+    /// <https://drafts.csswg.org/web-animations-1/#the-effect-value-of-a-keyframe-animation-effect>
+    pub(crate) fn sample(&self, animation: &Animation, values: &mut AnimationValueMap) {
+        let effect = self.upcast::<AnimationEffect>();
+        let Some((progress, _)) =
+            effect.progress(animation.current_time(), animation.playback_rate())
+        else {
+            return;
+        };
+        let duration = effect.duration();
+        for property in self.resolved.borrow().iter().flatten() {
+            let steps = &property.steps;
+            let from_index = steps[..steps.len() - 1]
+                .iter()
+                .rposition(|step| step.offset <= progress && step.offset < 1.)
+                .unwrap_or(0);
+            let (from, to) = (&steps[from_index], &steps[from_index + 1]);
+            let length = to.offset - from.offset;
+            let local = if length > 0. {
+                (progress - from.offset) / length
+            } else {
+                (progress >= to.offset) as u8 as f64
+            };
+            let local = apply_easing(&from.easing, local, false, duration * length);
+
+            let underlying = values.get(&property.id).unwrap_or(&property.base);
+            let composed = |step: &Step| {
+                let procedure = match step.composite {
+                    CompositeOperation::Replace => return step.value.clone(),
+                    CompositeOperation::Add => Procedure::Add,
+                    CompositeOperation::Accumulate => Procedure::Accumulate { count: 1 },
+                };
+                underlying
+                    .animate(&step.value, procedure)
+                    .unwrap_or_else(|()| step.value.clone())
+            };
+            let (from, to) = (composed(from), composed(to));
+            let value = from
+                .animate(&to, Procedure::Interpolate { progress: local })
+                .unwrap_or(if local < 0.5 { from } else { to });
+            values.insert(property.id.clone(), value);
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-commitstyles>
+    pub(crate) fn commit_styles(&self, cx: &mut JSContext, animation: &Animation) -> Fallible<()> {
+        let Some(target) = self.target() else {
+            return Ok(());
+        };
+        self.resolve(cx, true);
+        let mut values = AnimationValueMap::default();
+        self.sample(animation, &mut values);
+        let style = if let Some(element) = target.downcast::<HTMLElement>() {
+            element.Style(cx)
+        } else if let Some(element) = target.downcast::<SVGElement>() {
+            element.Style(cx)
+        } else {
+            return Ok(());
+        };
+        for value in values.values() {
+            let mut text = String::new();
+            if value.uncompute().to_css(&mut text).is_err() {
+                continue;
+            }
+            style.SetProperty(
+                cx,
+                DOMString::from(value.id().name().into_owned()),
+                DOMString::from(text),
+                DOMString::new(),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -99,39 +373,88 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     fn Constructor(
         cx: &mut JSContext,
         window: &Window,
-        _: Option<HandleObject>,
+        proto: Option<HandleObject>,
         target: Option<&Element>,
         keyframes: *mut JSObject,
-        _options: UnrestrictedDoubleOrKeyframeEffectOptions,
-    ) -> DomRoot<KeyframeEffect> {
+        options: UnrestrictedDoubleOrKeyframeEffectOptions,
+    ) -> Fallible<DomRoot<KeyframeEffect>> {
+        rooted!(&in(cx) let keyframes = keyframes);
+
         // Step 1. Create a new KeyframeEffect object, effect.
-        let effect = KeyframeEffect::new(cx, window);
+        let effect = KeyframeEffect::new_with_proto(cx, window, proto);
 
         // Step 2. Set the target element of effect to target.
         effect.target_element.set(target);
 
-        // TODO: Step 3. Set the target pseudo-selector to the result corresponding to
-        // the first matching condition below:
-
-        // TODO: Step 4. Let timing input be the result corresponding to the first matching
-        // condition below:
+        // Step 3. Set the target pseudo-selector.
+        // Step 4. Let timing input be the result corresponding to the first matching condition.
+        // Step 6. Assign the composite property of effect.
+        let timing = match &options {
+            UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
+                OptionalEffectTiming {
+                    delay: None,
+                    direction: None,
+                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)),
+                    easing: None,
+                    endDelay: None,
+                    fill: None,
+                    iterationStart: None,
+                    iterations: None,
+                }
+            },
+            UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+                effect.composite.set(options.composite);
+                *effect.pseudo_element.borrow_mut() =
+                    options.pseudoElement.clone().map(|pseudo| pseudo.traced());
+                OptionalEffectTiming {
+                    delay: Some(options.parent.delay),
+                    direction: Some(options.parent.direction),
+                    duration: Some(match &options.parent.duration {
+                        UnrestrictedDoubleOrString::UnrestrictedDouble(duration) => {
+                            UnrestrictedDoubleOrString::UnrestrictedDouble(*duration)
+                        },
+                        UnrestrictedDoubleOrString::String(duration) => {
+                            UnrestrictedDoubleOrString::String(duration.clone())
+                        },
+                    }),
+                    easing: Some(options.parent.easing.clone()),
+                    endDelay: Some(options.parent.endDelay),
+                    fill: Some(options.parent.fill),
+                    iterationStart: Some(options.parent.iterationStart),
+                    iterations: Some(options.parent.iterations),
+                }
+            },
+        };
 
         // Step 5. Call the procedure to update the timing properties of an animation effect of
         // effect from timing input.
-        // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
-
-        // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
-        // to the corresponding value from options.
-        //
-        // When assigning this property, the error-handling defined for the corresponding setter on the
-        //  KeyframeEffect interface is applied. If the setter requires an exception to be thrown for the value
-        //  specified by options, this procedure must throw the same exception and abort all further steps.
+        effect
+            .upcast::<AnimationEffect>()
+            .update_the_timing_properties(&timing)?;
 
         // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
         // passing keyframes as the input.
-        effect.SetKeyframes(cx, keyframes);
+        effect.SetKeyframes(cx, keyframes.get())?;
 
-        effect
+        Ok(effect)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-target>
+    fn GetTarget(&self) -> Option<DomRoot<Element>> {
+        self.target_element.get()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-pseudoelement>
+    fn GetPseudoElement(&self) -> Option<DOMString> {
+        self.pseudo_element
+            .borrow()
+            .as_ref()
+            .map(|pseudo| pseudo.clone().root())
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+    fn Composite(&self) -> CompositeOperation {
+        self.composite.get()
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes>
@@ -163,9 +486,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
             let base_keyframe = BaseComputedKeyframe {
                 composite: keyframe.composite,
                 offset: keyframe.offset,
-                // FIXME: We don't post-process the offset of keyframes to find suitable offset values for null
-                // keyframe offsets yet, so we just use the offset as-is.
-                computedOffset: keyframe.offset,
+                computedOffset: Finite::new(keyframe.computed_offset),
                 easing: keyframe.easing_function.clone(),
             };
             rooted!(&in(cx) let mut output_keyframe = JS_NewObject(cx, None));
@@ -237,15 +558,18 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-setkeyframes>
-    fn SetKeyframes(&self, cx: &mut JSContext, keyframes: *mut JSObject) {
+    fn SetKeyframes(&self, cx: &mut JSContext, keyframes: *mut JSObject) -> Fallible<()> {
         // > This effect’s set of keyframes is replaced with the result of performing the procedure to
         // > process a keyframes argument. If that procedure throws an exception, this effect’s
         // > keyframes are not modified.
         let document = self.upcast::<AnimationEffect>().window().Document();
-        let Ok(keyframes) = process_a_keyframes_argument(cx, &document, keyframes) else {
-            return;
-        };
+        let keyframes = process_a_keyframes_argument(cx, &document, keyframes)?;
         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
+        *self.resolved.borrow_mut() = None;
+        if let Some(animation) = self.upcast::<AnimationEffect>().animation() {
+            animation.changed(cx, false);
+        }
+        Ok(())
     }
 }
 
@@ -260,18 +584,11 @@ fn process_a_keyframes_argument(
         return Ok(Vec::new());
     }
 
-    // Step 2. Let processed keyframes be an empty sequence of keyframes.
-
     // Step 3. Let method be the result of GetMethod(object, @@iterator).
-    // Step 4. Check the completion record of method.
     // Step 5. Perform the steps corresponding to the first matching condition below:
     rooted!(&in(cx) let iterable = ObjectValue(keyframes));
     let mut keyframes = Vec::new();
     let result = for_of(cx, iterable.handle(), |cx, iterator_element| {
-        // Step 5.3.4 Let nextItem be IteratorValue(next).
-        // Step 5.3.5 Check the completion record of nextItem.
-        // Note: This happens inside the "for_of" call.
-
         // Step 5.3.6 If Type(nextItem) is not Undefined, Null or Object, then throw a TypeError
         // and abort these steps.
         if !iterator_element.is_null_or_undefined() && !iterator_element.is_object() {
@@ -291,13 +608,195 @@ fn process_a_keyframes_argument(
         Ok(ControlFlow::Continue(()))
     });
     match result {
-        Ok(()) => Ok(keyframes),
+        Ok(()) => {},
         Err(ForOfIterationFailure::ValueIsNotIterable) => {
-            // TODO: Step 5, Otherwise:
-            Err(Error::Operation(None))
+            keyframes = process_property_indexed_keyframes(cx, document, iterable.handle())?;
         },
-        Err(ForOfIterationFailure::JSFailed) => Err(Error::JSFailed),
-        Err(ForOfIterationFailure::Other(error)) => Err(error),
+        Err(ForOfIterationFailure::JSFailed) => return Err(Error::JSFailed),
+        Err(ForOfIterationFailure::Other(error)) => return Err(error),
+    }
+
+    // Step 6. If processed keyframes is not loosely sorted by offset, throw a TypeError.
+    // Step 7. If there exist any keyframe whose offset is less than zero or greater than one,
+    // throw a TypeError.
+    let mut last_offset = 0.;
+    for offset in keyframes.iter().filter_map(|keyframe| keyframe.offset) {
+        if *offset < last_offset || *offset > 1. {
+            return Err(Error::Type(
+                c"Keyframe offsets must be between 0 and 1, in ascending order".to_owned(),
+            ));
+        }
+        last_offset = *offset;
+    }
+
+    // Step 8. For each frame in processed keyframes, parse its easing.
+    if keyframes
+        .iter()
+        .any(|keyframe| parse_easing(document, &keyframe.easing_function.str()).is_none())
+    {
+        return Err(Error::Type(
+            c"\"easing\" is not a valid timing function".to_owned(),
+        ));
+    }
+
+    compute_missing_keyframe_offsets(&mut keyframes);
+    Ok(keyframes)
+}
+
+/// <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>
+fn compute_missing_keyframe_offsets(keyframes: &mut [Keyframe]) {
+    let count = keyframes.len();
+    if count == 0 {
+        return;
+    }
+    let mut offsets: Vec<Option<f64>> = keyframes
+        .iter()
+        .map(|keyframe| keyframe.offset.map(|offset| *offset))
+        .collect();
+    if count > 1 {
+        offsets[0].get_or_insert(0.);
+    }
+    offsets[count - 1].get_or_insert(1.);
+    let mut previous = 0;
+    for index in 0..count {
+        let Some(offset) = offsets[index] else {
+            continue;
+        };
+        let start = offsets[previous].unwrap_or(0.);
+        let gap = (index - previous) as f64;
+        for missing in previous + 1..index {
+            offsets[missing] = Some(start + (offset - start) * (missing - previous) as f64 / gap);
+        }
+        previous = index;
+    }
+    for (keyframe, offset) in keyframes.iter_mut().zip(offsets) {
+        keyframe.computed_offset = offset.unwrap_or(0.);
+    }
+}
+
+/// La forma `{ opacity: [0, 1], easing: 'ease' }`, el último caso del paso 5 de
+/// <https://drafts.csswg.org/web-animations-1/#process-a-keyframes-argument>.
+fn process_property_indexed_keyframes(
+    cx: &mut JSContext,
+    document: &Document,
+    input: HandleValue,
+) -> Fallible<Vec<Keyframe>> {
+    rooted!(&in(cx) let object = input.to_object());
+    let properties = get_property_declarations(cx, object.handle())?;
+    let urlextradata = document.url().into_url().into();
+    let mut parser_context = parser_context_for_document(
+        document,
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &urlextradata,
+    );
+
+    let mut keyframes: Vec<Keyframe> = Vec::new();
+    let (mut offsets, mut easings, mut composites) = (Vec::new(), Vec::new(), Vec::new());
+    for (property, values) in properties {
+        let property = match property {
+            Property::Css(property) => property,
+            Property::Offset => {
+                offsets = values;
+                continue;
+            },
+            Property::Easing => {
+                easings = values;
+                continue;
+            },
+            Property::Composite => {
+                composites = values;
+                continue;
+            },
+        };
+        let count = values.len();
+        for (index, value) in values.iter().enumerate() {
+            let offset = if count == 1 {
+                1.
+            } else {
+                index as f64 / (count - 1) as f64
+            };
+            let position = keyframes.partition_point(|other| other.computed_offset < offset);
+            if keyframes
+                .get(position)
+                .is_none_or(|other| other.computed_offset != offset)
+            {
+                keyframes.insert(
+                    position,
+                    Keyframe {
+                        offset: None,
+                        computed_offset: offset,
+                        easing_function: DOMString::from("linear"),
+                        composite: CompositeOperationOrAuto::Auto,
+                        declarations: Vec::new(),
+                    },
+                );
+            }
+            if let Some(declaration) =
+                parse_single_property_declaration(property, &value.str(), &mut parser_context)
+            {
+                keyframes[position].declarations.push(declaration);
+            }
+        }
+    }
+
+    for (index, keyframe) in keyframes.iter_mut().enumerate() {
+        if let Some(offset) = offsets.get(index) {
+            keyframe.offset = offset
+                .str()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(Finite::new);
+        }
+        if !easings.is_empty() {
+            keyframe.easing_function = easings[index % easings.len()].clone();
+        }
+        if !composites.is_empty() {
+            keyframe.composite = match &*composites[index % composites.len()].str() {
+                "replace" => CompositeOperationOrAuto::Replace,
+                "add" => CompositeOperationOrAuto::Add,
+                "accumulate" => CompositeOperationOrAuto::Accumulate,
+                _ => CompositeOperationOrAuto::Auto,
+            };
+        }
+    }
+    Ok(keyframes)
+}
+
+/// Lo que puede llevar un fotograma clave.
+enum Property {
+    Css(NonCustomPropertyId),
+    Offset,
+    Easing,
+    Composite,
+}
+
+/// Un valor suelto o una lista de ellos, como texto.
+fn read_property_values(cx: &mut JSContext, value: HandleValue) -> Fallible<Vec<DOMString>> {
+    if value.is_object() {
+        let mut values = Vec::new();
+        let result = for_of(cx, value, |cx, element| {
+            values.push(to_dom_string(cx, element).map_err(ForOfIterationFailure::Other)?);
+            Ok(ControlFlow::Continue(()))
+        });
+        match result {
+            Ok(()) => return Ok(values),
+            Err(ForOfIterationFailure::ValueIsNotIterable) => {},
+            Err(ForOfIterationFailure::JSFailed) => return Err(Error::JSFailed),
+            Err(ForOfIterationFailure::Other(error)) => return Err(error),
+        }
+    }
+    Ok(vec![to_dom_string(cx, value)?])
+}
+
+fn to_dom_string(cx: &mut JSContext, value: HandleValue) -> Fallible<DOMString> {
+    match DOMString::from_jsval(cx, value, StringificationBehavior::Default) {
+        Ok(ConversionResult::Success(value)) => Ok(value),
+        Ok(ConversionResult::Failure(message)) => Err(Error::Operation(
+            message.to_str().ok().map(|message| message.to_owned()),
+        )),
+        Err(_) => Err(Error::JSFailed),
     }
 }
 
@@ -305,6 +804,7 @@ fn process_a_keyframes_argument(
 #[derive(JSTraceable, MallocSizeOf)]
 struct Keyframe {
     offset: Option<Finite<f64>>,
+    computed_offset: f64,
     easing_function: DOMString,
     composite: CompositeOperationOrAuto,
     declarations: Vec<KeyframePropertyDeclaration>,
@@ -358,6 +858,7 @@ fn process_a_keyframe_like_object(
     };
     let mut keyframe_output = Keyframe {
         offset: keyframe_output.offset,
+        computed_offset: 0.,
         easing_function: keyframe_output.easing,
         composite: keyframe_output.composite,
         declarations: Vec::new(),
@@ -384,8 +885,15 @@ fn process_a_keyframe_like_object(
     rooted!(&in(cx) let object = keyframe_input.to_object());
 
     // Steps 2 - 6 are in get_property_declarations
-    keyframe_output.declarations =
-        get_property_declarations(cx, object.handle(), &mut parser_context)?;
+    keyframe_output.declarations = get_property_declarations(cx, object.handle())?
+        .into_iter()
+        .filter_map(|(property, values)| {
+            let Property::Css(property) = property else {
+                return None;
+            };
+            parse_single_property_declaration(property, &values.first()?.str(), &mut parser_context)
+        })
+        .collect();
 
     // Step 7. Return keyframe output.
     Ok(keyframe_output)
@@ -396,8 +904,7 @@ fn process_a_keyframe_like_object(
 fn get_property_declarations(
     cx: &mut JSContext,
     object: HandleObject,
-    parser_context: &mut ParserContext<'_>,
-) -> Fallible<Vec<KeyframePropertyDeclaration>> {
+) -> Fallible<Vec<(Property, Vec<DOMString>)>> {
     // The spec tells us to iterate over all animatable properties and see if they're defined
     // on the object. Instead we can iterate over the own properties of the object and see
     // if they're animated properties, that's easier.
@@ -424,10 +931,15 @@ fn get_property_declarations(
         };
         let property_name = unsafe { jsstr_to_string(cx, js_string) };
 
-        let Some(property_id) = lookup_css_property_by_idl_attribute_name(&property_name) else {
-            continue;
+        let property = match &*property_name {
+            "offset" => Property::Offset,
+            "easing" => Property::Easing,
+            "composite" => Property::Composite,
+            name => match lookup_css_property_by_idl_attribute_name(name) {
+                Some(property) => Property::Css(property),
+                None => continue,
+            },
         };
-        debug_assert!(property_id.is_animatable());
 
         // Step 6.1 Let raw value be the result of calling the [[Get]] internal method on keyframe input,
         // with property name as the property key and keyframe input as the receiver.
@@ -449,39 +961,16 @@ fn get_property_declarations(
         // Otherwise,
         // Let property values be the result of converting raw value to a DOMString using the procedure
         // for converting an ECMAScript value to a DOMString [WEBIDL].
-        let property_value = match DOMString::from_jsval(
-            cx,
-            property_value.handle(),
-            StringificationBehavior::Default,
-        ) {
-            Ok(ConversionResult::Success(property_value)) => property_value,
-            Ok(ConversionResult::Failure(error_message)) => {
-                return Err(Error::Operation(
-                    error_message
-                        .to_str()
-                        .ok()
-                        .map(|message| message.to_owned()),
-                ));
-            },
-            Err(_) => return Err(Error::JSFailed),
-        };
+        let property_values = read_property_values(cx, property_value.handle())?;
 
         // Step 6.4 Calculate the normalized property name as the result of applying the IDL attribute name
         // to animation property name algorithm to property name.
         // Note: Due to the way our implementation differs from the spec (refer to the comment at
         // the top of this function), we already have the normalized property name.
 
-        // Parse the property value as a value for the given animatable CSS property.
-        // The specification continues to treat the value as a plain string, but there's not much point.
-        let Some(declaration) =
-            parse_single_property_declaration(property_id, &property_value.str(), parser_context)
-        else {
-            continue;
-        };
-
         // Step 6.5 Add a property to keyframe output with normalized property name as the property name,
         // and property values as the property value.
-        declarations.push(declaration);
+        declarations.push((property, property_values));
     }
 
     Ok(declarations)

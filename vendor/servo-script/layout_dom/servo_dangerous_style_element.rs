@@ -29,7 +29,7 @@ use style::bloom::each_relevant_element_hash;
 use style::context::SharedStyleContext;
 use style::data::{ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
-use style::properties::{ComputedValues, PropertyDeclarationBlock};
+use style::properties::{ComputedValues, Importance, PropertyDeclarationBlock};
 use style::selector_parser::{
     AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
     SelectorImpl, extended_filtering,
@@ -68,6 +68,18 @@ unsafe impl Send for ServoDangerousStyleElement<'_> {}
 unsafe impl Sync for ServoDangerousStyleElement<'_> {}
 
 impl<'dom> ServoDangerousStyleElement<'dom> {
+    /// Cambio local de Oxido: apunta el tamaño de un contenedor y devuelve el que tenía.
+    ///
+    /// # Safety
+    ///
+    /// Solo desde el hilo principal, sin ningún otro trabajo de estilo o maquetación en marcha.
+    pub unsafe fn replace_container_size(
+        &self,
+        size: Option<Size2D<app_units::Au>>,
+    ) -> Option<Size2D<app_units::Au>> {
+        unsafe { self.element.replace_container_size_for_layout(size) }
+    }
+
     pub(crate) fn rooted(self) -> DomRoot<Element> {
         DomRoot::from_ref(unsafe { self.element.as_ref() })
     }
@@ -181,11 +193,24 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
-        context.animations.get_animation_declarations(
+        let declarations = context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
             &document.shared_style_locks().author,
-        )
+        );
+        // Cambio local de Oxido: las animaciones de script van por encima de las de CSS.
+        let Some(from_script) = self.element.script_animation_rule_for_layout() else {
+            return declarations;
+        };
+        let Some(declarations) = declarations else {
+            return Some(from_script.clone());
+        };
+        let guard = &context.guards.author;
+        let mut block = declarations.read_with(guard).clone();
+        for declaration in from_script.read_with(guard).declarations() {
+            block.push(declaration.clone(), Importance::Normal);
+        }
+        Some(Arc::new(document.shared_style_locks().author.wrap(block)))
     }
 
     fn transition_rule(
@@ -194,11 +219,25 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
-        context.animations.get_transition_declarations(
+        let declarations = context.animations.get_transition_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
             &document.shared_style_locks().author,
-        )
+        )?;
+        // Cambio local de Oxido: cada paso de una animación de script parece un cambio de
+        // estilo, pero no debe disparar transiciones en esas mismas propiedades.
+        let Some(from_script) = self.element.script_animation_rule_for_layout() else {
+            return Some(declarations);
+        };
+        let guard = &context.guards.author;
+        let animated = from_script.read_with(guard);
+        let mut block = PropertyDeclarationBlock::new();
+        for declaration in declarations.read_with(guard).declarations() {
+            if !animated.contains(declaration.id()) {
+                block.push(declaration.clone(), Importance::Normal);
+            }
+        }
+        Some(Arc::new(document.shared_style_locks().author.wrap(block)))
     }
 
     fn state(&self) -> ElementState {
@@ -367,9 +406,10 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         // This is not used for pseudo elements currently so we can use the non-pseudo key.
         let key = AnimationSetKey::new_for_non_pseudo(self.as_node().opaque());
         self.may_have_animations() &&
-            context
-                .animations
-                .has_active_animations_or_transitions(&key)
+            (self.element.script_animation_rule_for_layout().is_some() ||
+                context
+                    .animations
+                    .has_active_animations_or_transitions(&key))
     }
 
     fn has_css_animations(
@@ -463,8 +503,13 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        // Cambio local de Oxido: el tamaño que tenía la última vez que se maquetó.
+        let size = self
+            .element
+            .container_size_for_layout()
+            .filter(|_| !display.is_contents());
+        Size2D::new(size.map(|size| size.width), size.map(|size| size.height))
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

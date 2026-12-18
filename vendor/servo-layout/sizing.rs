@@ -29,6 +29,7 @@ pub(crate) enum IntrinsicSizingMode {
     /// or max-content size. Note this is based on the outer size of the box,
     /// and takes into account the relevant sizing properties of the element.
     /// <https://drafts.csswg.org/css-sizing-3/#contributions>
+    #[allow(dead_code)]
     Contribution,
     /// Used to refer to a min-content size or max-content size.
     /// This is the size based on the contents of an element, without regard for its context.

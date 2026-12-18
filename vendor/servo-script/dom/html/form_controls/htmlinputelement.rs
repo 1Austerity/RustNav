@@ -2584,6 +2584,8 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("size") => {
                 let size = mutation.new_value(attr).map(|value| value.as_uint());
                 self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
+                // Cambio local de Oxido: el ancho natural del campo depende de `size`.
+                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
             },
             local_name!("type") => {
                 let element = self.upcast::<Element>();

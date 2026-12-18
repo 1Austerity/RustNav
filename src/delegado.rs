@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use euclid::Scale;
 use servo::{
     AllowOrDenyRequest, AuthenticationRequest, CreateNewWebViewRequest, EmbedderControl,
-    EmbedderControlId, LoadStatus, NavigationRequest, Notification, OffscreenRenderingContext,
+    EmbedderControlId, LoadStatus, MediaSessionEvent, NavigationRequest, Notification,
+    OffscreenRenderingContext, UserContentManager,
     PermissionRequest, RenderingContext, ServoDelegate, WebResourceLoad, WebResourceResponse,
     WebView, WebViewDelegate, WebViewId,
 };
@@ -46,15 +47,26 @@ pub struct Delegado {
     pub avisos: RefCell<Vec<Aviso>>,
     pub ventana: Rc<Window>,
     pub lienzo: Rc<OffscreenRenderingContext>,
+    pub contenidos: Rc<UserContentManager>,
     pub bloquear: Cell<bool>,
     pub bloquear_emergentes: Cell<bool>,
     pub sin_escudo: RefCell<Vec<String>>,
     /// Último clic o tecla del usuario y la página que lo recibió; cada gesto
     /// autoriza una sola acción de esa misma página.
     pub gesto: Cell<Option<(WebViewId, Instant)>>,
+    /// Última vez que avanzó un vídeo o una canción en cada página.
+    pub reproduciendo: RefCell<Vec<(WebViewId, Instant)>>,
 }
 
 impl Delegado {
+    /// La página está reproduciendo algo ahora mismo.
+    pub fn reproduce(&self, vista: WebViewId) -> bool {
+        self.reproduciendo
+            .borrow()
+            .iter()
+            .any(|(id, t)| *id == vista && t.elapsed() < Duration::from_secs(2))
+    }
+
     fn consumir_gesto(&self, vista: WebViewId) -> bool {
         let gesto = self.gesto.take();
         match gesto {
@@ -112,6 +124,14 @@ impl WebViewDelegate for Delegado {
         self.ventana.request_redraw();
     }
 
+    fn notify_media_session_event(&self, vista: WebView, suceso: MediaSessionEvent) {
+        if let MediaSessionEvent::SetPositionState(_) = suceso {
+            let mut lista = self.reproduciendo.borrow_mut();
+            lista.retain(|(id, t)| *id != vista.id() && t.elapsed() < Duration::from_secs(2));
+            lista.push((vista.id(), Instant::now()));
+        }
+    }
+
     fn notify_closed(&self, vista: WebView) {
         self.avisar(Aviso::Cerrada(vista.id()));
     }
@@ -138,6 +158,7 @@ impl WebViewDelegate for Delegado {
         let vista = peticion
             .builder(self.lienzo.clone() as Rc<dyn RenderingContext>)
             .hidpi_scale_factor(Scale::new(self.ventana.scale_factor() as f32))
+            .user_content_manager(self.contenidos.clone())
             .delegate(padre.delegate())
             .build();
         self.avisar(Aviso::Nueva(vista));

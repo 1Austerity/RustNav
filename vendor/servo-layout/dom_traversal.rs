@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::borrow::Cow;
 use std::ops::Deref;
 
@@ -12,15 +13,16 @@ use layout_api::{
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use style::dom::NodeInfo;
+use web_atoms::{local_name, ns};
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::generics::counters::{Content, ContentItem};
 use style::values::specified::Quotes;
 
 use crate::context::LayoutContext;
+use crate::counter_representation::represent;
 use crate::dom::{BoxSlot, LayoutBox, NodeExt};
 use crate::flow::inline::SharedInlineStyles;
-use crate::lists::generate_counter_representation;
 use crate::quotes::quotes_for_lang;
 use crate::replaced::ReplacedContents;
 use crate::style_ext::{
@@ -329,6 +331,8 @@ impl Contents {
         );
         if is_widget {
             Self::Widget(NonReplacedContents::OfElement)
+        } else if let Some(items) = alternative_of_broken_image(node, context) {
+            Self::for_pseudo_element(items)
         } else if let Some(replaced) = ReplacedContents::for_element(node, context) {
             Self::Replaced(replaced)
         } else {
@@ -364,6 +368,35 @@ impl NonReplacedContents {
     }
 }
 
+/// Cambio local de Oxido: una imagen rota con texto alternativo se comporta como ese texto, con el
+/// icono delante. Con el texto vacío no ocupa nada.
+/// <https://html.spec.whatwg.org/multipage/#images-3>
+fn alternative_of_broken_image(
+    node: ServoLayoutNode<'_>,
+    context: &LayoutContext,
+) -> Option<Vec<PseudoElementContentItem>> {
+    let element = node.as_html_element()?;
+    if *element.local_name() != local_name!("img") || !node.showing_broken_image_icon() {
+        return None;
+    }
+    let text = element.attribute_as_str(&ns!(), &local_name!("alt"))?;
+    if matches!(
+        node.style(&context.style_context).get_counters().content,
+        Content::Items(_)
+    ) {
+        return None;
+    }
+    if text.trim().is_empty() {
+        return Some(vec![]);
+    }
+    let mut items = Vec::with_capacity(2);
+    if let Some(icon) = ReplacedContents::broken_image_icon(node, context) {
+        items.push(PseudoElementContentItem::Replaced(icon));
+    }
+    items.push(PseudoElementContentItem::Text(text.to_owned()));
+    Some(items)
+}
+
 fn get_quote_from_pair<I, S>(item: &ContentItem<I>, opening: &S, closing: &S) -> String
 where
     S: ToString + ?Sized,
@@ -380,6 +413,9 @@ pub(crate) fn generate_pseudo_element_content(
     pseudo_element_info: &NodeAndStyleInfo,
     context: &LayoutContext,
 ) -> Vec<PseudoElementContentItem> {
+    // Cambio local de Oxido: ver counters.rs.
+    let counters = context.counters_for(pseudo_element_info);
+    let quote_depth = Cell::new(counters.quote_depth);
     match &pseudo_element_info.style.get_counters().content {
         Content::Items(items) => {
             items
@@ -395,10 +431,20 @@ pub(crate) fn generate_pseudo_element_content(
                                 .map(PseudoElementContentItem::Replaced)
                         },
                         ContentItem::OpenQuote | ContentItem::CloseQuote => {
-                            // TODO(xiaochengh): calculate quote depth
+                            let depth = quote_depth.get();
+                            let depth = if matches!(item, ContentItem::OpenQuote) {
+                                quote_depth.set(depth + 1);
+                                depth
+                            } else if depth == 0 {
+                                // Una comilla de cierre sin la de apertura no se dibuja.
+                                return None;
+                            } else {
+                                quote_depth.set(depth - 1);
+                                depth - 1
+                            };
                             let maybe_quote = match &pseudo_element_info.style.get_list().quotes {
                                 Quotes::QuoteList(quote_list) => {
-                                    quote_list.0.first().map(|quote_pair| {
+                                    quote_list.0.get(depth.min(quote_list.0.len().saturating_sub(1))).map(|quote_pair| {
                                         get_quote_from_pair(
                                             item,
                                             &*quote_pair.opening,
@@ -408,7 +454,7 @@ pub(crate) fn generate_pseudo_element_content(
                                 },
                                 Quotes::Auto => {
                                     let lang = &pseudo_element_info.style.get_font()._x_lang;
-                                    let quotes = quotes_for_lang(lang.0.as_ref(), 0);
+                                    let quotes = quotes_for_lang(lang.0.as_ref(), depth);
                                     Some(get_quote_from_pair(
                                         item,
                                         &quotes.opening,
@@ -418,13 +464,25 @@ pub(crate) fn generate_pseudo_element_content(
                             };
                             maybe_quote.map(PseudoElementContentItem::Text)
                         },
-                        ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
-                            // TODO: Add support for counters, this assumes a value of 0.
-                            Some(PseudoElementContentItem::Text(
-                                generate_counter_representation(style).to_string(),
-                            ))
+                        ContentItem::Counter(name, style) => Some(PseudoElementContentItem::Text(
+                            represent(context, style, counters.value(&name.0)),
+                        )),
+                        ContentItem::Counters(name, separator, style) => {
+                            let values = counters.values(&name.0);
+                            let texts = values
+                                .iter()
+                                .map(|value| represent(context, style, *value))
+                                .collect::<Vec<_>>();
+                            Some(PseudoElementContentItem::Text(texts.join(separator)))
                         },
-                        ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
+                        ContentItem::NoOpenQuote => {
+                            quote_depth.set(quote_depth.get() + 1);
+                            None
+                        },
+                        ContentItem::NoCloseQuote => {
+                            quote_depth.set(quote_depth.get().saturating_sub(1));
+                            None
+                        },
                     }
                 })
                 .collect()

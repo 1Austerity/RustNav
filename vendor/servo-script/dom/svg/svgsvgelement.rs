@@ -12,7 +12,7 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::SVGElementData;
+use layout_api::{BoxAreaType, SVGElementData};
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
@@ -45,6 +45,12 @@ pub(crate) struct SVGSVGElement {
     viewbox_ratio: Cell<Option<f32>>,
     /// Cambio local de Oxido: ya está anotado para volver a prepararse.
     pendiente: Cell<bool>,
+    /// Cambio local de Oxido: lo que ocupa en la página, para los que no tienen `viewBox`.
+    medida: Cell<Option<(f32, f32)>>,
+    /// Cambio local de Oxido: tiene texto, así que depende de las fuentes de la página.
+    con_texto: Cell<bool>,
+    /// Cambio local de Oxido: cuenta las veces que han cambiado las fuentes.
+    version: Cell<u32>,
     // The XML source of subtree rooted at this SVG element, serialized into
     // a base64 encoded `data:` url. This is cached to avoid recomputation
     // on each layout and must be invalidated when the subtree changes.
@@ -63,6 +69,9 @@ impl SVGSVGElement {
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
             pendiente: Default::default(),
+            medida: Default::default(),
+            con_texto: Default::default(),
+            version: Default::default(),
             cached_serialized_data_url: Default::default(),
         }
     }
@@ -99,11 +108,14 @@ impl SVGSVGElement {
             [x, y, ancho, alto] => Some((x, y, ancho, alto)),
             _ => None,
         };
-        let xml = super::serializador::serializar(cx.no_gc(), elemento, caja);
+        let xml =
+            super::serializador::serializar(cx.no_gc(), elemento, caja, self.medida.get());
+        self.con_texto.set(xml.contains("<text"));
         let codificado = base64::engine::general_purpose::STANDARD.encode(xml);
         let direccion = format!(
-            "data:image/svg+xml;base64,{codificado}#svg-{}",
-            self.uuid.as_simple()
+            "data:image/svg+xml;base64,{codificado}#svg-{}-{}",
+            self.uuid.as_simple(),
+            self.version.get()
         );
         let nueva = ServoUrl::parse(&direccion).map_err(|error| {
             error!("Unable to parse serialized SVG data url: {error}");
@@ -117,6 +129,40 @@ impl SVGSVGElement {
         }
         *self.cached_serialized_data_url.borrow_mut() = Some(nueva);
         true
+    }
+
+    /// Apunta lo que ocupa en la página tras maquetar.
+    pub(crate) fn anotar_medida(&self) {
+        let elemento = self.upcast::<Element>();
+        if elemento.has_attribute(&local_name!("viewBox")) {
+            return;
+        }
+        let caja = self.owner_window().box_area_query_without_reflow(
+            self.upcast::<Node>(),
+            BoxAreaType::Content,
+            true,
+        );
+        if let Some(caja) = caja &&
+            !caja.is_empty()
+        {
+            self.medida
+                .set(Some((caja.width().to_f32_px(), caja.height().to_f32_px())));
+        }
+    }
+
+    /// Ha llegado una fuente: los dibujos con texto hay que rehacerlos.
+    pub(crate) fn fuentes_cambiadas(no_gc: &NoGC, documento: &Document) {
+        for nodo in documento
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::Yes)
+        {
+            if let Some(svg) = nodo.downcast::<SVGSVGElement>() &&
+                svg.con_texto.get()
+            {
+                svg.version.set(svg.version.get().wrapping_add(1));
+                svg.contenido_cambiado(no_gc);
+            }
+        }
     }
 
     fn olvidar_imagen(&self, url: &ServoUrl) {
@@ -189,13 +235,30 @@ impl SVGSVGElement {
     }
 }
 
+/// Ancho entre alto de un `viewBox` válido.
+fn proporcion_de_vista(texto: &str) -> Option<f32> {
+    let mut numeros = texto
+        .split(|c| char_is_whitespace(c) || c == ',')
+        .filter(|parte| !parte.is_empty())
+        .map(|parte| parse_double(parte).ok());
+    let (_, _) = (numeros.next()??, numeros.next()??);
+    let (ancho, alto) = (numeros.next()??, numeros.next()??);
+    (numeros.next().is_none() && ancho > 0. && alto > 0.).then_some((ancho / alto) as f32)
+}
+
 impl<'dom> LayoutDom<'dom, SVGSVGElement> {
     pub(crate) fn data(self) -> SVGElementData<'dom> {
         let svg_id = self.unsafe_get().uuid;
         let element = self.upcast::<Element>();
         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
-        let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
+        // Cambio local de Oxido: al copiar el elemento (plantillas, `cloneNode`) se copia el
+        // atributo pero no la proporción ya calculada, y el dibujo salía a 300×150.
+        let view_box_ratio = self.unsafe_get().viewbox_ratio.get().or_else(|| {
+            element
+                .get_attr_val_for_layout(&ns!(), &local_name!("viewBox"))
+                .and_then(proporcion_de_vista)
+        });
         SVGElementData {
             source: self
                 .unsafe_get()

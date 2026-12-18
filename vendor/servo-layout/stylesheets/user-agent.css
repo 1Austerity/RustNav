@@ -56,6 +56,7 @@ listing, plaintext, pre, xmp {
 }
 
 dialog:not([open]) { display: none; }
+dialog[open] { display: block; }
 dialog {
   position: absolute;
   inset-inline-start: 0; inset-inline-end: 0;

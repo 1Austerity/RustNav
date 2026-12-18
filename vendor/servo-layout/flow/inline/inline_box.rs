@@ -270,14 +270,7 @@ impl InlineBoxContainerState {
     }
 
     pub(super) fn calculate_space_above_baseline(&self) -> Au {
-        let font_metrics = &self.base.font_metrics;
-        let (ascent, descent, line_gap) = (
-            font_metrics.ascent,
-            font_metrics.descent,
-            font_metrics.line_gap,
-        );
-        let leading = line_gap - (ascent + descent);
-        leading.scale_by(0.5) + ascent
+        self.base.font_metrics.ascent
     }
 
     pub(super) fn should_clone_pbm(&self) -> bool {

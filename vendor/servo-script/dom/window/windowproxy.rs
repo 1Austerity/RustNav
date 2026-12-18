@@ -2057,15 +2057,18 @@ impl WindowOrDissimilarOriginWindow {
         cx: &mut CurrentRealm,
         id: HandleId,
     ) -> Option<DomRoot<WindowProxy>> {
-        // TODO: We cannot yet enumerate cross-origin child navigable target names.
-        let Self::Window(window) = &self else {
-            return None;
-        };
-
         let name = jsid_to_string(cx, id)?;
         if name.is_empty() {
             return None;
         }
+        // Cambio local de Oxido: la ventana vive en otro hilo y solo se conocen los nombres de los
+        // marcos que están en este, que son justo los del mismo origen que quien pregunta. Lo usan
+        // los recuadros de terceros formados por varios marcos (reCAPTCHA, pagos).
+        let Self::Window(window) = &self else {
+            return (0..self.iframe_count())
+                .filter_map(|index| self.window_proxy_for_child_navigable_at_index(index))
+                .find(|window_proxy| window_proxy.get_name() == name);
+        };
         window
             .Document()
             .iframes()

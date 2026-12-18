@@ -8,7 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
@@ -23,7 +23,7 @@ use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
+    ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
@@ -90,8 +90,9 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
+use crate::counters::CounterMap;
 use crate::display_list::{
-    DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+    DisplayListBuilder, HitTest, MaskImageCache, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -105,7 +106,7 @@ use crate::query::{
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
-use crate::{BoxTree, FragmentTree};
+use crate::{BoxTree, FragmentTree, counters, has_invalidation};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
 // which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
@@ -164,6 +165,13 @@ pub struct LayoutThread {
 
     /// Whether or not user agent stylesheets have been added to the Stylist or not.
     have_added_user_agent_stylesheets: bool,
+
+    /// Cambio local de Oxido: la página usa `container-type`.
+    has_size_containers: Cell<bool>,
+
+    /// Cambio local de Oxido: el documento numera algo, y los valores de la última vez.
+    uses_counters: Cell<bool>,
+    counters: RefCell<Arc<CounterMap>>,
 
     // A vector of parsed `DocumentStyleSheet`s representing the corresponding `UserStyleSheet`s
     // associated with the `WebView` to which this `Layout` belongs. The `DocumentStylesheet`s might
@@ -236,6 +244,9 @@ pub struct LayoutThread {
     /// Handler for all Paint Timings
     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
 
+    /// Cambio local de Oxido: las máscaras de CSS que ya tiene la gráfica.
+    mask_images: RefCell<MaskImageCache>,
+
     /// The Container Timing records produced by the display list build of the reflow
     /// currently in progress, waiting to be handed to script on the [`ReflowResult`].
     /// Paint receives only their [`servo_base::id::ContainerTimingID`]s, via the display
@@ -277,11 +288,20 @@ impl Drop for LayoutThread {
             .font_context
             .collect_unused_webrender_resources(true /* all */);
         self.paint_api
-            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys)
+            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+        self.mask_images.get_mut().clear(&self.paint_api);
     }
 }
 
 impl Layout for LayoutThread {
+    fn invalidations_for_mutation(
+        &self,
+        node: TrustedNodeAddress,
+        inserted: bool,
+    ) -> Vec<(TrustedNodeAddress, RestyleHint)> {
+        has_invalidation::invalidations_for_mutation(&self.stylist, node, inserted)
+    }
+
     fn device(&self) -> &Device {
         self.stylist.device()
     }
@@ -743,7 +763,7 @@ impl Layout for LayoutThread {
             profile_time::ProfilerCategory::Layout,
             self.profiler_metadata(),
             self.time_profiler_chan.clone(),
-            || with_layout_state(|| self.handle_reflow(reflow_request)),
+            || with_layout_state(|| self.reflow_with_recovery(reflow_request)),
         )
     }
 
@@ -921,6 +941,9 @@ impl LayoutThread {
             image_cache: config.image_cache,
             font_context: config.font_context,
             have_added_user_agent_stylesheets: false,
+            has_size_containers: Cell::new(false),
+            uses_counters: Cell::new(false),
+            counters: Default::default(),
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
@@ -937,6 +960,7 @@ impl LayoutThread {
             previously_highlighted_dom_node: Cell::new(None),
             top_layer: Default::default(),
             paint_timing_handler: Default::default(),
+            mask_images: Default::default(),
             pending_container_timing_records: Default::default(),
             user_stylesheets: config.user_stylesheets,
             accessibility_active: Cell::new(false),
@@ -1119,13 +1143,60 @@ impl LayoutThread {
             webview_id = tracing::field::display(self.webview_id),
         )
     )]
-    fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
-        self.maybe_print_reflow_event(&reflow_request);
+    /// Cambio local de Oxido: un fallo del motor al maquetar no se lleva por delante la página. Se
+    /// repite todo desde cero y, si vuelve a fallar, la página conserva lo último que se dibujó.
+    fn reflow_with_recovery(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        if self.can_skip_reflow_request_entirely(&reflow_request) {
+        for _ in 0..2 {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.maybe_panic_for_testing();
+                self.handle_reflow(&mut reflow_request)
+            }));
+            if let Ok(result) = result {
+                return result;
+            }
+            // Sin cambios de estilo pendientes, las cajas que ya había siguen siendo buenas.
+            if reflow_request.restyle.is_some() {
+                *self.box_tree.borrow_mut() = None;
+                *self.fragment_tree.borrow_mut() = None;
+                *self.stacking_context_tree.borrow_mut() = None;
+            }
+            self.need_new_stacking_context_tree.set(true);
+            self.need_new_display_list.set(true);
+            self.device_has_changed = true;
+
+            let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
+            let root = unsafe { document.dangerous_style_node() }
+                .as_document()
+                .and_then(|document| document.root_element());
+            match (reflow_request.restyle.as_mut(), root) {
+                (Some(restyle), Some(root)) => {
+                    restyle.dirty_root = Some(root.as_node().trusted_address());
+                },
+                _ => {},
+            }
+        }
+        None
+    }
+
+    fn maybe_panic_for_testing(&self) {
+        static TIMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if let Some(limit) = std::env::var_os("RUSTNAV_PANICO") {
+            let time = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if limit.to_str().and_then(|limit| limit.parse::<usize>().ok()) == Some(time) {
+                panic!("de prueba");
+            }
+        }
+    }
+
+    fn handle_reflow(&mut self, reflow_request: &mut ReflowRequest) -> Option<ReflowResult> {
+        self.maybe_print_reflow_event(reflow_request);
+
+        if self.can_skip_reflow_request_entirely(reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
             return self
-                .handle_update_scroll_node_request(&reflow_request)
+                .handle_update_scroll_node_request(reflow_request)
                 .then(|| ReflowResult {
                     reflow_phases_run: ReflowPhasesRun::UpdatedScrollNodeOffset,
                     ..Default::default()
@@ -1138,7 +1209,7 @@ impl LayoutThread {
             .unwrap();
         let Some(root_element) = document.root_element() else {
             debug!("layout: No root node: bailing");
-            return self.maybe_clear_layout_trees_and_send_empty_display_list(&reflow_request);
+            return self.maybe_clear_layout_trees_and_send_empty_display_list(reflow_request);
         };
 
         let image_resolver = Arc::new(ImageResolver {
@@ -1160,22 +1231,47 @@ impl LayoutThread {
                 .map(|accessibility| std::mem::take(&mut accessibility.damage)),
         );
 
-        let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
+        let (mut reflow_phases_run, mut iframe_sizes, changed_web_fonts) = self
             .restyle_and_build_trees(
-                &mut reflow_request,
+                reflow_request,
                 document,
                 root_element,
                 &image_resolver,
                 accessibility_damage.as_mut(),
             );
 
-        if self.build_stacking_context_tree_for_reflow(&reflow_request) {
+        // Cambio local de Oxido: `@container` y las unidades `cqw` dependen del tamaño de un
+        // antepasado, que solo se sabe después de maquetar. Si ha cambiado, se repite lo que hay
+        // dentro. Con contenedores anidados puede hacer falta una vuelta por cada nivel.
+        for _ in 0..MAX_CONTAINER_PASSES {
+            if !self.has_size_containers.get() ||
+                !reflow_phases_run.contains(ReflowPhasesRun::RanLayout) ||
+                !update_container_sizes(root_element)
+            {
+                break;
+            }
+            if let Some(restyle) = reflow_request.restyle.as_mut() {
+                restyle.dirty_root = Some(root_element.as_node().trusted_address());
+                restyle.stylesheets_changed = false;
+            }
+            let (phases, sizes, _) = self.restyle_and_build_trees(
+                reflow_request,
+                document,
+                root_element,
+                &image_resolver,
+                accessibility_damage.as_mut(),
+            );
+            reflow_phases_run.insert(phases);
+            iframe_sizes.extend(sizes);
+        }
+
+        if self.build_stacking_context_tree_for_reflow(reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
-        if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
+        if self.build_display_list(reflow_request, &image_resolver, &mut reflow_statistics) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
         }
-        if self.handle_update_scroll_node_request(&reflow_request) {
+        if self.handle_update_scroll_node_request(reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
         }
         let mut pending_accessibility_actions = vec![];
@@ -1309,7 +1405,7 @@ impl LayoutThread {
         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
         let mut snapshot_map = SnapshotMap::new();
-        let _snapshot_setter = match reflow_request.restyle.as_mut() {
+        let snapshot_setter = match reflow_request.restyle.as_mut() {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
             None => return Default::default(),
         };
@@ -1349,6 +1445,17 @@ impl LayoutThread {
             .invalidation_set
             .process_style(dangerous_root_element, Some(&snapshot_map));
 
+        // Cambio local de Oxido: `:has()` puede afectar a elementos que no están debajo del que
+        // ha cambiado, así que en ese caso el recorrido empieza por la raíz.
+        let restyle_from_root = has_invalidation::invalidate_for_snapshots(
+            &self.stylist,
+            &snapshot_map,
+            snapshot_setter
+                .elements_with_snapshot
+                .iter()
+                .map(|element| unsafe { element.dangerous_style_element() }),
+        );
+
         if self.previously_highlighted_dom_node.get() != reflow_request.highlighted_dom_node {
             // Need to manually force layout to build a new display list regardless of whether the box tree
             // changed or not.
@@ -1382,6 +1489,7 @@ impl LayoutThread {
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
+            counters: OnceLock::new(),
         };
 
         let restyle = reflow_request
@@ -1400,6 +1508,11 @@ impl LayoutThread {
                     .unwrap()
                     .dangerous_style_element()
             };
+            let original_dirty_root = if restyle_from_root {
+                dangerous_root_element
+            } else {
+                original_dirty_root
+            };
 
             recalc_style_traversal = RecalcStyle::new(&layout_context);
             let token = {
@@ -1415,9 +1528,35 @@ impl LayoutThread {
             }
 
             dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+            if recalc_style_traversal.found_size_container() {
+                self.has_size_containers.set(true);
+            }
         }
 
         let root_node = root_element.as_node();
+
+        // Cambio local de Oxido: los contadores, ahora que se conocen todos los estilos.
+        let first_counters = recalc_style_traversal.found_counters() && !self.uses_counters.get();
+        if first_counters {
+            self.uses_counters.set(true);
+        }
+        let mut counters_changed = false;
+        if self.uses_counters.get() &&
+            (first_counters || recalc_style_traversal.found_box_damage())
+        {
+            let previous = self.counters.borrow().clone();
+            let (counters, changed) = counters::resolve(&layout_context, root_node, &previous);
+            *self.counters.borrow_mut() = Arc::new(counters);
+            counters_changed = changed;
+        }
+        let _ = layout_context.counters.set(self.counters.borrow().clone());
+        let damage_root = if counters_changed {
+            counters::mark_ancestors(dirty_root.layout_node().as_element().unwrap_or(root_element));
+            root_node
+        } else {
+            dirty_root.layout_node()
+        };
+
         let damage_from_environment = if device_has_changed {
             LayoutDamage::Relayout
         } else {
@@ -1432,7 +1571,7 @@ impl LayoutThread {
                 compute_damage_and_rebuild_box_tree(
                     box_tree,
                     &layout_context,
-                    dirty_root.layout_node(),
+                    damage_root,
                     root_node,
                     damage_from_environment,
                     &mut layout_roots,
@@ -1675,6 +1814,9 @@ impl LayoutThread {
             paint_timing_handler,
             reflow_statistics,
             reflow_request.frame_focused,
+            &mut self.mask_images.borrow_mut(),
+            &self.paint_api,
+            self.webview_id,
         );
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
@@ -1705,6 +1847,9 @@ impl LayoutThread {
             &stacking_context_tree.paint_info,
             built_display_list,
         );
+        self.mask_images
+            .borrow_mut()
+            .finish_display_list(&self.paint_api);
 
         let (keys, instance_keys) = self
             .font_context
@@ -2047,6 +2192,62 @@ impl Debug for LayoutFontMetricsProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("LayoutFontMetricsProvider").finish()
     }
+}
+
+/// Cambio local de Oxido: las vueltas que se dan como mucho para ajustar los contenedores.
+const MAX_CONTAINER_PASSES: usize = 6;
+
+/// Cambio local de Oxido: apunta el tamaño de cada contenedor (`container-type`) y marca para
+/// recalcular el estilo lo que hay dentro de los que han cambiado. Devuelve si hay alguno.
+fn update_container_sizes(root: ServoLayoutElement<'_>) -> bool {
+    let root = unsafe { root.dangerous_style_element() };
+    let mut changed = Vec::new();
+    let mut pending = vec![root];
+    while let Some(element) = pending.pop() {
+        let container_type = {
+            let Some(data) = element.borrow_data() else {
+                continue;
+            };
+            let Some(style) = data.styles.get_primary() else {
+                continue;
+            };
+            if style.get_box().get_display().is_none() {
+                continue;
+            }
+            *style.get_box().get_container_type()
+        };
+        if container_type.is_size_container_type() {
+            let size = element
+                .layout_element()
+                .as_node()
+                .with_fragments(|fragments| {
+                    let fragment = fragments.first()?.retrieve_box_fragment()?;
+                    (!fragment.with_style().is_inline_box()).then(|| fragment.content_rect().size)
+                })
+                .flatten()
+                .map(|size| euclid::default::Size2D::new(size.width, size.height));
+            if unsafe { element.replace_container_size(size) } != size {
+                changed.push(element);
+            }
+        }
+        pending.extend(
+            element
+                .traversal_children()
+                .filter_map(|child| child.as_element()),
+        );
+    }
+
+    for element in &changed {
+        if let Some(mut data) = element.mutate_data() {
+            data.hint.insert(RestyleHint::restyle_subtree());
+        }
+        let mut ancestor = element.traversal_parent();
+        while let Some(parent) = ancestor {
+            unsafe { parent.set_dirty_descendants() };
+            ancestor = parent.traversal_parent();
+        }
+    }
+    !changed.is_empty()
 }
 
 struct SnapshotSetter<'dom> {

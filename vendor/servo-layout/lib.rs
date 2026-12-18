@@ -11,6 +11,8 @@ mod accessibility;
 mod cell;
 mod containing_block;
 mod context;
+mod counter_representation;
+mod counters;
 mod display_list;
 mod dom;
 mod dom_traversal;
@@ -18,6 +20,8 @@ mod flexbox;
 pub mod flow;
 mod formatting_contexts;
 mod fragment_tree;
+#[expect(unsafe_code)]
+mod has_invalidation;
 pub mod geom;
 mod layout_box_base;
 mod layout_impl;
