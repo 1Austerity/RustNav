@@ -8,15 +8,17 @@ Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https:/
 - Marcadores, historial, descargas, búsqueda en la página y ventanas privadas.
 - Bloqueo de rastreadores y publicidad.
 - Vídeo y sonido sin instalar nada: YouTube, Shorts, TikTok, Twitch, Dailymotion y Vimeo.
+- Juegos de navegador, en 2D y 3D, con teclado, ratón o mando de tipo Xbox.
 - Temas claro y oscuro, con colores y fondos a elegir.
 - Si una página se cae, se recarga sola y las demás pestañas siguen funcionando.
 
 ## Novedades de esta versión
 
-- Se reproducen vídeos, también los que llegan por fragmentos y los directos.
-- Desaparecen el parpadeo y los cuadros negros de los dibujos SVG.
-- Muchas más webs se ven como en un navegador normal: formularios, columnas, listas, máscaras, animaciones, tablas y textos cortados.
-- Canva y WhatsApp Web ya no rechazan el navegador.
+- Funcionan muchos más juegos de navegador: sonido, gráficos 3D, partidas guardadas, captura del ratón y mandos.
+- Los juegos de los portales pueden ponerse a pantalla completa, si el portal lo permite.
+- Los juegos se mueven a un ritmo estable de 60 fotogramas por segundo, si el equipo da para ello.
+- Las páginas que a veces se quedaban en negro o a medias en la primera visita ya cargan enteras.
+- Si una web solo existe sin cifrar (`http`), el navegador avisa y deja elegir si continuar.
 
 ## Usarlo
 
@@ -55,21 +57,24 @@ Necesita Rust, Visual Studio Build Tools (C++), LLVM y Python 3. Copia `.cargo\c
 
 ## Cambios en librerías ajenas
 
-En `vendor\` hay doce librerías con cambios. En el código están señalados como «Cambio local de Oxido», el nombre anterior del navegador:
+En `vendor\` hay dieciocho librerías con cambios. En el código están señalados como «Cambio local de Oxido», el nombre anterior del navegador:
 
 - `mozangle`: presenta la imagen con el modo «flip» de DirectX. Sin él, la ventana sale en blanco en algunos equipos.
-- `servo-script` y `servo-script-bindings`: añaden lo que usan las webs y faltaba: vídeo por fragmentos (`MediaSource`), animaciones desde JavaScript, `requestIdleCallback`, `document.all`, desplazamiento suave, cuadros de diálogo, marcos con nombre entre webs distintas y tiempos de carga. Corrigen listas desplegables, campos de formulario y WebGL, y preparan los SVG con los estilos de la página (`dom/svg/serializador.rs`).
+- `servo-script` y `servo-script-bindings`: añaden lo que usan las webs y faltaba: vídeo por fragmentos (`MediaSource`), animaciones desde JavaScript, `requestIdleCallback`, `document.all`, desplazamiento suave, cuadros de diálogo, marcos con nombre entre webs distintas, tiempos de carga, captura del ratón, mandos y pantalla completa desde marcos de otra web (`dom/document/fullscreen_frames.rs`). Corrigen listas desplegables, campos de formulario y WebGL, y preparan los SVG con los estilos de la página (`dom/svg/serializador.rs`).
 - `servo-constellation`: al pedir otra dirección, cancela la que aún está cargando. Si una página se cae, se recarga sola y no arrastra a las demás.
 - `servo-layout` y `servo-layout-api`: estilo dentro de `<svg>`, máscaras y recortes, columnas, listas y contadores, puntos suspensivos, `contain`, `:has()`, medidas de flex, tablas y campos de texto. Un fallo al maquetar ya no deja la página en blanco.
 - `stylo` y `stylo_atoms`: reglas `@container`, `@counter-style` y otras propiedades de CSS.
 - `servo-fonts`: parte las palabras largas y reconoce los nombres y las medidas de las fuentes de Windows.
-- `servo-net`: dibuja los SVG sin parpadeo, también los animados, y respeta sus proporciones.
-- `servo-storage`: cancelar una base de datos a medio crear ya no la bloquea.
+- `servo-canvas` y `servo-canvas-traits`: sombras, degradados cónicos, patrones, imágenes suavizadas y grosor de las letras en los lienzos 2D.
+- `servo-webgl`: texturas 3D y otras funciones de WebGL 2.
+- `servo-media-audio`: compresor de sonido, y un bloque en silencio ya no tumba el audio.
+- `servo-net` y `servo-net-traits`: dibujan los SVG sin parpadeo, también los animados, y respetan sus proporciones. Un archivo que se pide dos veces mientras baja ya no llega vacío la segunda (`http_loader.rs`).
+- `servo-storage` y `servo-storage-traits`: índices en las bases de datos de las páginas. Cancelar una a medio crear ya no la bloquea.
 - `servo-default-resources`: páginas de error en español.
 
 Al actualizar Servo hay que volver a aplicarlos o quitarlos de `[patch.crates-io]` en `Cargo.toml`.
 
-Además, `src\compat.js` completa en cada página algunas funciones de JavaScript que el motor no trae, y `medios\` reproduce vídeo y sonido con los descodificadores de Windows (no hace falta instalar nada).
+Además, `src\compat.js` completa en cada página algunas funciones de JavaScript que el motor no trae, y `medios\` reproduce vídeo y sonido con los descodificadores de Windows (no hace falta instalar nada). `puntero\` captura el ratón para los juegos y `cifrado\` guarda las webs sin cifrar que has aceptado, hasta que cierras el navegador.
 
 El navegador se identifica ante las webs como Firefox. Con el nombre propio o el de Servo, algunas niegan la entrada (Canva y WhatsApp, por ejemplo).
 
@@ -78,5 +83,6 @@ El navegador se identifica ante las webs como Firefox. Con el nombre propio o el
 - No reproduce contenido con protección DRM: Netflix, Spotify y algunos vídeos de Vimeo.
 - No tiene extensiones, impresión, gestor de contraseñas ni geolocalización.
 - Algunas webs complejas se ven o funcionan peor que en Chrome o Firefox, o gastan más procesador. Del motor faltan, entre otras cosas, `subgrid`, el texto vertical, `scroll-snap`, la división de palabras con guion, el estilo de las barras de desplazamiento y WebGL en segundo plano.
+- Hay juegos que aún no funcionan o no se han probado. Los más pesados pueden ocupar varios GB de memoria.
 - Algunas webs piden demostrar que no eres un robot más a menudo que con un navegador conocido.
 - En Windows, Servo no aísla las páginas en una caja de arena. Para banca y cuentas delicadas usa un navegador que lo haga.
