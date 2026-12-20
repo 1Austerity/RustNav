@@ -31,8 +31,11 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::internalclosewatcher::InternalCloseWatcher;
+use crate::dom::promise::TracedPromise;
 use crate::dom::readablestream::PipeTo;
 use crate::dom::request::Request;
+use crate::dom::scheduler::Scheduler;
+use crate::dom::tasksignal::TaskSignal;
 use crate::fetch::fetch::DeferredFetchRecordId;
 use crate::realms::enter_auto_realm;
 
@@ -54,6 +57,43 @@ pub(crate) enum AbortAlgorithm {
     FetchLater(#[no_trace] DeferredFetchRecordId),
     /// <https://html.spec.whatwg.org/multipage/#dom-closewatcher>
     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
+    /// Cambio local de Oxido: <https://wicg.github.io/scheduling-apis/#task-handle-abort-steps>
+    PostedTask {
+        scheduler: Dom<Scheduler>,
+        id: u64,
+        result: TracedPromise,
+    },
+}
+
+/// Cambio local de Oxido: una referencia débil a una señal, que puede ser una `TaskSignal`. Cada
+/// [`WeakRef`] es de un tipo concreto, así que hacen falta las dos.
+#[derive(Eq, Hash, MallocSizeOf, PartialEq)]
+enum WeakSignal {
+    Abort(WeakRef<AbortSignal>),
+    Task(WeakRef<TaskSignal>),
+}
+
+impl WeakSignal {
+    fn new(signal: &AbortSignal) -> Self {
+        match signal.downcast::<TaskSignal>() {
+            Some(signal) => WeakSignal::Task(WeakRef::new(signal)),
+            None => WeakSignal::Abort(WeakRef::new(signal)),
+        }
+    }
+
+    fn root(&self) -> Option<DomRoot<AbortSignal>> {
+        match self {
+            WeakSignal::Abort(signal) => signal.root(),
+            WeakSignal::Task(signal) => signal.root().map(DomRoot::upcast),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            WeakSignal::Abort(signal) => signal.is_alive(),
+            WeakSignal::Task(signal) => signal.is_alive(),
+        }
+    }
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -82,15 +122,15 @@ pub(crate) struct AbortSignal {
 
     /// <https://dom.spec.whatwg.org/#abortsignal-source-signals>
     #[no_trace]
-    source_signals: DomRefCell<IndexSet<WeakRef<AbortSignal>>>,
+    source_signals: DomRefCell<IndexSet<WeakSignal>>,
 
     /// <https://dom.spec.whatwg.org/#abortsignal-dependent-signals>
     #[no_trace]
-    dependent_signals: DomRefCell<IndexSet<WeakRef<AbortSignal>>>,
+    dependent_signals: DomRefCell<IndexSet<WeakSignal>>,
 }
 
 impl AbortSignal {
-    fn new_inherited() -> AbortSignal {
+    pub(crate) fn new_inherited() -> AbortSignal {
         AbortSignal {
             eventtarget: EventTarget::new_inherited(),
             abort_reason: Default::default(),
@@ -209,6 +249,15 @@ impl AbortSignal {
             AbortAlgorithm::CloseWatcher(close_watcher) => {
                 close_watcher.destroy(cx.no_gc());
             },
+            AbortAlgorithm::PostedTask {
+                scheduler,
+                id,
+                result,
+            } => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                result.reject_native(cx, &reason.handle());
+                scheduler.remove_task(*id);
+            },
         }
     }
 
@@ -231,6 +280,17 @@ impl AbortSignal {
         !self.abort_reason.get().is_undefined()
     }
 
+    pub(crate) fn abort_reason(&self) -> JSVal {
+        self.abort_reason.get()
+    }
+
+    /// Cambio local de Oxido: una tarea de `scheduler` ha acabado y ya no se puede cancelar.
+    pub(crate) fn remove_posted_task(&self, task: u64) {
+        self.abort_algorithms.borrow_mut().retain(
+            |algorithm| !matches!(algorithm, AbortAlgorithm::PostedTask { id, .. } if *id == task),
+        );
+    }
+
     /// <https://dom.spec.whatwg.org/#create-a-dependent-abort-signal>
     pub(crate) fn create_dependent_abort_signal(
         cx: &mut JSContext,
@@ -239,12 +299,26 @@ impl AbortSignal {
     ) -> DomRoot<AbortSignal> {
         // Step 1. Let resultSignal be a new object implementing signalInterface using realm.
         let result_signal = Self::new_with_proto(cx, global, None);
+        result_signal.make_dependent_on(cx, signals, global);
+        // Step 5. Return resultSignal.
+        result_signal
+    }
+
+    /// Los pasos 2 a 4 de <https://dom.spec.whatwg.org/#create-a-dependent-abort-signal>, que
+    /// también sirven para una `TaskSignal`.
+    pub(crate) fn make_dependent_on(
+        &self,
+        cx: &mut JSContext,
+        signals: Vec<DomRoot<AbortSignal>>,
+        global: &GlobalScope,
+    ) {
+        let result_signal = self;
         // Step 2. For each signal of signals: if signal is aborted,
         // then set resultSignal’s abort reason to signal’s abort reason and return resultSignal.
         for signal in signals.iter() {
             if signal.aborted() {
                 result_signal.abort_reason.set(signal.abort_reason.get());
-                return result_signal;
+                return;
             }
         }
         // Step 3. Set resultSignal’s dependent to true.
@@ -257,12 +331,12 @@ impl AbortSignal {
                 result_signal
                     .source_signals
                     .safe_borrow_mut(cx.no_gc())
-                    .insert(WeakRef::new(signal));
+                    .insert(WeakSignal::new(signal));
                 // Step 4.1.2. Append resultSignal to signal’s dependent signals.
                 signal
                     .dependent_signals
                     .safe_borrow_mut(cx.no_gc())
-                    .insert(WeakRef::new(&*result_signal));
+                    .insert(WeakSignal::new(result_signal));
             } else {
                 // Step 4.2. Otherwise, for each sourceSignal of signal’s source signals:
                 for source_signal_weak in signal.source_signals.borrow().iter() {
@@ -273,19 +347,17 @@ impl AbortSignal {
                         result_signal
                             .source_signals
                             .safe_borrow_mut(cx.no_gc())
-                            .insert(WeakRef::new(&*source_signal));
+                            .insert(WeakSignal::new(&source_signal));
                         // Step 4.2.3. Append resultSignal to sourceSignal’s dependent signals.
                         source_signal
                             .dependent_signals
                             .safe_borrow_mut(cx.no_gc())
-                            .insert(WeakRef::new(&*result_signal));
+                            .insert(WeakSignal::new(result_signal));
                     }
                 }
             }
         }
-        // Step 5. Return resultSignal.
-        global.register_dependent_abort_signal(&result_signal);
-        result_signal
+        global.register_dependent_abort_signal(result_signal);
     }
 
     /// Remove weak references whose target has been collected.
@@ -313,6 +385,14 @@ impl AbortSignal {
     pub(crate) fn must_keep_alive_for_gc(&self) -> bool {
         // Treat dead weak entries as removed.
         self.prune_dead_weak_refs();
+
+        // Cambio local de Oxido: una `TaskSignal` puede seguir a otra solo en la prioridad.
+        if self
+            .downcast::<TaskSignal>()
+            .is_some_and(|signal| signal.must_keep_alive_for_priority())
+        {
+            return true;
+        }
 
         // Only care about non-aborted signals.
         if self.aborted() {

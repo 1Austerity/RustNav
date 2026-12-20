@@ -35,7 +35,8 @@ use style::dom::{NodeInfo, OpaqueNode};
 use style::logical_geometry::WritingMode;
 use style::properties::style_structs::Font;
 use style::properties::{
-    ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId,
+    ComputedValues, Importance, LonghandId, PropertyDeclaration, PropertyDeclarationBlock,
+    PropertyDeclarationId,
     PropertyId, ShorthandId, SourcePropertyDeclaration, parse_one_declaration_into,
 };
 use style::selector_parser::PseudoElement;
@@ -1492,6 +1493,15 @@ where
             },
             Err(_) => return None,
         };
+        // Cambio local de Oxido: ni `inherit` y parecidos ni `var()` valen aquí.
+        if declarations.declarations().iter().any(|declaration| {
+            matches!(
+                declaration,
+                PropertyDeclaration::CSSWideKeyword(..) | PropertyDeclaration::WithVariables(..)
+            )
+        }) {
+            return None;
+        }
         // TODO: Force to set line-height property to 'normal' font property.
         Some(declarations)
     }
@@ -1521,8 +1531,6 @@ where
     // 1. Parse the given font property value
     let quirks_mode = context.quirks_mode();
     let declarations = create_font_declaration(value, &url_data, quirks_mode)?;
-
-    // TODO: Reject 'inherit' and 'initial' values for the font property.
 
     // 2. Get resolved styles for the parent element
     let element = node.as_element().unwrap();

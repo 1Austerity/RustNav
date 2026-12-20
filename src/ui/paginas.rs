@@ -40,6 +40,7 @@ pub fn dibujar(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
         Contenido::Inicio => inicio(ui, c, p, zona),
         Contenido::Codigo(codigo) => codigo_fuente(ui, p, &codigo),
         Contenido::Fallo(motivo) => fallo(ui, c, p, &motivo),
+        Contenido::SinCifrar(url) => sin_cifrar(ui, c, p, &url),
         Contenido::Ajustes => ajustes(ui, c, p, zona),
         Contenido::Historial => biblioteca(ui, c, p, zona, 0, historial),
         Contenido::Marcadores => biblioteca(ui, c, p, zona, 1, marcadores),
@@ -1489,6 +1490,45 @@ fn fallo(ui: &mut Ui, c: &mut Contexto, p: &Paleta, motivo: &str) {
         ui.add(Label::new(RichText::new(motivo).small().color(p.tenue)).wrap());
         ui.add_space(10.0);
         if iconos::boton_principal(ui, p, "Volver a cargar", true).clicked() {
+            c.acciones.push(Accion::Recargar);
+        }
+    });
+}
+
+fn sin_cifrar(ui: &mut Ui, c: &mut Contexto, p: &Paleta, direccion: &str) {
+    let Ok(url) = Url::parse(direccion) else {
+        return;
+    };
+    let sitio = url.host_str().unwrap_or_default().to_owned();
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.28).max(20.0));
+        ui.set_max_width(460.0);
+        let (zona, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+        iconos::pintar(ui.painter(), zona.center(), Icono::Aviso, 40.0, p.peligro);
+        ui.add_space(8.0);
+        ui.add(Label::new(RichText::new(format!("{sitio} no admite conexión cifrada")).heading()).wrap());
+        ui.add(
+            Label::new(
+                "Si continúas, quien esté en tu misma red podría ver lo que haces en esta web o \
+                 cambiar lo que te muestra. Para jugar o leer puede bastar; no escribas en ella \
+                 contraseñas ni datos de pago.",
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                RichText::new("Vale solo para este sitio y hasta que cierres RustNav.")
+                    .small()
+                    .color(p.tenue),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
+        if iconos::boton_principal(ui, p, "Continuar sin cifrar", true).clicked() {
+            c.acciones.push(Accion::AbrirSinCifrar(url));
+        }
+        if iconos::boton_texto(ui, "Volver a intentarlo cifrada").clicked() {
             c.acciones.push(Accion::Recargar);
         }
     });

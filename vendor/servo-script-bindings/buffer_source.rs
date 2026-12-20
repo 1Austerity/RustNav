@@ -4,14 +4,19 @@
 
 #![expect(unsafe_code)]
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::ptr;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use js::context::{JSContext, NoGC};
 use js::jsapi::{
-    GetArrayBufferByteLength, Heap, IsArrayBufferObject, IsDetachedArrayBufferObject,
+    GetArrayBufferByteLength, GetArrayBufferMaybeSharedLengthAndData,
+    GetArrayBufferViewLengthAndData, Heap, IsArrayBufferObject, IsDetachedArrayBufferObject,
     JS_GetArrayBufferViewByteLength, JS_GetArrayBufferViewByteOffset, JS_GetArrayBufferViewType,
-    JS_GetTypedArrayLength, JS_IsArrayBufferViewObject, JS_IsTypedArrayObject, JSObject, Type,
+    JS_GetTypedArrayLength, JS_IsArrayBufferViewObject, JS_IsTypedArrayObject, JSObject, JSTracer, Type, UnwrapArrayBufferMaybeShared,
+    UnwrapArrayBufferView,
 };
 use js::jsval::{ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
@@ -24,16 +29,19 @@ use js::rust::wrappers2::{
     JS_NewUint32ArrayWithBuffer, NewArrayBuffer, NewArrayBufferWithContents,
     StealArrayBufferContents,
 };
+use js::conversions::ToJSValConvertible;
 use js::rust::{
-    CustomAutoRooterGuard, Handle, MutableHandleObject,
+    CustomAutoRooterGuard, CustomTrace, Handle, MutableHandleObject,
     MutableHandleValue as SafeMutableHandleValue, Trace,
 };
 use js::typedarray::{
-    ArrayBufferU8, ArrayBufferViewU8, CreateWith, TypedArray, TypedArrayElement,
-    TypedArrayElementCreator,
+    ArrayBufferU8, ArrayBufferViewU8, CreateWith, Float32, Int32, JSObjectStorage, TypedArray,
+    TypedArrayElement, TypedArrayElementCreator, Uint8, Uint32,
 };
 
-use crate::codegen::GenericUnionTypes::ArrayBufferViewOrArrayBuffer;
+use crate::codegen::GenericUnionTypes::{
+    ArrayBufferViewOrArrayBuffer, MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
+};
 use crate::error::{Error, Fallible};
 use crate::trace::RootedTraceableBox;
 
@@ -995,5 +1003,309 @@ pub fn create_array_buffer_with_size(
         Ok(RootedTraceableBox::new(
             HeapBufferSource::<ArrayBufferU8>::new(result.handle()),
         ))
+    }
+}
+
+/// Cambio local de Oxido: si `object` es un `SharedArrayBuffer` o una vista de uno.
+pub(crate) fn is_shared_buffer_source(object: *mut JSObject) -> bool {
+    // SAFETY: `object` viene de un valor vivo, y ninguna de estas llamadas ejecuta JavaScript.
+    unsafe {
+        let mut length = 0;
+        let mut shared = false;
+        let mut data = ptr::null_mut();
+        let view = UnwrapArrayBufferView(object);
+        if !view.is_null() {
+            GetArrayBufferViewLengthAndData(view, &mut length, &mut shared, &mut data);
+            return shared;
+        }
+        let buffer = UnwrapArrayBufferMaybeShared(object);
+        if !buffer.is_null() {
+            GetArrayBufferMaybeSharedLengthAndData(buffer, &mut length, &mut shared, &mut data);
+        }
+        shared
+    }
+}
+
+/// Cambio local de Oxido: los datos de un búfer que puede ser memoria compartida.
+///
+/// Otros hilos pueden estar escribiendo en ella, así que no se puede ver como `&[T]`: se elige el
+/// trozo que hace falta y se copia. Si no es compartida no hay copia. Los programas con hilos pasan
+/// vistas de toda su memoria y la posición que interesa, de ahí que leer sea lo último.
+pub struct BufferData<'a, T> {
+    data: *const T,
+    length: usize,
+    shared: bool,
+    lifetime: PhantomData<&'a [T]>,
+}
+
+impl<T> Clone for BufferData<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for BufferData<'_, T> {}
+
+impl<'a, T> From<&'a [T]> for BufferData<'a, T> {
+    fn from(slice: &'a [T]) -> Self {
+        Self {
+            data: slice.as_ptr(),
+            length: slice.len(),
+            shared: false,
+            lifetime: PhantomData,
+        }
+    }
+}
+
+impl<'a, T: Copy> BufferData<'a, T> {
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// `None` si el trozo se sale.
+    pub fn get(self, range: Range<usize>) -> Option<Self> {
+        (range.start <= range.end && range.end <= self.length).then(|| Self {
+            // SAFETY: el principio está dentro de los datos, o justo al final.
+            data: unsafe { self.data.add(range.start) },
+            length: range.end - range.start,
+            ..self
+        })
+    }
+
+    pub fn get_from(self, start: usize) -> Option<Self> {
+        self.get(start..self.length.max(start))
+    }
+
+    pub fn read(self) -> Cow<'a, [T]> {
+        if !self.shared {
+            // SAFETY: los datos no son de otro hilo, y `NoGC` impide soltarlos mientras dure `'a`.
+            return Cow::Borrowed(unsafe { std::slice::from_raw_parts(self.data, self.length) });
+        }
+        let mut copy = Vec::with_capacity(self.length);
+        // SAFETY: hay sitio para `length` elementos, que son números: cualquier valor es válido.
+        unsafe {
+            self.copy_to_pointer(copy.as_mut_ptr());
+            copy.set_len(self.length);
+        }
+        Cow::Owned(copy)
+    }
+
+    /// `destination` tiene que medir lo mismo.
+    pub fn copy_to(self, destination: &mut [T]) {
+        assert_eq!(self.length, destination.len());
+        // SAFETY: se acaba de comprobar el tamaño.
+        unsafe { self.copy_to_pointer(destination.as_mut_ptr()) }
+    }
+
+    unsafe fn copy_to_pointer(self, destination: *mut T) {
+        unsafe {
+            if self.shared {
+                let bytes = self.length * size_of::<T>();
+                copy_racy::<true>(self.data.cast_mut().cast(), destination.cast(), bytes);
+            } else {
+                ptr::copy_nonoverlapping(self.data, destination, self.length);
+            }
+        }
+    }
+}
+
+/// Copia `length` bytes entre memoria compartida y memoria propia: hacia la propia si `READ`. Lo que
+/// otro hilo cambie a la vez puede llegar a medias, como en JavaScript, pero sin más efectos.
+unsafe fn copy_racy<const READ: bool>(shared: *mut u8, own: *mut u8, length: usize) {
+    const WORD: usize = size_of::<u64>();
+    let head = shared.align_offset(WORD).min(length);
+    let tail = head + (length - head) / WORD * WORD;
+    // SAFETY: quien llama garantiza `length` bytes en los dos lados, y la parte central está
+    // alineada para `AtomicU64`.
+    unsafe {
+        for at in (0..head).chain(tail..length) {
+            let shared = AtomicU8::from_ptr(shared.add(at));
+            if READ {
+                own.add(at).write(shared.load(Ordering::Relaxed));
+            } else {
+                shared.store(own.add(at).read(), Ordering::Relaxed);
+            }
+        }
+        for at in (head..tail).step_by(WORD) {
+            let shared = AtomicU64::from_ptr(shared.add(at).cast());
+            let own = own.add(at).cast::<u64>();
+            if READ {
+                own.write_unaligned(shared.load(Ordering::Relaxed));
+            } else {
+                shared.store(own.read_unaligned(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Cambio local de Oxido: un búfer de un parámetro `[AllowShared]`. A diferencia de [`TypedArray`],
+/// admite memoria compartida, y por eso no da acceso directo a los datos.
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+pub struct MaybeShared<T, S> {
+    object: S,
+    kind: PhantomData<T>,
+}
+
+impl<T: TypedArrayElement + 'static, S: JSObjectStorage> MaybeShared<T, S> {
+    /// Falla si el objeto no es del tipo pedido.
+    pub fn from(object: *mut JSObject) -> Result<Self, ()> {
+        if object.is_null() {
+            return Err(());
+        }
+        // SAFETY: `object` es un objeto vivo.
+        let unwrapped = unsafe {
+            if Self::is_whole_buffer() {
+                UnwrapArrayBufferMaybeShared(object)
+            } else {
+                T::unwrap_array(object)
+            }
+        };
+        if unwrapped.is_null() {
+            return Err(());
+        }
+        Ok(Self {
+            object: S::from_raw(unwrapped),
+            kind: PhantomData,
+        })
+    }
+
+    fn is_whole_buffer() -> bool {
+        std::any::TypeId::of::<T>() == std::any::TypeId::of::<ArrayBufferU8>()
+    }
+
+    fn raw_data(&self) -> (*mut T::Element, usize, bool) {
+        let mut bytes = 0;
+        let mut shared = false;
+        let mut data = ptr::null_mut();
+        let get = if Self::is_whole_buffer() {
+            GetArrayBufferMaybeSharedLengthAndData
+        } else {
+            GetArrayBufferViewLengthAndData
+        };
+        // SAFETY: `from` ha comprobado que el objeto es del tipo que espera `get`.
+        unsafe { get(self.object.as_raw(), &mut bytes, &mut shared, &mut data) };
+        if data.is_null() {
+            return (ptr::NonNull::dangling().as_ptr(), 0, false);
+        }
+        (data.cast(), bytes / size_of::<T::Element>(), shared)
+    }
+
+    /// Los datos; ninguno si el búfer se ha transferido.
+    pub fn data<'a>(&self, _no_gc: &'a NoGC) -> BufferData<'a, T::Element> {
+        let (data, length, shared) = self.raw_data();
+        BufferData {
+            data,
+            length,
+            shared,
+            lifetime: PhantomData,
+        }
+    }
+
+    /// Como mucho los `count` primeros elementos.
+    pub fn first(&self, count: usize) -> Vec<T::Element> {
+        let (data, length, shared) = self.raw_data();
+        let data = BufferData {
+            data: data.cast_const(),
+            length: length.min(count),
+            shared,
+            lifetime: PhantomData,
+        };
+        // Se copia antes de devolver el control a nadie que pueda soltar el búfer.
+        data.read().into_owned()
+    }
+
+    /// El número de elementos.
+    pub fn len(&self) -> usize {
+        self.raw_data().1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Escribe `source` a partir del elemento `start`. Falla si no cabe.
+    pub fn write(&self, _no_gc: &NoGC, start: usize, source: &[T::Element]) -> Result<(), ()> {
+        let (data, length, shared) = self.raw_data();
+        if start > length || source.len() > length - start {
+            return Err(());
+        }
+        // SAFETY: cabe, y `source` es memoria de Rust, que no puede ser la de un búfer.
+        unsafe {
+            let destination = data.add(start);
+            if shared {
+                let source_bytes = source.as_ptr().cast_mut().cast();
+                copy_racy::<false>(destination.cast(), source_bytes, size_of_val(source));
+            } else {
+                ptr::copy_nonoverlapping(source.as_ptr(), destination, source.len());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: JSObjectStorage> MaybeShared<ArrayBufferViewU8, S> {
+    pub fn get_array_type(&self) -> Type {
+        // SAFETY: es una vista.
+        unsafe { JS_GetArrayBufferViewType(self.object.as_raw()) }
+    }
+
+    /// Lo que mide cada elemento de la vista; un `DataView` va por bytes.
+    pub fn element_size(&self) -> usize {
+        self.get_array_type().byte_size().unwrap_or(1)
+    }
+}
+
+impl<T, S: JSObjectStorage> ToJSValConvertible for MaybeShared<T, S> {
+    fn to_jsval(&self, cx: &mut JSContext, rval: SafeMutableHandleValue) {
+        self.object.as_raw().to_jsval(cx, rval);
+    }
+}
+
+unsafe impl<T> CustomTrace for MaybeShared<T, *mut JSObject> {
+    fn trace(&self, trc: *mut JSTracer) {
+        CustomTrace::trace(&self.object, trc);
+    }
+}
+
+unsafe impl<T> js::gc::Traceable for MaybeShared<T, Box<Heap<*mut JSObject>>> {
+    unsafe fn trace(&self, trc: *mut JSTracer) {
+        unsafe { js::gc::Traceable::trace(&self.object, trc) };
+    }
+}
+
+macro_rules! maybe_shared_alias {
+    ($name:ident, $heap_name:ident, $element:ty) => {
+        pub type $name = MaybeShared<$element, *mut JSObject>;
+        pub type $heap_name = MaybeShared<$element, Box<Heap<*mut JSObject>>>;
+    };
+}
+
+maybe_shared_alias!(MaybeSharedUint8Array, MaybeSharedHeapUint8Array, Uint8);
+maybe_shared_alias!(MaybeSharedInt32Array, MaybeSharedHeapInt32Array, Int32);
+maybe_shared_alias!(MaybeSharedUint32Array, MaybeSharedHeapUint32Array, Uint32);
+maybe_shared_alias!(MaybeSharedFloat32Array, MaybeSharedHeapFloat32Array, Float32);
+maybe_shared_alias!(MaybeSharedArrayBuffer, MaybeSharedHeapArrayBuffer, ArrayBufferU8);
+maybe_shared_alias!(
+    MaybeSharedArrayBufferView,
+    MaybeSharedHeapArrayBufferView,
+    ArrayBufferViewU8
+);
+
+/// Cambio local de Oxido: [`get_buffer_source_slice`] para un `AllowSharedBufferSource`.
+pub fn get_maybe_shared_buffer_source<'a>(
+    source: &MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
+    no_gc: &'a NoGC,
+) -> BufferData<'a, u8> {
+    match source {
+        MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer::ArrayBufferView(view) => {
+            view.data(no_gc)
+        },
+        MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer::ArrayBuffer(buffer) => {
+            buffer.data(no_gc)
+        },
     }
 }

@@ -136,9 +136,11 @@
 
 pub(crate) mod buffer_source {
     pub(crate) use script_bindings::buffer_source::{
-        Constructor, HeapBufferSource, byte_size, create_array_buffer_with_size,
-        create_buffer_source, create_buffer_source_with_constructor,
+        BufferData, Constructor, HeapBufferSource, MaybeSharedArrayBuffer,
+        MaybeSharedArrayBufferView, MaybeSharedUint8Array, byte_size,
+        create_array_buffer_with_size, create_buffer_source, create_buffer_source_with_constructor,
         create_heap_buffer_source_with_length, get_buffer_source_copy, get_buffer_source_slice,
+        get_maybe_shared_buffer_source,
     };
 }
 pub(crate) mod cell;
@@ -151,6 +153,7 @@ pub(crate) mod function;
 pub(crate) mod import;
 pub(crate) mod inheritance;
 pub(crate) mod like;
+pub(crate) mod panic;
 pub(crate) mod principals;
 pub(crate) mod refcounted;
 pub(crate) mod reflector;

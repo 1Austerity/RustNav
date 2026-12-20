@@ -41,8 +41,9 @@ use crate::dom::csp::CspReporting;
 use crate::dom::document::RefreshRedirectDue;
 use crate::dom::eventsource::EventSourceTimeoutCallback;
 use crate::dom::geolocation::geolocation::GeolocationTimeoutCallback;
-use crate::dom::window::idledeadline::IdleCallback;
+use crate::dom::window::idledeadline::{IDLE_DELAY, IdleCallback};
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::scheduler::Scheduler;
 #[cfg(feature = "testbinding")]
 use crate::dom::testbinding::TestBindingCallback;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
@@ -501,13 +502,17 @@ impl OneshotTimers {
             timers_to_run
         };
 
-        for timer in timers_to_run {
+        for mut timer in timers_to_run {
             // Since timers can be coalesced together inside a task,
             // this loop can keep running, including after an interrupt of the JS,
             // and prevent a clean-shutdown of a JS-running thread.
             // This check prevents such a situation.
             if !self.global_scope.can_continue_running() {
                 return;
+            }
+            if let Some(when) = self.postpone_idle_callback(&mut timer, base_time) {
+                self.put_back(cx, timer, when);
+                continue;
             }
             match &timer.callback {
                 // TODO: https://github.com/servo/servo/issues/40060
@@ -526,20 +531,8 @@ impl OneshotTimers {
 
                     if !is_head {
                         // TODO: this re queuing would go away when we revisit timers implementation.
-                        rooted!(&in(cx) let mut rein = Some(OneshotTimer {
-                            data: OneshotTimerData {
-                                handle: timer.data.handle,
-                                source: timer.data.source,
-                                scheduled_for: self.base_time(),
-                            },
-                            callback: timer.callback.into_traced(),
-                        }));
-                        let mut timers = self.timers.borrow_mut();
-                        let idx = timers
-                            .binary_search(rein.as_ref(cx.no_gc()).as_ref().unwrap())
-                            .err()
-                            .unwrap();
-                        timers.insert(idx, rein.take().unwrap());
+                        let now = self.base_time();
+                        self.put_back(cx, timer, now);
                         continue;
                     }
 
@@ -579,11 +572,65 @@ impl OneshotTimers {
                 _ => {
                     let cb = timer.callback;
                     cb.invoke(cx, &self.global_scope, &self.js_timers);
+                    // Cambio local de Oxido: lo que sigue tras un `scheduler.yield()` va antes que
+                    // los temporizadores que aún esperan su turno.
+                    Scheduler::run_urgent_tasks(cx);
                 },
             }
         }
 
         self.schedule_timer_call();
+    }
+
+    /// Vuelve a poner en la cola un temporizador al que aún no le toca.
+    fn put_back(&self, cx: &mut JSContext, timer: RootedOneshotTimer, when: Instant) {
+        rooted!(&in(cx) let mut rein = Some(OneshotTimer {
+            data: OneshotTimerData {
+                handle: timer.data.handle,
+                source: timer.data.source,
+                scheduled_for: when,
+            },
+            callback: timer.callback.into_traced(),
+        }));
+        let mut timers = self.timers.borrow_mut();
+        let idx = timers
+            .binary_search(rein.as_ref(cx.no_gc()).as_ref().unwrap())
+            .err()
+            .unwrap();
+        timers.insert(idx, rein.take().unwrap());
+    }
+
+    /// Cambio local de Oxido: si es una llamada de `requestIdleCallback` y el hilo no está ocioso,
+    /// o hay otra anterior esperando, cuándo volver a probar.
+    fn postpone_idle_callback(
+        &self,
+        timer: &mut RootedOneshotTimer,
+        fired_at: Instant,
+    ) -> Option<Instant> {
+        let RootedOneshotTimerOrJsCallback::NonJs(OneshotTimerCallback::Idle(idle)) =
+            &mut timer.callback
+        else {
+            return None;
+        };
+        let now = self.base_time();
+        if idle.must_wait(now, fired_at.saturating_duration_since(timer.data.scheduled_for)) {
+            return Some(now + IDLE_DELAY);
+        }
+        if idle.did_timeout() {
+            return None;
+        }
+        self.timers
+            .borrow()
+            .iter()
+            .filter(|other| {
+                other.data.handle < timer.data.handle &&
+                    matches!(
+                        other.callback,
+                        OneshotTimerOrJsCallback::NonJs(OneshotTimerCallback::Idle(_))
+                    )
+            })
+            .map(|other| other.data.scheduled_for)
+            .max()
     }
 
     fn base_time(&self) -> Instant {

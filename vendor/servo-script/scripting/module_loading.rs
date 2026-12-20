@@ -15,6 +15,7 @@ use js::jsapi::{
     JSObject, JSScript, ModuleType, SetFunctionNativeReserved,
 };
 use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
+use js::panic::maybe_resume_unwind;
 use js::realm::CurrentRealm;
 use js::rust::Handle;
 use js::rust::wrappers2::{
@@ -31,6 +32,7 @@ use script_bindings::settings_stack::run_a_callback;
 
 use crate::DomTypeHolder;
 use crate::dom::bindings::error::throw_dom_exception;
+use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
@@ -97,36 +99,38 @@ unsafe extern "C" fn on_load_requested_modules_resolved(
     argc: u32,
     vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let cx = &mut realm;
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+        let mut realm = CurrentRealm::assert(&mut cx);
+        let cx = &mut realm;
 
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
+        let args = unsafe { CallArgs::from_vp(vp, argc) };
 
-    let state = take_state_from_reserved_slot(cx, &args);
+        let state = take_state_from_reserved_slot(cx, &args);
 
-    let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
-    let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
+        let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
+        let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
 
-    let record = module_script.record().unwrap();
+        let record = module_script.record().unwrap();
 
-    // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
-    // Step 6. Upon fulfillment of loadingPromise, run the following steps:
+        // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
+        // Step 6. Upon fulfillment of loadingPromise, run the following steps:
 
-    // Step 6.1. Perform record.Link().
-    let link = unsafe { ModuleLink(cx, record.handle()) };
+        // Step 6.1. Perform record.Link().
+        let link = unsafe { ModuleLink(cx, record.handle()) };
 
-    // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
-    if !link {
-        let exception = RethrowError::from_pending_exception(cx);
-        module_script.set_rethrow_error(exception.handle());
-    }
+        // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
+        if !link {
+            let exception = RethrowError::from_pending_exception(cx);
+            module_script.set_rethrow_error(exception.handle());
+        }
 
-    // Step 6.2. Run onComplete given moduleScript.
-    on_complete(cx, Some(module_script));
+        // Step 6.2. Run onComplete given moduleScript.
+        on_complete(cx, Some(module_script));
 
-    true
+        true
+    })
 }
 
 unsafe extern "C" fn on_load_requested_modules_rejected(
@@ -134,34 +138,36 @@ unsafe extern "C" fn on_load_requested_modules_rejected(
     argc: u32,
     vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let cx = &mut realm;
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+        let mut realm = CurrentRealm::assert(&mut cx);
+        let cx = &mut realm;
 
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
+        let args = unsafe { CallArgs::from_vp(vp, argc) };
 
-    let state = take_state_from_reserved_slot(cx, &args);
+        let state = take_state_from_reserved_slot(cx, &args);
 
-    let error = unsafe { Handle::from_raw(args.get(0)) };
+        let error = unsafe { Handle::from_raw(args.get(0)) };
 
-    let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
-    let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
+        let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
+        let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
 
-    // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
-    // Step 7. Upon rejection of loadingPromise, run the following steps:
+        // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
+        // Step 7. Upon rejection of loadingPromise, run the following steps:
 
-    // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to
-    // state.[[ErrorToRethrow]] and run onComplete given moduleScript.
-    if !error.is_undefined() {
-        module_script.set_rethrow_error(error);
-        on_complete(cx, Some(module_script));
-    } else {
-        // Step 7.2. Otherwise, run onComplete given null.
-        on_complete(cx, None);
-    }
+        // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to
+        // state.[[ErrorToRethrow]] and run onComplete given moduleScript.
+        if !error.is_undefined() {
+            module_script.set_rethrow_error(error);
+            on_complete(cx, Some(module_script));
+        } else {
+            // Step 7.2. Otherwise, run onComplete given null.
+            on_complete(cx, None);
+        }
 
-    true
+        true
+    })
 }
 
 struct ImportRequest {
@@ -314,7 +320,10 @@ fn continue_dynamic_import(realm: &mut CurrentRealm, promise: RootedPromise, mod
             rooted!(&in(cx) let mut rval = UndefinedValue());
 
             // c. Let evaluatePromise be module.Evaluate().
-            assert!(unsafe { ModuleEvaluate(cx, module.handle(), rval.handle_mut()) });
+            let ok = unsafe { ModuleEvaluate(cx, module.handle(), rval.handle_mut()) };
+            // Cambio local de Oxido: un fallo del motor dentro de esta llamada tiene que seguir su camino.
+            maybe_resume_unwind();
+            assert!(ok, "module evaluation failed");
 
             if !rval.is_object() {
                 let error = RethrowError::from_pending_exception(cx);

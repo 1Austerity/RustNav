@@ -26,6 +26,8 @@ pub enum Accion {
     Atras,
     Adelante,
     Recargar,
+    /// El usuario acepta abrir esta dirección sin cifrar.
+    AbrirSinCifrar(Url),
     Inicio,
     MostrarPagina(Contenido),
     EnfocarDireccion,

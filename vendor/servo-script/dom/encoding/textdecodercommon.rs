@@ -2,13 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use encoding_rs::{Decoder, DecoderResult, Encoding};
 use js::context::NoGC;
 
-use crate::dom::bindings::buffer_source::get_buffer_source_slice;
-use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+use crate::dom::bindings::buffer_source::get_maybe_shared_buffer_source;
+use crate::dom::bindings::codegen::UnionTypes::MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer;
 use crate::dom::bindings::error::{Error, Fallible};
 
 /// The shared part of `TextDecoder` and `TextDecoderStream`
@@ -95,7 +96,7 @@ impl TextDecoderCommon {
     pub(crate) fn decode(
         &self,
         no_gc: &NoGC,
-        input: Option<&ArrayBufferViewOrArrayBuffer>,
+        input: Option<&MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer>,
         last: bool,
     ) -> Fallible<String> {
         // <https://encoding.spec.whatwg.org/#dom-textdecoder-decode>
@@ -108,16 +109,17 @@ impl TextDecoderCommon {
         let mut io_queue = self.io_queue.borrow_mut();
         let input = match input {
             Some(input) => {
-                let slice = get_buffer_source_slice(input, no_gc);
+                let bytes = get_maybe_shared_buffer_source(input, no_gc).read();
                 if io_queue.is_empty() {
-                    slice
+                    bytes
                 } else {
-                    io_queue.extend_from_slice(slice);
-                    &io_queue[..]
+                    io_queue.extend_from_slice(&bytes);
+                    Cow::Borrowed(&io_queue[..])
                 }
             },
-            None => &io_queue[..],
+            None => Cow::Borrowed(&io_queue[..]),
         };
+        let input = &input[..];
 
         let mut decoder = self.decoder.borrow_mut();
         let (output, read) = if self.fatal {

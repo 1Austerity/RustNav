@@ -29,9 +29,9 @@ use futures::{Future, Stream};
 use futures_util::StreamExt;
 use headers::{ContentLength, HeaderMapExt};
 use http_body_util::BodyExt;
-use hyper::Response;
+use hyper::{Response, Version};
 use hyper::body::Body;
-use hyper::header::{CONTENT_ENCODING, HeaderValue, TRANSFER_ENCODING};
+use hyper::header::{CONTENT_ENCODING, CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING};
 use tokio_util::codec::{BytesCodec, FramedRead};
 use tokio_util::io::StreamReader;
 
@@ -127,9 +127,15 @@ impl Decoder {
         body: BoxedBody,
         is_secure_scheme: bool,
         content_length: Option<ContentLength>,
+        ends_at_close: bool,
     ) -> Decoder {
         Decoder {
-            inner: Inner::PlainText(BodyStream::new(body, is_secure_scheme, content_length)),
+            inner: Inner::PlainText(BodyStream::new(
+                body,
+                is_secure_scheme,
+                content_length,
+                ends_at_close,
+            )),
         }
     }
 
@@ -142,10 +148,12 @@ impl Decoder {
         type_: DecoderType,
         is_secure_scheme: bool,
         content_length: Option<ContentLength>,
+        ends_at_close: bool,
     ) -> Decoder {
         Decoder {
             inner: Inner::Pending(Pending {
-                body: BodyStream::new(body, is_secure_scheme, content_length).peekable(),
+                body: BodyStream::new(body, is_secure_scheme, content_length, ends_at_close)
+                    .peekable(),
                 type_,
             }),
         }
@@ -184,11 +192,20 @@ impl Decoder {
             })
         });
         let content_length = response.headers().typed_get::<ContentLength>();
+        // Cambio local de Oxido: sin longitud ni trozos, el cuerpo acaba al cerrarse la conexión.
+        // Muchos servidores la cierran sin despedirse (close_notify) y los navegadores lo admiten.
+        let ends_at_close = response.version() < Version::HTTP_2 &&
+            !response.headers().contains_key(CONTENT_LENGTH) &&
+            !response.headers().contains_key(TRANSFER_ENCODING);
         match decoder {
             Some(type_) => {
-                response.map(|r| Decoder::pending(r, type_, is_secure_scheme, content_length))
+                response.map(|r| {
+                    Decoder::pending(r, type_, is_secure_scheme, content_length, ends_at_close)
+                })
             },
-            None => response.map(|r| Decoder::plain_text(r, is_secure_scheme, content_length)),
+            None => response.map(|r| {
+                Decoder::plain_text(r, is_secure_scheme, content_length, ends_at_close)
+            }),
         }
     }
 }
@@ -290,6 +307,7 @@ struct BodyStream {
     body: BoxedBody,
     is_secure_scheme: bool,
     content_length: Option<ContentLength>,
+    ends_at_close: bool,
     total_read: u64,
 }
 
@@ -301,15 +319,22 @@ impl BodyStream {
                 .boxed(),
             is_secure_scheme: false,
             content_length: None,
+            ends_at_close: false,
             total_read: 0,
         }
     }
 
-    fn new(body: BoxedBody, is_secure_scheme: bool, content_length: Option<ContentLength>) -> Self {
+    fn new(
+        body: BoxedBody,
+        is_secure_scheme: bool,
+        content_length: Option<ContentLength>,
+        ends_at_close: bool,
+    ) -> Self {
         BodyStream {
             body,
             is_secure_scheme,
             content_length,
+            ends_at_close,
             total_read: 0,
         }
     }
@@ -334,7 +359,8 @@ impl Stream for BodyStream {
                 //
                 // The error can be safely ignored if we known that all content was received or is explicitly
                 // set in preferences.
-                let all_content_read = self.content_length.is_some_and(|c| c.0 == self.total_read);
+                let all_content_read = self.ends_at_close ||
+                    self.content_length.is_some_and(|c| c.0 == self.total_read);
                 if self.is_secure_scheme && all_content_read {
                     let source = err.source();
                     let is_unexpected_eof = source

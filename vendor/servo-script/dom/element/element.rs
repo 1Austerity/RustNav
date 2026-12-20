@@ -19,7 +19,7 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use embedder_traits::EmbedderMsg;
-use euclid::Rect;
+use euclid::{Point2D, Rect, Size2D};
 use hashlink::LruCache;
 use html5ever::serialize::TraversalScope;
 use html5ever::serialize::TraversalScope::{ChildrenOnly, IncludeNode};
@@ -87,13 +87,15 @@ use style::properties::animated_properties::AnimationValueMap;
 
 use crate::dom::activation::Activatable;
 use crate::dom::animation::Animation;
+use crate::dom::document::animation_manager::AnimationTarget;
+use style::selector_parser::PseudoElement;
 use crate::dom::animations::keyframeeffect::KeyframeEffect;
 use crate::dom::attr::{Attr, is_relevant_attribute};
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
-    ElementMethods, FullscreenOptions, GetHTMLOptions, ScrollIntoViewContainer,
+    PointerLockOptions, ElementMethods, FullscreenOptions, GetHTMLOptions, ScrollIntoViewContainer,
     ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
@@ -201,6 +203,7 @@ use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
 use crate::dom::window::Window;
+use crate::dom::window::scroll_snap::scroll_margin;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::{Promise, RootedPromise};
 use crate::event_loop::script_thread::ScriptThread;
@@ -949,7 +952,21 @@ impl Element {
         inner_target_rect: Option<Rect<Au, CSSPixel>>,
     ) {
         let get_target_rect = |cx: &mut JSContext| match inner_target_rect {
-            None => self.upcast::<Node>().border_box(cx).unwrap_or_default(),
+            None => {
+                // Cambio local de Oxido: `scroll-margin` deja sitio alrededor del elemento.
+                let [top, right, bottom, left] = self
+                    .style(cx)
+                    .map_or([0.; 4], |style| scroll_margin(&style))
+                    .map(Au::from_f32_px);
+                let rect = self.upcast::<Node>().border_box(cx).unwrap_or_default();
+                Rect::new(
+                    Point2D::new(rect.origin.x - left, rect.origin.y - top),
+                    Size2D::new(
+                        rect.size.width + left + right,
+                        rect.size.height + top + bottom,
+                    ),
+                )
+            },
             Some(inner_target_rect) => inner_target_rect.translate(
                 self.upcast::<Node>()
                     .content_box(cx)
@@ -977,7 +994,7 @@ impl Element {
             // position and `scrolling box` as the scrolling box.
             let target_rect = get_target_rect(cx);
             let position =
-                scrolling_box.determine_scroll_into_view_position(cx, block, inline, target_rect);
+                scrolling_box.determine_scroll_into_view_position(cx, self, block, inline, target_rect);
 
             // Step 1.3: If `position` is not the same as `scrolling box`’s current scroll position, or
             // `scrolling box` has an ongoing smooth scroll,
@@ -1099,6 +1116,12 @@ impl Element {
         }
     }
 
+    pub(crate) fn clear_released_script_properties(&self) {
+        if let Some(data) = self.rare_data_mut().as_mut() {
+            data.released_script_properties.clear();
+        }
+    }
+
     pub(crate) fn forget_script_animation(&self, cx: &mut JSContext, animation: &Animation) {
         if let Some(data) = self.rare_data_mut().as_mut() {
             data.script_animations
@@ -1123,17 +1146,17 @@ impl Element {
         // también terminada, tapa por completo.
         // <https://drafts.csswg.org/web-animations-1/#replacing-animations>
         let mut covered: Vec<OwnedPropertyDeclarationId> = Vec::new();
-        let mut kept = Vec::new();
+        let (mut kept, mut replaced) = (Vec::new(), Vec::new());
         for animation in animations.into_iter().rev() {
             if !animation.is_relevant() {
                 continue;
             }
             if let Some(effect) = animation.keyframe_effect() {
                 effect.resolve(cx, flush);
-                if animation.is_finished() {
+                if animation.can_be_replaced() {
                     let properties = effect.animated_properties();
                     if !properties.is_empty() && properties.iter().all(|id| covered.contains(id)) {
-                        animation.mark_as_removed();
+                        replaced.push(animation);
                         continue;
                     }
                     covered.extend(properties);
@@ -1142,6 +1165,9 @@ impl Element {
             kept.push(animation);
         }
         kept.reverse();
+        for animation in replaced.iter().rev() {
+            animation.mark_as_removed();
+        }
 
         let mut values = AnimationValueMap::default();
         for animation in &kept {
@@ -1167,6 +1193,23 @@ impl Element {
             };
             if unchanged {
                 return;
+            }
+            if let Some(old) = &data.script_animation_rule {
+                let guard = lock.read();
+                let released: Vec<_> = old
+                    .read_with(&guard)
+                    .declarations()
+                    .iter()
+                    .map(|declaration| declaration.id())
+                    .filter(|id| block.as_ref().is_none_or(|block| !block.contains(*id)))
+                    .map(|id| id.to_owned())
+                    .collect();
+                if !released.is_empty() {
+                    data.released_script_properties.extend(released);
+                    document
+                        .animation_manager()
+                        .note_released_properties(cx.no_gc(), self);
+                }
             }
             data.script_animation_rule = block.map(|block| ServoArc::new(lock.wrap(block)));
         }
@@ -1964,6 +2007,20 @@ impl<'dom> LayoutDom<'dom, Element> {
     ) -> Option<euclid::default::Size2D<app_units::Au>> {
         let rare_data = unsafe { self.unsafe_get().rare_data.borrow_mut_for_layout() };
         std::mem::replace(&mut rare_data.get_or_insert_default().container_size, size)
+    }
+
+    #[inline]
+    #[expect(unsafe_code)]
+    pub(crate) fn released_script_properties_for_layout(
+        self,
+    ) -> &'dom [OwnedPropertyDeclarationId] {
+        unsafe {
+            self.unsafe_get()
+                .rare_data
+                .borrow_for_layout()
+                .as_ref()
+                .map_or(&[], |data| &data.released_script_properties)
+        }
     }
 
     #[inline]
@@ -3896,19 +3953,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let delta_top = options.top.unwrap_or(0.0f64);
         let left = self.ScrollLeft(cx);
         let top = self.ScrollTop(cx);
-        self.scroll(
-            cx,
-            left + delta_left,
-            top + delta_top,
-            options.parent.behavior,
-        );
+        self.owner_window().scroll_in_a_direction(|| {
+            self.scroll(
+                cx,
+                left + delta_left,
+                top + delta_top,
+                options.parent.behavior,
+            )
+        });
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollby>
     fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
         let left = self.ScrollLeft(cx);
         let top = self.ScrollTop(cx);
-        self.scroll(cx, left + x, top + y, ScrollBehavior::Auto);
+        self.owner_window()
+            .scroll_in_a_direction(|| self.scroll(cx, left + x, top + y, ScrollBehavior::Auto));
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrolltop>
@@ -4704,6 +4764,26 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
     }
 
+    /// Cambio local de Oxido.
+    /// <https://w3c.github.io/pointerlock/#dom-element-requestpointerlock>
+    fn RequestPointerLock(
+        &self,
+        cx: &mut CurrentRealm,
+        _options: &PointerLockOptions,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let document = self.owner_document();
+        if document.is_fully_active() && document.event_handler().request_pointer_lock(self) {
+            promise.resolve_native(cx, &());
+        } else {
+            promise.reject_error(
+                cx,
+                Error::NotAllowed(Some("The pointer cannot be locked now".into())),
+            );
+        }
+        promise
+    }
+
     /// <https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen>
     fn RequestFullscreen(
         &self,
@@ -4803,63 +4883,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                     return;
                 }
 
-                // Step 11. Let fullscreenElements be an ordered set initially consisting of this.
-                let mut fullscreen_elements = vec![this.clone()];
-
-                // Step 12. While true:
-                loop {
-                    // Step 12.1. Let last be the last item of fullscreenElements.
-                    let last = fullscreen_elements
-                        .last()
-                        .expect("fullscreenElements has an initial element");
-
-                    // Step 12.2. Let container be last’s node navigable’s container.
-                    // Step 12.3. If container is null, then break.
-                    // FIXME: Support cross-origin container
-                    let Some(container) = last
-                        .owner_document()
-                        .window()
-                        .window_proxy()
-                        .frame_element()
-                        .map(DomRoot::from_ref)
-                    else {
-                        break;
-                    };
-
-                    // Step 12.4. Append container to fullscreenElements.
-                    fullscreen_elements.push(container);
-                }
-
-                // Step 13. For each element in fullscreenElements:
-                for element in fullscreen_elements {
-                    // Step 13.1. Let doc be element’s node document.
-                    let doc = element.owner_document();
-
-                    // Step 13.2. If element is doc’s fullscreen element, continue.
-                    if doc.overlay_handler().fullscreen_element().as_ref() == Some(&element) {
-                        continue;
-                    }
-
-                    // Step 13.3. If element is this and this is an iframe element, then set
-                    // element’s iframe fullscreen flag.
-                    if element == this &&
-                        let Some(iframe) = element.downcast::<HTMLIFrameElement>()
-                    {
-                        iframe.set_iframe_fullscreen_flag(true);
-                    }
-
-                    // Step 13.4. Fullscreen element within doc.
-                    doc.overlay_handler().fullscreen_an_element(cx, &element);
-
-                    // Step 13.5. Append (fullscreenchange, element) to doc’s list of pending
-                    // fullscreen events.
-                    doc.overlay_handler()
-                        .append_to_list_of_pending_fullscreen_events(
-                            cx.no_gc(),
-                            atom!("fullscreenchange"),
-                            &element,
-                        );
-                }
+                // Steps 11-13. Cambio local de Oxido: también en los contenedores de otro sitio.
+                crate::dom::document::fullscreen_frames::enter_with_containers(
+                    cx,
+                    this.clone(),
+                    true,
+                );
 
                 // Step 14. Depending on the value of options["keyboardLock"]:
                 // > "browser": Set this’s keyboard lock flag.
@@ -5456,15 +5485,37 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
-    fn GetAnimations(&self, options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
-        if !options.subtree {
-            return self.script_animations();
-        }
-        self.upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<Element>)
-            .flat_map(|element| element.script_animations())
-            .collect()
+    fn GetAnimations(
+        &self,
+        cx: &mut JSContext,
+        options: &GetAnimationsOptions,
+    ) -> Vec<DomRoot<Animation>> {
+        let target = match options.pseudoElement.as_ref().map(|name| name.str().to_string()) {
+            Some(name) => match name.as_str() {
+                "::before" | ":before" => AnimationTarget::Only(Some(PseudoElement::Before)),
+                "::after" | ":after" => AnimationTarget::Only(Some(PseudoElement::After)),
+                "::marker" => AnimationTarget::Only(Some(PseudoElement::Marker)),
+                _ => return Vec::new(),
+            },
+            None if options.subtree => AnimationTarget::All,
+            None => AnimationTarget::Only(None),
+        };
+        self.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
+        let elements = if options.subtree {
+            self.upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::No)
+                .filter_map(DomRoot::downcast::<Element>)
+                .collect()
+        } else {
+            vec![DomRoot::from_ref(self)]
+        };
+        let document = self.owner_document();
+        document.animation_manager().animations_of(
+            cx,
+            &elements,
+            target,
+            document.current_animation_timeline_value(),
+        )
     }
 }
 

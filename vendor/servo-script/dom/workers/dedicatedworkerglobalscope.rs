@@ -107,6 +107,37 @@ impl Drop for AutoWorkerReset<'_> {
     }
 }
 
+/// Cambio local de Oxido: limpia al terminar el worker, también si ha fallado, igual que hace
+/// `SharedWorker`. Sin esto, su motor de JavaScript quedaba vivo, el de la página no podía
+/// cerrarse y el navegador no terminaba nunca. La página recibe el evento `error`.
+struct ClearJsRuntime<'a> {
+    workerscope: &'a DedicatedWorkerGlobalScope,
+    worker: TrustedWorkerAddress,
+}
+
+impl Drop for ClearJsRuntime<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self
+                .workerscope
+                .parent_event_loop_sender
+                .send(CommonScriptMsg::Task(
+                    WorkerEvent,
+                    Box::new(SimpleWorkerErrorHandler::new(self.worker.clone())),
+                    Some(self.workerscope.upcast::<GlobalScope>().pipeline_id()),
+                    TaskSourceName::DOMManipulation,
+                ));
+        }
+        // Drop worker rAF state before destroying the JS runtime.
+        self.workerscope
+            .clear_animation_frame_callbacks_and_unregister();
+        self.workerscope.upcast::<GlobalScope>().tear_down();
+        self.workerscope
+            .upcast::<WorkerGlobalScope>()
+            .clear_js_runtime();
+    }
+}
+
 /// Messages sent from the owning global.
 pub(crate) enum DedicatedWorkerControlMsg {
     /// Shutdown the worker.
@@ -571,6 +602,11 @@ impl DedicatedWorkerGlobalScope {
                     cx,
                 );
 
+                let _clear_js_runtime = ClearJsRuntime {
+                    workerscope: &dedicated_worker_global_scope,
+                    worker: worker.clone(),
+                };
+
                 #[cfg(feature = "devtools")]
                 if devtools_enabled && let Some(debugger_global) = &debugger_global {
                     debugger_global.fire_add_debuggee(
@@ -640,11 +676,6 @@ impl DedicatedWorkerGlobalScope {
                         CommonScriptMsg::CollectReports,
                     );
                 }
-
-                // Drop worker rAF state before destroying the JS runtime.
-                dedicated_worker_global_scope.clear_animation_frame_callbacks_and_unregister();
-                global_scope.tear_down();
-                worker_global_scope.clear_js_runtime();
             })
             .expect("Thread spawning failed")
     }

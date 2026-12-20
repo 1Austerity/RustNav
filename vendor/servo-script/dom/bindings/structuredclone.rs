@@ -43,6 +43,7 @@ use strum::IntoEnumIterator;
 
 use crate::dom::bindings::conversions::root_from_object;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::serializable::StorageKey;
 use crate::dom::bindings::transferable::Transferable;
@@ -245,32 +246,34 @@ unsafe extern "C" fn read_callback(
     _data: u32,
     closure: *mut raw::c_void,
 ) -> *mut JSObject {
-    assert!(
-        tag < StructuredCloneTags::Max as u32,
-        "tag should be lower than StructuredCloneTags::Max"
-    );
-    assert!(
-        tag > StructuredCloneTags::Min as u32,
-        "tag should be higher than StructuredCloneTags::Min"
-    );
+    park_panics(ptr::null_mut(), || {
+        assert!(
+            tag < StructuredCloneTags::Max as u32,
+            "tag should be lower than StructuredCloneTags::Max"
+        );
+        assert!(
+            tag > StructuredCloneTags::Min as u32,
+            "tag should be higher than StructuredCloneTags::Min"
+        );
 
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let cx = &mut cx;
 
-    let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
+        let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
 
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
+        let mut realm = CurrentRealm::assert(cx);
+        let global = GlobalScope::from_current_realm(&mut realm);
 
-    for serializable in SerializableInterface::iter() {
-        if tag == StructuredCloneTags::from(serializable) as u32 {
-            let reader = reader_for_type(serializable);
-            return unsafe { reader(cx, &global, r, sc_reader) };
+        for serializable in SerializableInterface::iter() {
+            if tag == StructuredCloneTags::from(serializable) as u32 {
+                let reader = reader_for_type(serializable);
+                return unsafe { reader(cx, &global, r, sc_reader) };
+            }
         }
-    }
 
-    ptr::null_mut()
+        ptr::null_mut()
+    })
 }
 
 enum OperationError {
@@ -330,22 +333,24 @@ unsafe extern "C" fn write_callback(
     _same_process_scope_required: *mut bool,
     closure: *mut raw::c_void,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let cx = &mut cx;
 
-    let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
+        let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
 
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
+        let mut realm = CurrentRealm::assert(cx);
+        let global = GlobalScope::from_current_realm(&mut realm);
 
-    for serializable in SerializableInterface::iter() {
-        let serializer = serialize_for_type(serializable);
-        if let Ok(result) = unsafe { serializer(cx, serializable, obj, &global, w, sc_writer) } {
-            return result;
+        for serializable in SerializableInterface::iter() {
+            let serializer = serialize_for_type(serializable);
+            if let Ok(result) = unsafe { serializer(cx, serializable, obj, &global, w, sc_writer) } {
+                return result;
+            }
         }
-    }
-    false
+        false
+    })
 }
 
 fn receiver_for_type(
@@ -424,25 +429,27 @@ unsafe extern "C" fn read_transfer_callback(
     closure: *mut raw::c_void,
     return_object: RawMutableHandleObject,
 ) -> bool {
-    let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
-    let mut cx = unsafe {
-        // This is safe because we are in SM hook
-        JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
-        )
-    };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let owner = GlobalScope::from_current_realm(&mut realm);
+    park_panics(false, || {
+        let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
+        let mut cx = unsafe {
+            // This is safe because we are in SM hook
+            JSContext::from_ptr(
+                NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
+            )
+        };
+        let mut realm = CurrentRealm::assert(&mut cx);
+        let owner = GlobalScope::from_current_realm(&mut realm);
 
-    for transferrable in TransferrableInterface::iter() {
-        if tag == StructuredCloneTags::from(transferrable) as u32 {
-            let transfer_receiver = receiver_for_type(transferrable);
-            if transfer_receiver(&mut realm, &owner, sc_reader, extra_data, return_object).is_ok() {
-                return true;
+        for transferrable in TransferrableInterface::iter() {
+            if tag == StructuredCloneTags::from(transferrable) as u32 {
+                let transfer_receiver = receiver_for_type(transferrable);
+                if transfer_receiver(&mut realm, &owner, sc_reader, extra_data, return_object).is_ok() {
+                    return true;
+                }
             }
         }
-    }
-    false
+        false
+    })
 }
 
 unsafe fn try_transfer<T: Transferable + IDLInterface>(
@@ -515,40 +522,42 @@ unsafe extern "C" fn write_transfer_callback(
     _content: *mut *mut raw::c_void,
     extra_data: *mut u64,
 ) -> bool {
-    let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
-    let mut cx = unsafe {
-        // This is safe because we are in SM hook
-        JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
-        )
-    };
-    for transferable in TransferrableInterface::iter() {
-        let try_transfer = transfer_for_type(transferable);
-
-        let transfer_result = unsafe {
-            try_transfer(
-                transferable,
-                obj,
-                &mut cx,
-                sc_writer,
-                tag,
-                ownership,
-                extra_data,
+    park_panics(false, || {
+        let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
+        let mut cx = unsafe {
+            // This is safe because we are in SM hook
+            JSContext::from_ptr(
+                NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
             )
         };
-        match transfer_result {
-            Err(error) => match error {
-                OperationError::InterfaceDoesNotMatch => {},
-                OperationError::Exception(error) => {
-                    sc_writer.error = Some(error);
-                    return false;
-                },
-            },
-            Ok(..) => return true,
-        }
-    }
+        for transferable in TransferrableInterface::iter() {
+            let try_transfer = transfer_for_type(transferable);
 
-    false
+            let transfer_result = unsafe {
+                try_transfer(
+                    transferable,
+                    obj,
+                    &mut cx,
+                    sc_writer,
+                    tag,
+                    ownership,
+                    extra_data,
+                )
+            };
+            match transfer_result {
+                Err(error) => match error {
+                    OperationError::InterfaceDoesNotMatch => {},
+                    OperationError::Exception(error) => {
+                        sc_writer.error = Some(error);
+                        return false;
+                    },
+                },
+                Ok(..) => return true,
+            }
+        }
+
+        false
+    })
 }
 
 unsafe extern "C" fn free_transfer_callback(
@@ -590,17 +599,19 @@ unsafe extern "C" fn can_transfer_callback(
     _same_process_scope_required: *mut bool,
     _closure: *mut raw::c_void,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let cx = &mut cx;
 
-    for transferable in TransferrableInterface::iter() {
-        let can_transfer = unsafe { can_transfer_for_type(cx, transferable, obj) };
-        if let Ok(can_transfer) = can_transfer {
-            return can_transfer;
+        for transferable in TransferrableInterface::iter() {
+            let can_transfer = unsafe { can_transfer_for_type(cx, transferable, obj) };
+            if let Ok(can_transfer) = can_transfer {
+                return can_transfer;
+            }
         }
-    }
-    false
+        false
+    })
 }
 
 unsafe extern "C" fn report_error_callback(

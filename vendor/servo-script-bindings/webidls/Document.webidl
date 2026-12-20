@@ -208,6 +208,14 @@ partial interface Document {
   attribute EventHandler onfullscreenerror;
 };
 
+// Cambio local de Oxido: https://w3c.github.io/pointerlock/#extensions-to-the-document-interface
+partial interface Document {
+  undefined exitPointerLock();
+  attribute EventHandler onvisibilitychange;
+  attribute EventHandler onpointerlockchange;
+  attribute EventHandler onpointerlockerror;
+};
+
 Document includes DocumentOrShadowRoot;
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-document-interface
@@ -228,8 +236,6 @@ partial interface Document {
 // https://drafts.csswg.org/web-animations-1/#extensions-to-the-document-interface
 partial interface Document {
     readonly attribute DocumentTimeline timeline;
-    [Pref="dom_web_animations_enabled"]
-    sequence<Animation> getAnimations();
 };
 
 // Servo internal API.

@@ -130,8 +130,32 @@ impl AnimationEffect {
         self.animation.set(animation);
     }
 
+    fn flush_style(&self, cx: &mut JSContext) {
+        if let Some(animation) = self.animation() {
+            animation.flush_style(cx);
+        }
+    }
+
     pub(crate) fn animation(&self) -> Option<DomRoot<Animation>> {
         self.animation.get()
+    }
+
+    /// Los tiempos de una animación CSS, en milisegundos, que salen del estilo.
+    pub(crate) fn set_css_timing(&self, timing: &CssTiming) {
+        let mut properties = self.specified_timing_properties.borrow_mut();
+        properties.start_delay = Finite::wrap(timing.delay);
+        properties.iteration_duration = IterationDurationOrAuto::Duration(timing.duration);
+        properties.iteration_count = timing.iterations;
+        properties.playback_direction = timing.direction;
+        properties.fill_mode = timing.fill;
+    }
+
+    pub(crate) fn set_easing(&self, easing: &str) {
+        if let Some(easing) = parse_easing(&self.window.Document(), easing) {
+            self.specified_timing_properties
+                .borrow_mut()
+                .easing_function = easing;
+        }
     }
 
     pub(crate) fn duration(&self) -> f64 {
@@ -344,9 +368,19 @@ impl AnimationEffect {
     }
 }
 
+/// Los tiempos de una animación CSS, en milisegundos.
+pub(crate) struct CssTiming {
+    pub(crate) delay: f64,
+    pub(crate) duration: f64,
+    pub(crate) iterations: f64,
+    pub(crate) direction: PlaybackDirection,
+    pub(crate) fill: FillMode,
+}
+
 impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-gettiming>
-    fn GetTiming(&self) -> EffectTiming {
+    fn GetTiming(&self, cx: &mut JSContext) -> EffectTiming {
+        self.flush_style(cx);
         // > Returns the specified timing properties for this animation effect.
         let specified_timing_properties = self.specified_timing_properties.borrow();
         EffectTiming {
@@ -365,7 +399,8 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-getcomputedtiming>
-    fn GetComputedTiming(&self) -> ComputedEffectTiming {
+    fn GetComputedTiming(&self, cx: &mut JSContext) -> ComputedEffectTiming {
+        self.flush_style(cx);
         // > Returns the calculated timing properties for this animation effect.
         let end_time = self.end_time();
         let active_duration = self.active_duration();
@@ -420,6 +455,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
         // > to update the timing properties of an animation effect passing the timing parameter as input.
         self.update_the_timing_properties(timing)?;
         if let Some(animation) = self.animation() {
+            animation.take_effect_from_style(cx);
             animation.changed(cx, false);
         }
         Ok(())

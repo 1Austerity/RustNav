@@ -11,9 +11,9 @@ use servo_canvas_traits::canvas::CanvasCommand;
 
 use crate::canvas_context::{CanvasContext, HTMLCanvasElementOrOffscreenCanvas};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
+    CanvasDirection, CanvasFillRule, CanvasFontKerning, CanvasFontStretch, CanvasFontVariantCaps, CanvasTextRendering, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
     CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings, CanvasTextAlign,
-    CanvasTextBaseline,
+    CanvasTextBaseline, ImageSmoothingQuality,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::OffscreenCanvasRenderingContext2DBinding::OffscreenCanvasRenderingContext2DMethods;
@@ -216,6 +216,18 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createradialgradient>
+    fn CreateConicGradient(
+        &self,
+        cx: &mut JSContext,
+        start_angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        self.context
+            .CreateConicGradient(cx, start_angle, x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createradialgradient>
     fn CreateRadialGradient(
         &self,
         cx: &mut JSContext,
@@ -273,6 +285,26 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-globalcompositeoperation>
     fn SetGlobalCompositeOperation(&self, op_str: DOMString) {
         self.context.SetGlobalCompositeOperation(op_str)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn ImageSmoothingQuality(&self) -> ImageSmoothingQuality {
+        self.context.ImageSmoothingQuality()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn SetImageSmoothingQuality(&self, value: ImageSmoothingQuality) {
+        self.context.SetImageSmoothingQuality(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke(&self, x: f64, y: f64) -> bool {
+        self.context.IsPointInStroke(x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke_(&self, path: &Path2D, x: f64, y: f64) -> bool {
+        self.context.IsPointInStroke_(path, x, y)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingenabled>
@@ -352,6 +384,86 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-direction>
     fn SetDirection(&self, value: CanvasDirection) {
         self.context.SetDirection(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    fn LetterSpacing(&self) -> DOMString {
+        self.context.LetterSpacing()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    fn SetLetterSpacing(&self, value: DOMString) {
+        self.context.SetLetterSpacing(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    fn Lang(&self) -> DOMString {
+        self.context.Lang()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    fn SetLang(&self, value: DOMString) {
+        self.context.SetLang(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    fn FontKerning(&self) -> CanvasFontKerning {
+        self.context.FontKerning()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    fn SetFontKerning(&self, value: CanvasFontKerning) {
+        self.context.SetFontKerning(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    fn FontStretch(&self) -> CanvasFontStretch {
+        self.context.FontStretch()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    fn SetFontStretch(&self, value: CanvasFontStretch) {
+        self.context.SetFontStretch(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    fn FontVariantCaps(&self) -> CanvasFontVariantCaps {
+        self.context.FontVariantCaps()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    fn SetFontVariantCaps(&self, value: CanvasFontVariantCaps) {
+        self.context.SetFontVariantCaps(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    fn TextRendering(&self) -> CanvasTextRendering {
+        self.context.TextRendering()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    fn SetTextRendering(&self, value: CanvasTextRendering) {
+        self.context.SetTextRendering(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn Filter(&self) -> DOMString {
+        self.context.Filter()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn SetFilter(&self, value: DOMString) {
+        self.context.SetFilter(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    fn WordSpacing(&self) -> DOMString {
+        self.context.WordSpacing()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    fn SetWordSpacing(&self, value: DOMString) {
+        self.context.SetWordSpacing(value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-linewidth>

@@ -210,17 +210,21 @@ impl From<&FontFaceInputDescriptors> for FontFaceDescriptors {
 /// Converts the descriptors of a `@font-face` rule (as defined by stylo) to
 /// the the IDL `FontFaceDescriptors` dictionary used by the JS interface.
 fn serialize_parsed_descriptors(descriptors: &Descriptors) -> FontFaceDescriptors {
+    // Cambio local de Oxido: lo que la regla no dice vale su valor inicial, no texto vacío.
+    let o = |texto: String, inicial: &str| -> DOMString {
+        if texto.is_empty() { inicial.into() } else { texto.into() }
+    };
     FontFaceDescriptors {
-        ascent_override: descriptors.ascent_override.to_css_string().into(),
-        descent_override: descriptors.descent_override.to_css_string().into(),
-        display: descriptors.font_display.to_css_string().into(),
-        feature_settings: descriptors.font_feature_settings.to_css_string().into(),
-        line_gap_override: descriptors.line_gap_override.to_css_string().into(),
-        style: descriptors.font_style.to_css_string().into(),
-        unicode_range: descriptors.unicode_range.to_css_string().into(),
-        variation_settings: descriptors.font_variation_settings.to_css_string().into(),
-        weight: descriptors.font_weight.to_css_string().into(),
-        width: descriptors.font_width.to_css_string().into(),
+        ascent_override: o(descriptors.ascent_override.to_css_string(), "normal"),
+        descent_override: o(descriptors.descent_override.to_css_string(), "normal"),
+        display: o(descriptors.font_display.to_css_string(), "auto"),
+        feature_settings: o(descriptors.font_feature_settings.to_css_string(), "normal"),
+        line_gap_override: o(descriptors.line_gap_override.to_css_string(), "normal"),
+        style: o(descriptors.font_style.to_css_string(), "normal"),
+        unicode_range: o(descriptors.unicode_range.to_css_string(), "U+0-10FFFF"),
+        variation_settings: o(descriptors.font_variation_settings.to_css_string(), "normal"),
+        weight: o(descriptors.font_weight.to_css_string(), "normal"),
+        width: o(descriptors.font_width.to_css_string(), "normal"),
     }
 }
 
@@ -395,6 +399,23 @@ impl FontFace {
     /// [css-connected]: https://drafts.csswg.org/css-font-loading/#css-connected
     pub(crate) fn disconnect_from_css(&self) {
         *self.css_font_face_rule.borrow_mut() = None;
+    }
+
+    /// Cambio local de Oxido: la letra de una regla `@font-face` terminó de cargar o falló.
+    pub(super) fn css_load_finished(&self, cx: &mut JSContext, loaded: bool) {
+        let promise = self.font_status_promise.root(cx);
+        if loaded {
+            self.status.set(FontFaceLoadStatus::Loaded);
+            promise.resolve_native(cx, self);
+        } else {
+            self.status.set(FontFaceLoadStatus::Error);
+            // Nadie la pidió desde el código: no es un error sin atender de la página.
+            promise.set_promise_is_handled(cx);
+            promise.reject_error(
+                cx,
+                Error::Network(Some("Failed to load font data".into())),
+            );
+        }
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#css-connected>

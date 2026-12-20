@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use euclid::Scale;
 use servo::{
     AllowOrDenyRequest, AuthenticationRequest, CreateNewWebViewRequest, EmbedderControl,
-    EmbedderControlId, LoadStatus, MediaSessionEvent, NavigationRequest, Notification,
+    EmbedderControlId, GamepadDelegate, GamepadHapticEffectRequest,
+    GamepadHapticEffectRequestType, GamepadHapticEffectType, LoadStatus, MediaSessionEvent, NavigationRequest, Notification,
     OffscreenRenderingContext, UserContentManager,
     PermissionRequest, RenderingContext, ServoDelegate, WebResourceLoad, WebResourceResponse,
     WebView, WebViewDelegate, WebViewId,
@@ -160,6 +161,7 @@ impl WebViewDelegate for Delegado {
             .hidpi_scale_factor(Scale::new(self.ventana.scale_factor() as f32))
             .user_content_manager(self.contenidos.clone())
             .delegate(padre.delegate())
+            .gamepad_delegate(padre.gamepad_delegate())
             .build();
         self.avisar(Aviso::Nueva(vista));
     }
@@ -239,6 +241,39 @@ impl ServoDelegate for DelegadoMotor {
             peticion.allow();
         } else {
             peticion.deny();
+        }
+    }
+}
+
+/// La vibración de los mandos.
+impl GamepadDelegate for Delegado {
+    fn handle_haptic_effect_request(&self, peticion: GamepadHapticEffectRequest) {
+        let mando = peticion.gamepad_index();
+        let efecto = match peticion.request_type() {
+            GamepadHapticEffectRequestType::Stop => None,
+            GamepadHapticEffectRequestType::Play(GamepadHapticEffectType::DualRumble(efecto)) => {
+                Some(efecto.clone())
+            },
+        };
+        let Some(efecto) = efecto else {
+            medios::mandos::vibrar(mando, 0.0, 0.0);
+            peticion.succeeded();
+            return;
+        };
+        let hilo = std::thread::Builder::new().name("vibrar".into()).spawn(move || {
+            // Windows vibra hasta que se le dice que pare. El estándar limita a 5 segundos.
+            let esperar = |ms: f64| {
+                std::thread::sleep(Duration::from_millis(ms.clamp(0.0, 5_000.0) as u64));
+            };
+            esperar(efecto.start_delay);
+            if medios::mandos::vibrar(mando, efecto.strong_magnitude, efecto.weak_magnitude) {
+                esperar(efecto.duration);
+                medios::mandos::vibrar(mando, 0.0, 0.0);
+                peticion.succeeded();
+            }
+        });
+        if let Err(error) = hilo {
+            log::warn!("El mando no ha podido vibrar: {error}");
         }
     }
 }

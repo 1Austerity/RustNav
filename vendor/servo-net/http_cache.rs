@@ -1043,7 +1043,10 @@ impl HttpCache {
         let lock = cached_resources.read().await;
         let relevant_cached_resources = lock.iter().filter(|resource| {
             if actual_response.is_network_error() {
-                return *resource.body.lock() == ResponseBody::Empty;
+                // Cambio local de Oxido: una descarga cortada deja un error de red y la copia
+                // marcada; quien la esperaba tiene que pedirla otra vez.
+                return resource.aborted.load(Ordering::Acquire) ||
+                    *resource.body.lock() == ResponseBody::Empty;
             }
             resource.status == actual_response.status
         });

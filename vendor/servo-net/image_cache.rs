@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
@@ -71,6 +72,9 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
 /// width/height of the pixmap allocated for rasterization.
 const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 
+/// Cambio local de Oxido: memoria para los dibujos vectoriales que usan los lienzos.
+const MAX_DIBUJOS_DE_LIENZO: usize = 64 * 1024 * 1024;
+
 //
 // TODO(gw): Remaining work on image cache:
 //     * Make use of the prefetch support in various parts of the code.
@@ -85,10 +89,122 @@ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 // Helper functions.
 // ======================================================================
 
+/// Cambio local de Oxido: `usvg` no entiende `color(…)` y pinta en negro. Los dibujos de Figma lo
+/// llevan detrás del color normal, así que se escribe como lo que es en sRGB.
+fn colores_a_srgb(bytes: &[u8]) -> Cow<'_, [u8]> {
+    const FUNCION: &str = "color(";
+    let Ok(texto) = std::str::from_utf8(bytes) else {
+        return Cow::Borrowed(bytes);
+    };
+    if !texto.contains(FUNCION) {
+        return Cow::Borrowed(bytes);
+    }
+    let mut salida = String::with_capacity(texto.len());
+    let mut resto = texto;
+    while let Some(inicio) = resto.find(FUNCION) {
+        let dentro = &resto[inicio + FUNCION.len()..];
+        salida.push_str(&resto[..inicio]);
+        match dentro
+            .find(')')
+            .and_then(|fin| Some((fin, color_srgb(&dentro[..fin])?)))
+        {
+            Some((fin, color)) => {
+                salida.push_str(&color);
+                resto = &dentro[fin + 1..];
+            },
+            None => {
+                salida.push_str(FUNCION);
+                resto = dentro;
+            },
+        }
+    }
+    salida.push_str(resto);
+    Cow::Owned(salida.into_bytes())
+}
+
+/// El color de `color(espacio r g b / a)`, recortado a lo que admite sRGB.
+fn color_srgb(argumentos: &str) -> Option<String> {
+    let numero = |texto: &str| match texto.strip_suffix('%') {
+        Some(parte) => parte.parse::<f32>().ok().map(|n| n / 100.),
+        None if texto == "none" => Some(0.),
+        None => texto.parse().ok(),
+    };
+    let (color, alfa) = match argumentos.split_once('/') {
+        Some((color, alfa)) => (color, numero(alfa.trim())?),
+        None => (argumentos, 1.),
+    };
+    let mut partes = color.split_whitespace();
+    let espacio = partes.next()?;
+    let mut canales = [0.; 3];
+    for canal in &mut canales {
+        *canal = numero(partes.next()?)?;
+    }
+    if partes.next().is_some() {
+        return None;
+    }
+    let a_lineal = |c: f32| match c.abs() {
+        v if v <= 0.04045 => c / 12.92,
+        v => ((v + 0.055) / 1.055).powf(2.4).copysign(c),
+    };
+    let de_lineal = |c: f32| match c.abs() {
+        v if v <= 0.003_130_8 => c * 12.92,
+        v => (1.055 * v.powf(1. / 2.4) - 0.055).copysign(c),
+    };
+    let [r, g, b] = match espacio {
+        "srgb" => canales,
+        "srgb-linear" => canales.map(de_lineal),
+        "display-p3" => {
+            let [r, g, b] = canales.map(a_lineal);
+            [
+                1.224_940_2 * r - 0.224_940_4 * g,
+                -0.042_056_95 * r + 1.042_057_1 * g,
+                -0.019_637_55 * r - 0.078_636_05 * g + 1.098_273_6 * b,
+            ]
+            .map(de_lineal)
+        },
+        _ => return None,
+    }
+    .map(|c: f32| (c.clamp(0., 1.) * 255.).round() as u8);
+    Some(if alfa >= 1. {
+        format!("rgb({r},{g},{b})")
+    } else {
+        format!("rgba({r},{g},{b},{})", alfa.max(0.))
+    })
+}
+
+#[cfg(test)]
+mod pruebas_de_color {
+    use super::{color_srgb, colores_a_srgb};
+
+    #[test]
+    fn se_pasan_a_srgb() {
+        assert_eq!(color_srgb("srgb 1 0.5 0").as_deref(), Some("rgb(255,128,0)"));
+        assert_eq!(color_srgb("display-p3 1 1 1").as_deref(), Some("rgb(255,255,255)"));
+        // El mismo color que Figma escribe al lado: #E8D8BA.
+        assert_eq!(
+            color_srgb("display-p3 0.9100 0.8481 0.7300").as_deref(),
+            Some("rgb(235,216,182)")
+        );
+        assert_eq!(color_srgb("srgb 0 0 0 / 50%").as_deref(), Some("rgba(0,0,0,0.5)"));
+        assert_eq!(color_srgb("rec2020 1 0 0"), None);
+    }
+
+    #[test]
+    fn lo_demas_queda_igual() {
+        let entrada = b"<path style=\"fill:color(rec2020 1 0 0);stroke:color(srgb 1 1 1)\"/> color(";
+        assert_eq!(
+            &*colores_a_srgb(entrada),
+            &b"<path style=\"fill:color(rec2020 1 0 0);stroke:rgb(255,255,255)\"/> color("[..]
+        );
+        assert_eq!(&*colores_a_srgb(b"\xff color("), b"\xff color(");
+    }
+}
+
 fn parse_svg_document_in_memory(
     bytes: &[u8],
     usvg_options: Arc<usvg::Options>,
 ) -> Result<usvg::Tree, &'static str> {
+    let bytes = &*colores_a_srgb(bytes);
     usvg::Tree::from_data(bytes, &usvg_options)
         .inspect_err(|error| {
             warn!("Error when parsing SVG data: {error}");
@@ -549,6 +665,79 @@ impl SvgRasterizationTaskStore {
     }
 }
 
+/// Cambio local de Oxido: pinta un dibujo vectorial al tamaño pedido. Falla si `resvg` entra en pánico.
+fn dibujar_vectorial(
+    vector_image: &VectorImageData,
+    tamano: tiny_skia::IntSize,
+) -> std::thread::Result<RasterImage> {
+    let natural_size = vector_image.svg_tree.size().to_int_size();
+    let escala_x = tamano.width() as f32 / natural_size.width() as f32;
+    let escala_y = tamano.height() as f32 / natural_size.height() as f32;
+    let (escala_x, escala_y) = match vector_image.encaje {
+        Encaje::Estirar => (escala_x, escala_y),
+        Encaje::Contener => (escala_x.min(escala_y), escala_x.min(escala_y)),
+        Encaje::Cubrir => (escala_x.max(escala_y), escala_x.max(escala_y)),
+    };
+    let transform = tiny_skia::Transform::from_row(
+        escala_x,
+        0.,
+        0.,
+        escala_y,
+        (tamano.width() as f32 - natural_size.width() as f32 * escala_x) /
+            2.,
+        (tamano.height() as f32 -
+            natural_size.height() as f32 * escala_y) /
+            2.,
+    );
+    let mut pixmap = tiny_skia::Pixmap::new(
+        tamano.width(),
+        tamano.height(),
+    )
+    .unwrap();
+
+    // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
+    // assertions and panic. We catch any panics in `resvg::render` here so that we don't
+    // crash the whole engine for such cases. In case of a panic, the completion listeners
+    // added for this request will never get called.
+    //
+    // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
+    // because servoshell registers a custom hook that intercepts the panic and crashes
+    // the process when run in hard_fail mode.
+    //
+    // `AssertUnwindSafe` should be safe here since we will remove the `vector_image`
+    // from `store.vector_images` and won't use it again. This assumes `resvg::render`
+    // doesn't use internal global state that could become invalid after the panic.
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+    let resultado = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
+
+        let bytes = pixmap.take();
+        let frame = ImageFrame {
+            delay: None,
+            byte_range: 0..bytes.len(),
+            width: tamano.width(),
+            height: tamano.height(),
+        };
+
+        RasterImage {
+            metadata: ImageMetadata {
+                width: tamano.width(),
+                height: tamano.height(),
+            },
+            format: PixelFormat::RGBA8,
+            frames: vec![frame],
+            bytes: Arc::new(bytes),
+            id: None,
+            cors_status: vector_image.cors_status,
+            load_time: None,
+            is_opaque: false,
+            loop_count: None,
+        }
+    }));
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+    resultado
+}
+
 /// ## Image cache implementation.
 #[derive(MallocSizeOf)]
 struct ImageCacheStore {
@@ -567,6 +756,11 @@ struct ImageCacheStore {
     /// or completed. If completed, the `result` member of `RasterizationTask`
     /// contains the rasterized image.
     rasterized_vector_images: FxHashMap<(PendingImageId, DeviceIntSize), RasterizationTask>,
+
+    /// Cambio local de Oxido: dibujos vectoriales pintados para los lienzos, del más antiguo al
+    /// más reciente. Un juego dibuja los mismos en cada fotograma.
+    #[ignore_malloc_size_of = "acotado por MAX_DIBUJOS_DE_LIENZO"]
+    dibujos_de_lienzo: VecDeque<((PendingImageId, DeviceIntSize), Arc<RasterImage>)>,
 
     /// Maps a pending image id to a set of sizes for which that image was requested
     svg_rasterization_task_store: SvgRasterizationTaskStore,
@@ -919,6 +1113,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 completed_loads: HashMap::new(),
                 vector_images: FxHashMap::default(),
                 rasterized_vector_images: FxHashMap::default(),
+                dibujos_de_lienzo: VecDeque::new(),
                 broken_image_icon_image: OnceCell::new(),
                 paint_api: paint_api.clone(),
                 pipeline_id,
@@ -1261,70 +1456,7 @@ impl ImageCache for ImageCacheImpl {
 
         let store = self.store.clone();
         let dibujar = move || {
-            let escala_x = tinyskia_requested_size.width() as f32 / natural_size.width() as f32;
-            let escala_y = tinyskia_requested_size.height() as f32 / natural_size.height() as f32;
-            let (escala_x, escala_y) = match vector_image.encaje {
-                Encaje::Estirar => (escala_x, escala_y),
-                Encaje::Contener => (escala_x.min(escala_y), escala_x.min(escala_y)),
-                Encaje::Cubrir => (escala_x.max(escala_y), escala_x.max(escala_y)),
-            };
-            let transform = tiny_skia::Transform::from_row(
-                escala_x,
-                0.,
-                0.,
-                escala_y,
-                (tinyskia_requested_size.width() as f32 - natural_size.width() as f32 * escala_x) /
-                    2.,
-                (tinyskia_requested_size.height() as f32 -
-                    natural_size.height() as f32 * escala_y) /
-                    2.,
-            );
-            let mut pixmap = tiny_skia::Pixmap::new(
-                tinyskia_requested_size.width(),
-                tinyskia_requested_size.height(),
-            )
-            .unwrap();
-
-            // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
-            // assertions and panic. We catch any panics in `resvg::render` here so that we don't
-            // crash the whole engine for such cases. In case of a panic, the completion listeners
-            // added for this request will never get called.
-            //
-            // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
-            // because servoshell registers a custom hook that intercepts the panic and crashes
-            // the process when run in hard_fail mode.
-            //
-            // `AssertUnwindSafe` should be safe here since we will remove the `vector_image`
-            // from `store.vector_images` and won't use it again. This assumes `resvg::render`
-            // doesn't use internal global state that could become invalid after the panic.
-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
-            let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
-
-                let bytes = pixmap.take();
-                let frame = ImageFrame {
-                    delay: None,
-                    byte_range: 0..bytes.len(),
-                    width: tinyskia_requested_size.width(),
-                    height: tinyskia_requested_size.height(),
-                };
-
-                RasterImage {
-                    metadata: ImageMetadata {
-                        width: tinyskia_requested_size.width(),
-                        height: tinyskia_requested_size.height(),
-                    },
-                    format: PixelFormat::RGBA8,
-                    frames: vec![frame],
-                    bytes: Arc::new(bytes),
-                    id: None,
-                    cors_status: vector_image.cors_status,
-                    load_time: None,
-                    is_opaque: false,
-                    loop_count: None,
-                }
-            }));
-            SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+            let resvg_result = dibujar_vectorial(&vector_image, tinyskia_requested_size);
 
             match resvg_result {
                 Ok(mut rasterized_image) => {
@@ -1411,6 +1543,51 @@ impl ImageCache for ImageCacheImpl {
         }
         self.thread_pool.spawn(dibujar);
         RasterizationResult::PendingRasterization
+    }
+
+    fn vector_image_pixels(
+        &self,
+        image_id: PendingImageId,
+        size: DeviceIntSize,
+    ) -> Option<Arc<RasterImage>> {
+        let clave = (image_id, size);
+        let vector_image = {
+            let mut store = self.store.lock();
+            if let Some(posicion) = store
+                .dibujos_de_lienzo
+                .iter()
+                .rposition(|(otra, _)| *otra == clave)
+            {
+                let dibujo = store.dibujos_de_lienzo.remove(posicion)?;
+                let imagen = dibujo.1.clone();
+                store.dibujos_de_lienzo.push_back(dibujo);
+                return Some(imagen);
+            }
+            store.vector_images.get(&image_id).cloned()?
+        };
+
+        let limitar = |lado: i32| u32::try_from(lado).ok().map(|l| l.min(MAX_SVG_PIXMAP_DIMENSION));
+        let tamano = tiny_skia::IntSize::from_wh(limitar(size.width)?, limitar(size.height)?)?;
+        let dibujo = dibujar_vectorial(&vector_image, tamano).map(Arc::new);
+
+        let mut store = self.store.lock();
+        let Ok(imagen) = dibujo else {
+            warn!("resvg panicked while rasterizing SVG image {image_id:?} at {size:?}");
+            store.vector_images.remove(&image_id);
+            return None;
+        };
+        store.dibujos_de_lienzo.push_back((clave, imagen.clone()));
+        let mut ocupado: usize = store
+            .dibujos_de_lienzo
+            .iter()
+            .map(|(_, imagen)| imagen.bytes.len())
+            .sum();
+        while ocupado > MAX_DIBUJOS_DE_LIENZO && store.dibujos_de_lienzo.len() > 1 {
+            if let Some((_, imagen)) = store.dibujos_de_lienzo.pop_front() {
+                ocupado -= imagen.bytes.len();
+            }
+        }
+        Some(imagen)
     }
 
     /// Add a new listener for the given pending image id. If the image is already present,

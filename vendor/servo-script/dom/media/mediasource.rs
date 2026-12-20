@@ -33,6 +33,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlmediaelement::{HTMLMediaElement, MediaElementWeakRef};
 use crate::dom::sourcebuffer::SourceBuffer;
 use crate::dom::sourcebufferlist::SourceBufferList;
+use crate::dom::timeranges::TimeRangesContainer;
 use crate::dom::window::Window;
 use crate::tasks::task_source::SendableTaskSource;
 
@@ -91,6 +92,8 @@ pub(crate) struct MediaSource {
     fragmentos: Dom<SourceBufferList>,
     activos: Dom<SourceBufferList>,
     elemento: DomRefCell<Option<MediaElementWeakRef>>,
+    /// <https://w3c.github.io/media-source/#live-seekable-range>
+    directo: Cell<Option<(f64, f64)>>,
 }
 
 impl MediaSource {
@@ -103,6 +106,7 @@ impl MediaSource {
             fragmentos: Dom::from_ref(fragmentos),
             activos: Dom::from_ref(activos),
             elemento: DomRefCell::new(None),
+            directo: Cell::new(None),
         }
     }
 
@@ -165,6 +169,7 @@ impl MediaSource {
             avisos.soltar();
         }
         *self.elemento.borrow_mut() = None;
+        self.directo.set(None);
         for fragmentos in self.fragmentos.todos() {
             fragmentos.quitar();
             self.fragmentos.quitar(&fragmentos);
@@ -195,6 +200,33 @@ impl MediaSource {
         if let Err(error) = interna.terminar(fallo) {
             warn!("No se ha podido terminar la fuente de vídeo: {error}");
         }
+    }
+
+    /// Adónde se puede saltar, según lo que ya está descargado.
+    /// <https://w3c.github.io/media-source/#htmlmediaelement-extensions>
+    pub(crate) fn saltable(&self, guardado: &TimeRangesContainer) -> TimeRangesContainer {
+        let mut saltable = TimeRangesContainer::default();
+        let duracion = self.Duration();
+        let tramo = if duracion.is_nan() {
+            None
+        } else if duracion.is_finite() {
+            Some((0., duracion))
+        } else {
+            let extremos = guardado
+                .len()
+                .checked_sub(1)
+                .and_then(|ultimo| Some((guardado.start(0).ok()?, guardado.end(ultimo).ok()?)));
+            match (self.directo.get(), extremos) {
+                (Some((desde, hasta)), Some((a, b))) => Some((desde.min(a), hasta.max(b))),
+                (Some(directo), None) => Some(directo),
+                (None, Some((_, b))) => Some((0., b)),
+                (None, None) => None,
+            }
+        };
+        if let Some((desde, hasta)) = tramo {
+            let _ = saltable.add(desde, hasta);
+        }
+        saltable
     }
 
     fn ocupada(&self) -> bool {
@@ -330,6 +362,7 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
         if let Err(error) = interna.poner_directo(Some((*desde, *hasta))) {
             warn!("No se ha podido fijar el tramo del directo: {error}");
         }
+        self.directo.set(Some((*desde, *hasta)));
         Ok(())
     }
 
@@ -339,6 +372,7 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
             return Err(Error::InvalidState(None));
         };
         let _ = interna.poner_directo(None);
+        self.directo.set(None);
         Ok(())
     }
 

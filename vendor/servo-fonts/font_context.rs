@@ -175,6 +175,11 @@ pub struct FontContext {
 
     /// The number of fonts that are currently loading.
     number_of_loading_web_fonts: AtomicUsize,
+
+    /// Cambio local de Oxido: reglas `@font-face` que ya terminaron de cargar, con su resultado,
+    /// a la espera de que el hilo de la página lo anuncie en `document.fonts`.
+    #[ignore_malloc_size_of = "Dura solo hasta el siguiente aviso"]
+    finished_css_fonts: Mutex<Vec<(ServoArc<FontFaceRuleInfo>, bool)>>,
 }
 
 /// A callback that will be invoked on the Fetch thread if a web font download
@@ -262,7 +267,13 @@ impl FontContext {
             known_font_face_rules: Default::default(),
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
+            finished_css_fonts: Default::default(),
         }
+    }
+
+    /// Cambio local de Oxido: ver `finished_css_fonts`.
+    pub fn take_finished_css_fonts(&self) -> Vec<(ServoArc<FontFaceRuleInfo>, bool)> {
+        std::mem::take(&mut *self.finished_css_fonts.lock())
     }
 
     pub fn web_fonts_still_loading(&self) -> usize {
@@ -773,6 +784,10 @@ impl WebFontDownloadState {
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
                 // That is handled in the callback, which avoids document.fonts.ready being resolved
                 // prematurely.
+                self.font_context
+                    .finished_css_fonts
+                    .lock()
+                    .push((initiator.font_face_rule.clone(), true));
                 (initiator.callback)(WebFontLoadEvent::LoadedSuccessfully);
             },
             WebFontLoadInitiator::Script(callback) => {
@@ -787,16 +802,16 @@ impl WebFontDownloadState {
         let family_name = self.css_font_face_descriptors.family_name.clone();
         match self.initiator {
             WebFontLoadInitiator::Stylesheet(initiator) => {
-                if self
-                    .font_context
+                self.font_context
+                    .finished_css_fonts
+                    .lock()
+                    .push((initiator.font_face_rule.clone(), false));
+                self.font_context
                     .number_of_loading_web_fonts
-                    .fetch_sub(1, Ordering::SeqCst) ==
-                    1
-                {
-                    // This was the last loading font - we must inform the script thread that the load
-                    // has finished because this an opportunity to resolve document.fonts.ready.
-                    (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
-                }
+                    .fetch_sub(1, Ordering::SeqCst);
+                // Se avisa siempre, no solo con la última: el fallo se anuncia en
+                // `document.fonts`, y además puede resolver document.fonts.ready.
+                (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
             },
             WebFontLoadInitiator::Script(callback) => {
                 self.font_context.decrement_count_of_loading_fonts_by_one();

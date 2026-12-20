@@ -6,6 +6,8 @@
 //! microtask queues. It is up to implementations of event loops to store a queue and
 //! perform checkpoints at appropriate times, as well as enqueue microtasks as required.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -17,22 +19,26 @@ use js::jsapi::{
     PromiseUserInputEventHandlingState, ToMaybeWrappedJSMicroTask,
 };
 use js::jsval::{JSVal, PrivateValue};
-use js::panic::wrap_panic;
+use js::panic::{maybe_resume_unwind, wrap_panic};
 use js::realm::AutoRealm;
 use js::rust::wrappers2::{
-    EnqueueMicroTask, GetJobQueue, HasAnyMicroTasks, JS_DequeueNextMicroTask, JobQueueIsEmpty,
-    JobQueueMayNotBeEmpty, MaybeGetHostDefinedDataFromJSMicroTask, RunJSMicroTask, SetJobQueue,
+    EnqueueMicroTask, GetJobQueue, GetRegularMicroTaskCount, HasAnyMicroTasks,
+    JS_DequeueNextMicroTask, JS_WrapObject, JobQueueIsEmpty, JobQueueMayNotBeEmpty,
+    MaybeGetHostDefinedDataFromJSMicroTask, RunJSMicroTask, SetJobQueue,
 };
 use malloc_size_of::MallocSizeOf;
-use script_bindings::callback::TracedCallback;
+use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::reflector::DomObject as _;
 use script_bindings::root::Dom;
 use script_bindings::settings_stack::{run_a_callback, run_a_script};
 
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
+use crate::dom::bindings::conversions::root_from_object;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::schedulingstate::SchedulingState;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::notify_about_rejected_promises;
@@ -91,25 +97,84 @@ unsafe extern "C" fn get_host_defined_data(
 ) -> bool {
     incumbent_global.set(std::ptr::null_mut());
     data.set(std::ptr::null_mut());
-    if !unsafe { get_host_defined_global(cx, incumbent_global) } {
-        return false;
-    }
+    set_to_incumbent_global(incumbent_global);
 
     if incumbent_global.is_null() {
         return true;
     }
 
-    // we have no schedulingState
+    // Cambio local de Oxido: <https://wicg.github.io/scheduling-apis/#sec-patches-html-hostmakejobcallback>
+    let mut wrapped = true;
+    wrap_panic(&mut || {
+        let Some(state) = SchedulingState::current() else {
+            return;
+        };
+        let mut cx = unsafe {
+            // SAFETY: We are in SM hook
+            JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
+        };
+        rooted!(&in(cx) let mut object = state.reflector().get_jsobject().get());
+        // Quien lo pide puede ser otra página del mismo sitio.
+        wrapped = unsafe { JS_WrapObject(&mut cx, object.handle_mut()) };
+        if wrapped {
+            data.set(object.get());
+        }
+    });
 
-    true
+    wrapped
 }
 
 #[allow(unsafe_code)]
 /// <https://searchfox.org/firefox-main/rev/446c6e609dbd7c355c2fb27209dfe4833211991f/xpcom/base/CycleCollectedJSContext.cpp#199>
 unsafe extern "C" fn get_host_defined_global(
-    _cx: *mut RawJSContext,
+    cx: *mut RawJSContext,
     out: MutableHandleObject,
 ) -> bool {
+    set_to_incumbent_global(out);
+    // Cambio local de Oxido: con una promesa ya resuelta el motor solo pide esto, porque encola la
+    // tarea ahora mismo. El estado se apunta aparte, con el puesto que va a tener en la cola.
+    wrap_panic(&mut || {
+        let Some(state) = SchedulingState::current() else {
+            return;
+        };
+        let cx = unsafe {
+            // SAFETY: We are in SM hook
+            JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
+        };
+        let position = DEQUEUED.get() + unsafe { GetRegularMicroTaskCount(&cx) } as u64;
+        STATES_BY_POSITION
+            .with_borrow_mut(|states| states.push_back((position, Trusted::new(&*state))));
+    });
+
+    true
+}
+
+thread_local! {
+    /// Cuántas tareas han salido ya de la cola.
+    static DEQUEUED: Cell<u64> = const { Cell::new(0) };
+    /// El estado de las tareas que el motor encola sin él, por orden de puesto.
+    static STATES_BY_POSITION: RefCell<VecDeque<(u64, Trusted<SchedulingState>)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// Saca de la cola la siguiente tarea, y devuelve el estado que se apuntó para ella.
+#[expect(unsafe_code)]
+fn dequeue(
+    cx: &mut JSContext,
+    task: js::rust::MutableHandle<js::jsapi::GenericMicroTask>,
+) -> Option<DomRoot<SchedulingState>> {
+    unsafe { JS_DequeueNextMicroTask(cx, task) };
+    let position = DEQUEUED.replace(DEQUEUED.get() + 1);
+    STATES_BY_POSITION.with_borrow_mut(|states| {
+        while states.front().is_some_and(|(other, _)| *other < position) {
+            states.pop_front();
+        }
+        let (_, state) = states.pop_front_if(|(other, _)| *other == position)?;
+        Some(state.root())
+    })
+}
+
+fn set_to_incumbent_global(out: MutableHandleObject) {
     wrap_panic(&mut || {
         let Some(incumbent_global) = GlobalScope::incumbent() else {
             return;
@@ -117,8 +182,6 @@ unsafe extern "C" fn get_host_defined_global(
 
         out.set(incumbent_global.reflector().get_jsobject().get());
     });
-
-    true
 }
 
 #[expect(unsafe_code)]
@@ -175,10 +238,24 @@ pub(crate) trait MicrotaskRunnable: JSTraceable + MallocSizeOf {
 pub(crate) struct UserMicrotask {
     pub(crate) callback: TracedCallback<VoidFunction>,
     pub(crate) global: Dom<GlobalScope>,
+    /// Cambio local de Oxido: lo que hereda un `scheduler.yield()` de dentro.
+    scheduling_state: Option<Dom<SchedulingState>>,
+}
+
+impl UserMicrotask {
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn new(callback: &RootedCallback<VoidFunction>, global: &GlobalScope) -> Self {
+        Self {
+            callback: callback.to_traced(),
+            global: Dom::from_ref(global),
+            scheduling_state: SchedulingState::current().map(|state| Dom::from_ref(&*state)),
+        }
+    }
 }
 
 impl MicrotaskRunnable for UserMicrotask {
     fn handler(&self, cx: &mut JSContext) {
+        let _scope = SchedulingState::enter(self.scheduling_state.as_deref());
         let mut realm = enter_auto_realm(cx, &*self.global);
         let cx = &mut realm;
         let _ = self
@@ -232,7 +309,7 @@ pub(crate) fn job_queue_microtask_checkpoint(
     // and https://searchfox.org/firefox-main/rev/7ae92e67d094086cd3e09918ec94b6278a948535/xpcom/base/CycleCollectedJSContext.cpp#1176
     // and its helper functions
     while unsafe { HasAnyMicroTasks(cx) } {
-        unsafe { JS_DequeueNextMicroTask(cx, generic_task.handle_mut()) };
+        let state_by_position = dequeue(cx, generic_task.handle_mut());
 
         // Notify the JS engine if the queue is now empty, enabling optimizations
         // like skipping await microtask creation for resolved promises.
@@ -279,11 +356,21 @@ pub(crate) fn job_queue_microtask_checkpoint(
             } else {
                 None
             };
+        // Cambio local de Oxido: <https://wicg.github.io/scheduling-apis/#sec-patches-html-hostcalljobcallback>
+        let scheduling_state = NonNull::new(data.get()).and_then(|data| unsafe {
+            root_from_object::<SchedulingState>(cx, data.as_ptr()).ok()
+        });
+        let scheduling_state = scheduling_state.or(state_by_position);
+        let _scheduling_scope = SchedulingState::enter(scheduling_state.as_deref());
+
         let global_scope = unsafe { GlobalScope::from_object(execution_global.get()) };
         run_a_script::<DomTypeHolder, _, _>(cx, &global_scope, |cx| {
             let mut r = || {
                 let mut realm = AutoRealm::new_from_handle(cx, execution_global.handle());
                 let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
+                // Cambio local de Oxido: si el motor ha fallado dentro de la promesa, el fallo
+                // sigue su camino. Antes quedaba aparcado y la página seguía a medias.
+                maybe_resume_unwind();
             };
             if incumbent_global.get().is_null() {
                 r();
@@ -324,6 +411,7 @@ pub(crate) fn job_queue_microtask_checkpoint(
 
 #[expect(unsafe_code)]
 pub(crate) fn job_queue_clear(cx: &JSContext) {
+    STATES_BY_POSITION.with_borrow_mut(|states| states.clear());
     rooted!(&in(cx) let mut generic_task: js::jsapi::GenericMicroTask);
     while unsafe { HasAnyMicroTasks(cx) } {
         unsafe { JS_DequeueNextMicroTask(cx, generic_task.handle_mut()) };

@@ -12,7 +12,7 @@ use sea_query_rusqlite::RusqliteBinder;
 use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    BackendError, CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType,
+    BackendError, CreateObjectResult, CursorStep, IndexSource, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType,
     IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
 };
 
@@ -23,6 +23,7 @@ use crate::shared::{DB_INIT_PRAGMAS, DB_PRAGMAS};
 mod create;
 mod database_model;
 mod encoding;
+mod indices;
 mod object_data_model;
 mod object_store_index_model;
 mod object_store_model;
@@ -95,6 +96,7 @@ impl SqliteEngine {
             // TODO: Handle errors properly
             let _ = connection.execute(stmt, ());
         }
+        indices::create_tables(&connection)?;
 
         Ok(Self {
             connection,
@@ -224,16 +226,6 @@ impl SqliteEngine {
             .map(|models| models.into_iter().map(|m| m.data).collect())
     }
 
-    #[expect(clippy::type_complexity)]
-    fn get_all_records(
-        connection: &Connection,
-        store: object_store_model::Model,
-        key_range: IndexedDBKeyRange,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
-        Self::get_all(connection, store, key_range, None)
-            .map(|models| models.into_iter().map(|m| (m.key, m.data)).collect())
-    }
-
     fn put_item(
         connection: &Connection,
         store: object_store_model::Model,
@@ -241,7 +233,10 @@ impl SqliteEngine {
         value: Vec<u8>,
         should_overwrite: bool,
         key_generator_current_number: Option<i64>,
+        index_keys: &[(String, Vec<IndexedDBKeyType>)],
     ) -> Result<PutItemResult, Error> {
+        // Cambio local de Oxido: el registro y sus índices se guardan juntos o no se guardan.
+        let transaction = connection.unchecked_transaction()?;
         let no_overwrite = !should_overwrite;
         let serialized_key: Vec<u8> = encoding::serialize(&key);
         let existing_item = connection
@@ -256,6 +251,9 @@ impl SqliteEngine {
             if no_overwrite {
                 return Ok(PutItemResult::CannotOverwrite);
             }
+            if indices::conflicts(connection, store.id, &serialized_key, index_keys)? {
+                return Ok(PutItemResult::CannotOverwrite);
+            }
             // Preserve `put()` semantics by replacing the stored value when the primary
             // key already exists.
             connection.execute(
@@ -263,18 +261,38 @@ impl SqliteEngine {
                 params![value, store.id, serialized_key],
             )?;
         } else {
+            if indices::conflicts(connection, store.id, &serialized_key, index_keys)? {
+                return Ok(PutItemResult::CannotOverwrite);
+            }
             connection.execute(
                 "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)",
                 params![store.id, serialized_key, value],
             )?;
         }
+        indices::write(connection, store.id, &serialized_key, index_keys)?;
         if let Some(next_key_generator_current_number) = key_generator_current_number {
             connection.execute(
                 "UPDATE object_store SET auto_increment = ? WHERE id = ?",
                 params![next_key_generator_current_number, store.id],
             )?;
         }
+        transaction.commit()?;
         Ok(PutItemResult::Key(key))
+    }
+
+    /// Cambio local de Oxido: los registros que cumplen una consulta, en el almacén o en un índice.
+    fn find(
+        connection: &Connection,
+        store: i32,
+        key_range: &IndexedDBKeyRange,
+        index: Option<&IndexSource>,
+        step: &CursorStep,
+    ) -> Result<Vec<indices::Row>, BackendError> {
+        index
+            .map(|index| indices::prepare(connection, store, index))
+            .transpose()
+            .and_then(|index| indices::rows(connection, store, index, key_range, step))
+            .map_err(|error| BackendError::DbErr(format!("{error:?}")))
     }
 
     fn delete_item(
@@ -282,6 +300,7 @@ impl SqliteEngine {
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
     ) -> Result<(), Error> {
+        indices::forget(connection, store.id, &key_range)?;
         let query = range_to_query(key_range);
         let (sql, values) = sea_query::Query::delete()
             .from_table(object_data_model::Column::Table)
@@ -292,6 +311,10 @@ impl SqliteEngine {
     }
 
     fn clear(connection: &Connection, store: object_store_model::Model) -> Result<(), Error> {
+        connection.execute(
+            "DELETE FROM index_data WHERE object_store_id = ?",
+            params![store.id],
+        )?;
         connection.execute(
             "DELETE FROM object_data WHERE object_store_id = ?",
             params![store.id],
@@ -406,6 +429,7 @@ impl SqliteEngine {
                 multi_entry,
             ],
         )?;
+        indices::created(connection, object_store.id, &index_name)?;
         Ok(CreateObjectResult::Created)
     }
 
@@ -441,6 +465,7 @@ impl SqliteEngine {
         )?;
 
         // Delete the index if it exists
+        indices::deleting(connection, object_store.id, &index_name)?;
         let _ = connection.execute(
             "DELETE FROM object_store_index WHERE name = ? AND object_store_id = ?",
             params![index_name, object_store.id],
@@ -511,6 +536,9 @@ impl KvsEngine for SqliteEngine {
                     return;
                 },
             };
+            for stmt in DB_PRAGMAS {
+                let _ = connection.execute_batch(stmt);
+            }
             for request in transaction.requests {
                 if let AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore {
                     callback,
@@ -554,6 +582,7 @@ impl KvsEngine for SqliteEngine {
                         value,
                         should_overwrite,
                         key_generator_current_number,
+                        index_keys,
                     }) => {
                         let (key, key_generator_current_number) = match key {
                             Some(key) => (key, key_generator_current_number),
@@ -592,6 +621,7 @@ impl KvsEngine for SqliteEngine {
                                 value,
                                 should_overwrite,
                                 key_generator_current_number,
+                                &index_keys,
                             )
                             .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
@@ -599,6 +629,18 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
                         callback,
                         key_range,
+                        index: Some(index),
+                    }) => {
+                        let step = CursorStep { limit: Some(1), ..Default::default() };
+                        let _ = callback.send(
+                            Self::find(&connection, object_store.id, &key_range, Some(&index), &step)
+                                .map(|rows| rows.into_iter().next().map(|(_, _, data)| data)),
+                        );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
+                        callback,
+                        key_range,
+                        index: None,
                     }) => {
                         let _ = callback.send(
                             Self::get_item(&connection, object_store, key_range)
@@ -609,6 +651,23 @@ impl KvsEngine for SqliteEngine {
                         callback,
                         key_range,
                         count,
+                        index: Some(index),
+                    }) => {
+                        let step = CursorStep { limit: count, key_only: true, ..Default::default() };
+                        let _ = callback.send(
+                            Self::find(&connection, object_store.id, &key_range, Some(&index), &step)
+                                .map(|rows| {
+                                    rows.iter()
+                                        .filter_map(|(_, key, _)| encoding::deserialize(key))
+                                        .collect()
+                                }),
+                        );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
+                        callback,
+                        key_range,
+                        count,
+                        index: None,
                     }) => {
                         let _ = callback.send(
                             Self::get_all_keys(&connection, object_store, key_range, count)
@@ -624,6 +683,19 @@ impl KvsEngine for SqliteEngine {
                         callback,
                         key_range,
                         count,
+                        index: Some(index),
+                    }) => {
+                        let step = CursorStep { limit: count, ..Default::default() };
+                        let _ = callback.send(
+                            Self::find(&connection, object_store.id, &key_range, Some(&index), &step)
+                                .map(|rows| rows.into_iter().map(|(_, _, data)| data).collect()),
+                        );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
+                        callback,
+                        key_range,
+                        count,
+                        index: None,
                     }) => {
                         let _ = callback.send(
                             Self::get_all_items(&connection, object_store, key_range, count)
@@ -642,6 +714,18 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
                         callback,
                         key_range,
+                        index: Some(index),
+                    }) => {
+                        let _ = callback.send(
+                            indices::prepare(&connection, object_store.id, &index)
+                                .and_then(|index| indices::count(&connection, index, &key_range))
+                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                        );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
+                        callback,
+                        key_range,
+                        index: None,
                     }) => {
                         let _ = callback.send(
                             Self::count(&connection, object_store, key_range)
@@ -652,21 +736,41 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                         callback,
                         key_range,
+                        index,
+                        step,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_records(&connection, object_store, key_range)
-                                .map(|records| {
-                                    records
-                                        .into_iter()
-                                        .map(|(key, data)| IndexedDBRecord {
-                                            key: encoding::deserialize(&key).unwrap(),
-                                            primary_key: encoding::deserialize(&key).unwrap(),
-                                            value: data,
+                            Self::find(
+                                &connection,
+                                object_store.id,
+                                &key_range,
+                                index.as_ref(),
+                                &step,
+                            )
+                            .map(|records| {
+                                records
+                                    .into_iter()
+                                    .filter_map(|(key, primary_key, value)| {
+                                        Some(IndexedDBRecord {
+                                            key: encoding::deserialize(&key)?,
+                                            primary_key: encoding::deserialize(&primary_key)?,
+                                            value,
                                         })
-                                        .collect()
-                                })
-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
+                                    })
+                                    .collect()
+                            }),
                         );
+                    },
+                    AsyncOperation::ReadWrite(AsyncReadWriteOperation::CheckUniqueIndex {
+                        callback,
+                        index,
+                    }) => {
+                        let result = match indices::complete_unique(&connection, object_store.id, &index) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err(BackendError::Constraint),
+                            Err(error) => Err(BackendError::DbErr(format!("{error:?}"))),
+                        };
+                        let _ = callback.send(result);
                     },
                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::Clear(sender)) => {
                         let _ = sender.send(
@@ -677,6 +781,20 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetKey {
                         callback,
                         key_range,
+                        index: Some(index),
+                    }) => {
+                        let step = CursorStep { limit: Some(1), key_only: true, ..Default::default() };
+                        let _ = callback.send(
+                            Self::find(&connection, object_store.id, &key_range, Some(&index), &step)
+                                .map(|rows| {
+                                    rows.first().and_then(|(_, key, _)| encoding::deserialize(key))
+                                }),
+                        );
+                    },
+                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetKey {
+                        callback,
+                        key_range,
+                        index: None,
                     }) => {
                         let _ = callback.send(
                             Self::get_key(&connection, object_store, key_range)
@@ -1219,6 +1337,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                        index_keys: vec![],
                             callback: get_callback(put.0),
                             key: Some(IndexedDBKeyType::Number(1.0)),
                             value: vec![1, 2, 3],
@@ -1229,6 +1348,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                        index_keys: vec![],
                             callback: get_callback(put2.0),
                             key: Some(IndexedDBKeyType::String("2.0".to_string())),
                             value: vec![4, 5, 6],
@@ -1239,6 +1359,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                        index_keys: vec![],
                             callback: get_callback(put3.0),
                             key: Some(IndexedDBKeyType::Array(vec![
                                 IndexedDBKeyType::String("3".to_string()),
@@ -1253,6 +1374,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                        index_keys: vec![],
                             callback: get_callback(put_dup.0),
                             key: Some(IndexedDBKeyType::Number(1.0)),
                             value: vec![10, 11, 12],
@@ -1263,6 +1385,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                        index_keys: vec![],
                             callback: get_callback(put_overwrite.0),
                             key: Some(IndexedDBKeyType::Number(1.0)),
                             value: vec![13, 14, 15],
@@ -1273,6 +1396,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
+                        index: None,
                             callback: get_callback(get_item_some.0),
                             key_range: IndexedDBKeyRange::only(IndexedDBKeyType::Number(1.0)),
                         }),
@@ -1280,6 +1404,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
+                        index: None,
                             callback: get_callback(get_item_none.0),
                             key_range: IndexedDBKeyRange::only(IndexedDBKeyType::Number(5.0)),
                         }),
@@ -1287,6 +1412,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
+                        index: None,
                             callback: get_callback(get_all_items.0),
                             key_range: IndexedDBKeyRange::lower_bound(
                                 IndexedDBKeyType::Number(0.0),
@@ -1298,6 +1424,7 @@ mod tests {
                     KvsOperation {
                         store_name: store_name.to_owned(),
                         operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
+                        index: None,
                             callback: get_callback(count.0),
                             key_range: IndexedDBKeyRange::only(IndexedDBKeyType::Number(1.0)),
                         }),

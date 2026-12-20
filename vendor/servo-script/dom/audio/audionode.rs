@@ -14,6 +14,7 @@ use servo_media::audio::audio_node::{
     AudioNodeInit, AudioNodeMessage, ChannelCountMode as ServoMediaChannelCountMode, ChannelInfo,
     ChannelInterpretation as ServoMediaChannelInterpretation,
 };
+use servo_media::audio::context::NodeReleaser;
 use servo_media::audio::graph::NodeId;
 
 use crate::conversions::Convert;
@@ -45,6 +46,11 @@ pub(crate) struct AudioNode {
     channel_count: Cell<u32>,
     channel_count_mode: Cell<ChannelCountMode>,
     channel_interpretation: Cell<ChannelInterpretation>,
+    /// Cambio local de Oxido: al desaparecer, avisa al hilo del sonido de que puede liberar
+    /// el nodo.
+    #[no_trace]
+    #[ignore_malloc_size_of = "mpsc"]
+    _releaser: Option<NodeReleaser>,
 }
 
 impl AudioNode {
@@ -64,6 +70,8 @@ impl AudioNode {
             channel_count: Cell::new(options.count),
             channel_count_mode: Cell::new(options.mode),
             channel_interpretation: Cell::new(options.interpretation),
+            _releaser: node_id
+                .map(|id| context.audio_context_impl().lock().unwrap().node_releaser(id)),
         }
     }
 
@@ -109,6 +117,11 @@ impl AudioNode {
                 .unwrap()
                 .message_node(node_id, message);
         }
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn context(&self) -> &BaseAudioContext {
+        &self.context
     }
 
     pub(crate) fn node_id(&self) -> Option<NodeId> {

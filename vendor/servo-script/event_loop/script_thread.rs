@@ -286,6 +286,8 @@ pub struct ScriptThread {
 
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
+    /// Cambio local de Oxido: última vez que una página cambió algo en pantalla.
+    last_visual_change: Cell<Option<Instant>>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -992,6 +994,7 @@ impl ScriptThread {
                     webview_states: Default::default(),
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    last_visual_change: Default::default(),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1210,6 +1213,7 @@ impl ScriptThread {
 
             // Cambio local de Oxido: los desplazamientos suaves en marcha.
             document.advance_smooth_scrolls(cx);
+            document.window().snap_after_user_scroll(cx);
 
             // > 9. For each doc of docs, run the scroll steps for doc.
             document.run_the_scroll_steps(cx);
@@ -1259,6 +1263,11 @@ impl ScriptThread {
             // Step 16. For each doc of docs:
             //  (the resize observer substeps are contained within this step)
             document.run_the_resize_observer_steps(cx);
+
+            // Cambio local de Oxido: lo que estaba encajado lo sigue estando.
+            document
+                .window()
+                .layout_reflow(cx, layout_api::QueryMsg::FlushForUpdateTheRenderingQuery);
 
             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
             // > For each doc of docs, if the focused area of doc is not a focusable area, then run the
@@ -1331,6 +1340,16 @@ impl ScriptThread {
                     document.has_active_request_animation_frame_callbacks())
         });
 
+        if built_any_display_lists {
+            self.last_visual_change.set(Some(Instant::now()));
+        }
+        // Cambio local de Oxido: un juego puede pasar fotogramas sin dibujar, o medir con ellos
+        // la frecuencia de la pantalla. Solo se frena a las páginas que llevan un rato quietas.
+        let drew_recently = self
+            .last_visual_change
+            .get()
+            .is_some_and(|instant| instant.elapsed() < Duration::from_secs(5));
+
         // If we are not running animations and no rendering update is
         // necessary, just exit early and schedule the next rendering update
         // when it becomes necessary.
@@ -1352,7 +1371,10 @@ impl ScriptThread {
         // slow down rAFs that don't change the DOM.
         //
         // TODO: Should either of these delays be reduced to also reduce update latency?
-        let animation_delay = if running_animations && !needs_rendering_update {
+        let animation_delay = if drew_recently && !(running_animations && needs_rendering_update) {
+            // Algo más que los 16,7 ms del dibujante, para que su aviso llegue antes si lo hay.
+            Duration::from_millis(17)
+        } else if running_animations && !needs_rendering_update {
             // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
             // so it isn't a problem to slow down rAF callback calls. In addition, this allows
             // renderer-based ticks to arrive first.
@@ -1838,7 +1860,7 @@ impl ScriptThread {
                 self.handle_set_document_activity_msg(cx, pipeline_id, activity)
             },
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
-                self.handle_set_throttled_msg(pipeline_id, throttled)
+                self.handle_set_throttled_msg(cx, pipeline_id, throttled)
             },
             ScriptThreadMessage::PostMessage {
                 target: target_pipeline_id,
@@ -1899,6 +1921,7 @@ impl ScriptThread {
                 // If the font load did not succeed then this message only serves to bump the script thread
                 // so it attempts to resolve the document.fonts.ready promise. This happens as a result
                 // of processing this message, so there's nothing more to do.
+                self.anunciar_letras_cargadas(cx, pipeline_id);
                 if event == WebFontLoadEvent::LoadedSuccessfully {
                     self.handle_web_font_loaded(cx.no_gc(), pipeline_id)
                 }
@@ -2899,11 +2922,17 @@ impl ScriptThread {
         reports_chan.send(ProcessReports::new(reports));
     }
 
-    fn handle_set_throttled_msg(&self, pipeline_id: PipelineId, throttled: bool) {
+    fn handle_set_throttled_msg(
+        &self,
+        cx: &mut js::context::JSContext,
+        pipeline_id: PipelineId,
+        throttled: bool,
+    ) {
         let window = self.documents.borrow().find_window(pipeline_id);
         match window {
             Some(window) => {
                 window.set_throttled(throttled);
+                window.Document().system_visibility_state_changed(cx);
                 return;
             },
             None => {
@@ -3414,6 +3443,19 @@ impl ScriptThread {
     }
 
     /// Handles a Web font being loaded. Does nothing if the page no longer exists.
+    /// Cambio local de Oxido: pone al día en `document.fonts` las reglas `@font-face` que
+    /// terminaron de cargar. Sin esto se quedaban en "loading" para siempre, y los juegos que
+    /// esperan a sus letras no arrancaban o dibujaban sin ellas.
+    fn anunciar_letras_cargadas(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+            return;
+        };
+        let terminadas = document.window().font_context().take_finished_css_fonts();
+        if !terminadas.is_empty() {
+            document.Fonts(cx).css_fonts_finished(cx, terminadas);
+        }
+    }
+
     fn handle_web_font_loaded(&self, no_gc: &NoGC, pipeline_id: PipelineId) {
         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
             warn!("Web font loaded in closed pipeline {}.", pipeline_id);
@@ -3926,6 +3968,7 @@ impl ScriptThread {
 
         if incomplete.throttled {
             window.set_throttled(true);
+            document.set_initially_hidden();
         }
 
         document

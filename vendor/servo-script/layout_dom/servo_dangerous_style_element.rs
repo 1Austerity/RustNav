@@ -29,7 +29,7 @@ use style::bloom::each_relevant_element_hash;
 use style::context::SharedStyleContext;
 use style::data::{ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
-use style::properties::{ComputedValues, Importance, PropertyDeclarationBlock};
+use style::properties::{ComputedValues, Importance, PropertyDeclarationBlock, PropertyDeclarationId};
 use style::selector_parser::{
     AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
     SelectorImpl, extended_filtering,
@@ -238,6 +238,20 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             }
         }
         Some(Arc::new(document.shared_style_locks().author.wrap(block)))
+    }
+
+    fn is_animated_by_script(&self, property: &PropertyDeclarationId) -> bool {
+        self.element
+            .script_animation_rule_for_layout()
+            .is_some_and(|rule| {
+                let document = self.as_node().owner_doc();
+                let guard = document.shared_style_locks().author.read();
+                rule.read_with(&guard).contains(*property)
+            }) ||
+            self.element
+                .released_script_properties_for_layout()
+                .iter()
+                .any(|released| released.as_borrowed() == *property)
     }
 
     fn state(&self) -> ElementState {

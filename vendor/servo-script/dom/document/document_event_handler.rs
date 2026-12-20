@@ -241,6 +241,10 @@ pub(crate) struct DocumentEventHandler {
     /// The most recent mouse movement point, used for processing `mouseleave` events.
     #[no_trace]
     most_recent_mousemove_point: Cell<Option<Point2D<f32, CSSPixel>>>,
+    /// Cambio local de Oxido: el elemento que ha capturado el ratón, y con qué permiso
+    /// (ver el módulo `puntero`).
+    pointer_lock: MutNullableDom<Element>,
+    pointer_lock_turn: Cell<u64>,
     /// The currently set [`Cursor`] or `None` if the `Document` isn't being hovered
     /// by the cursor.
     #[no_trace]
@@ -283,6 +287,8 @@ impl DocumentEventHandler {
             current_active_element: Default::default(),
             most_recently_clicked_element: Default::default(),
             most_recent_mousemove_point: Default::default(),
+            pointer_lock: Default::default(),
+            pointer_lock_turn: Cell::new(0),
             current_cursor: Default::default(),
             active_touch_points: Default::default(),
             touch_sequence_click_allowed: Cell::new(true),
@@ -685,12 +691,107 @@ impl DocumentEventHandler {
     }
 
     /// <https://w3c.github.io/uievents/#handle-native-mouse-move>
+    /// Cambio local de Oxido: el elemento que tiene capturado el ratón, si sigue teniéndolo.
+    pub(crate) fn pointer_lock_element(&self) -> Option<DomRoot<Element>> {
+        self.pointer_lock
+            .get()
+            .filter(|_| puntero::vigente(self.pointer_lock_turn.get()))
+    }
+
+    /// Cambio local de Oxido: <https://w3c.github.io/pointerlock/#dom-element-requestpointerlock>
+    pub(crate) fn request_pointer_lock(&self, target: &Element) -> bool {
+        let already_locked = self.pointer_lock_element().is_some();
+        let gesture = self.window.has_transient_activation();
+        let allowed = target.is_connected() &&
+            (gesture || already_locked || self.window.has_sticky_activation());
+        let Some(turn) = allowed.then(|| puntero::pedir(gesture)).flatten() else {
+            self.queue_pointer_lock_event("pointerlockerror");
+            return false;
+        };
+        self.pointer_lock_turn.set(turn);
+        self.pointer_lock.set(Some(target));
+        // De paso, avisa a la ventana, que sujetará el puntero.
+        self.set_cursor(Some(Cursor::None));
+        self.queue_pointer_lock_event("pointerlockchange");
+        true
+    }
+
+    /// Cambio local de Oxido: <https://w3c.github.io/pointerlock/#dom-document-exitpointerlock>
+    pub(crate) fn exit_pointer_lock(&self) {
+        if self.pointer_lock.get().is_none() {
+            return;
+        }
+        self.pointer_lock.set(None);
+        puntero::soltar(self.pointer_lock_turn.get());
+        self.set_cursor(Some(Cursor::Default));
+        self.queue_pointer_lock_event("pointerlockchange");
+    }
+
+    fn queue_pointer_lock_event(&self, name: &'static str) {
+        let document = self.window.Document();
+        self.window
+            .upcast::<GlobalScope>()
+            .task_manager()
+            .user_interaction_task_source()
+            .queue_event(
+                document.upcast(),
+                Atom::from(name),
+                EventBubbles::Bubbles,
+                EventCancelable::NotCancelable,
+            );
+    }
+
+    /// Cambio local de Oxido: mientras está capturado, el puntero no cambia de sitio y lo
+    /// que se ha movido llega aparte.
+    fn handle_locked_mouse_move(
+        &self,
+        cx: &mut JSContext,
+        input_event: &ConstellationInputEvent,
+    ) -> bool {
+        if self.pointer_lock.get().is_none() {
+            return false;
+        }
+        let Some(target) = self
+            .pointer_lock_element()
+            .filter(|target| target.is_connected())
+        else {
+            self.exit_pointer_lock();
+            return false;
+        };
+        let movement = Point2D::from(puntero::recoger());
+        if movement == Point2D::zero() {
+            return true;
+        }
+        let Some(hit_test_result) =
+            self.window
+                .hit_test_from_input_event(cx, HitTestFlags::empty(), input_event)
+        else {
+            return true;
+        };
+        let mouse_event = MouseEvent::new_for_platform_motion_event(
+            cx,
+            &self.window,
+            FireMouseEventType::Move,
+            &hit_test_result,
+            input_event,
+        );
+        mouse_event.set_movement(movement);
+        let pointer_event = mouse_event.to_pointer_event(cx, Atom::from("pointermove"));
+        pointer_event.upcast::<Event>().set_trusted(true);
+        pointer_event.upcast::<Event>().fire(cx, target.upcast());
+        mouse_event.upcast::<Event>().fire(cx, target.upcast());
+        true
+    }
+
     fn handle_native_mouse_move_event(
         &self,
         cx: &mut JSContext,
         input_event: &ConstellationInputEvent,
     ) {
         let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
+        if !is_compatibility_event_for_touch && self.handle_locked_mouse_move(cx, input_event) {
+            return;
+        }
 
         // First check if the capture target is disconnected and release it if so.
         // This must happen before any pointer event fires.
@@ -875,6 +976,11 @@ impl DocumentEventHandler {
             &hit_test_result,
             input_event,
         );
+        if let Some(old_point) = old_mouse_move_point {
+            mouse_event.set_movement(
+                hit_test_result.point_in_frame.to_i32() - old_point.to_i32().to_vector(),
+            );
+        }
 
         // Send pointermove event before mousemove.
         // If pointer capture is active, retarget the pointer/mouse events to
@@ -1107,11 +1213,12 @@ impl DocumentEventHandler {
                 .set_sequential_focus_navigation_starting_point(&hit_test_result.node);
         }
 
-        let Some(element) = hit_test_result
-            .node
-            .inclusive_ancestors(ShadowIncluding::Yes)
-            .find_map(DomRoot::downcast::<Element>)
-        else {
+        let Some(element) = self.pointer_lock_element().or_else(|| {
+            hit_test_result
+                .node
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .find_map(DomRoot::downcast::<Element>)
+        }) else {
             return;
         };
 
@@ -2328,6 +2435,27 @@ impl DocumentEventHandler {
         //         Navigator object.
         let navigator = self.window.Navigator(cx);
 
+        // Cambio local de Oxido: solo se entera de que hay un mando la página que estaba
+        // delante al conectarlo. Las que se abren después, y los juegos que van dentro de
+        // otra página, lo descubren con la primera pulsación.
+        if gamepad_index < 16 && navigator.get_gamepad(gamepad_index).is_none() {
+            let gamepad = Gamepad::new(
+                cx,
+                &self.window,
+                gamepad_index as u32,
+                "Xbox 360 Controller (XInput STANDARD GAMEPAD)".to_owned(),
+                GamepadMappingType::Standard,
+                (-1., 1.),
+                (0., 1.),
+                GamepadSupportedHapticEffects {
+                    supports_dual_rumble: true,
+                    supports_trigger_rumble: false,
+                },
+                false,
+            );
+            navigator.insert_gamepad(gamepad_index, &gamepad);
+        }
+
         if let Some(gamepad) = navigator.get_gamepad(gamepad_index) {
             // Step 2. Set gamepad.[[timestamp]] to now.
             gamepad.update_timestamp(now);
@@ -2386,6 +2514,7 @@ impl DocumentEventHandler {
         let document = self.window.Document();
         if scrolled_node.is_root() {
             document.handle_viewport_scroll_event();
+            self.window.user_scrolled(None);
         } else {
             // Otherwise, check whether it is for a relevant element within the document. For a `::before` or `::after`
             // pseudo element we follow Gecko or Chromium's behavior to ensure that the event reaches the originating
@@ -2402,7 +2531,12 @@ impl DocumentEventHandler {
             };
 
             element.handle_scroll_event();
+            self.window.user_scrolled(Some(&element));
         }
+    }
+
+    pub(crate) fn has_active_touches(&self) -> bool {
+        !self.active_touch_points.borrow().is_empty()
     }
 
     /// <https://w3c.github.io/uievents/#keydown>
@@ -2567,7 +2701,11 @@ impl DocumentEventHandler {
         // of the `WebView`, then send the srolling operation to the renderer, so that it
         // can properly pan any pinch zoom viewport.
         let parent_pipeline = self.window.parent_info();
-        if scrolling_box.is_viewport() && parent_pipeline.is_none() {
+        // A snap container goes to its next snap position instead, with the scroll below.
+        if scrolling_box.is_viewport() &&
+            parent_pipeline.is_none() &&
+            !self.window.is_snap_container_without_reflow(None)
+        {
             let (_, delta) = calculate_current_scroll_offset_and_delta(cx);
             self.window
                 .paint_api()
@@ -2602,7 +2740,9 @@ impl DocumentEventHandler {
         }
 
         let (current_scroll_offset, delta) = calculate_current_scroll_offset_and_delta(cx);
-        scrolling_box.scroll_to(cx, delta + current_scroll_offset, ScrollBehavior::Auto);
+        self.window.scroll_in_a_direction(|| {
+            scrolling_box.scroll_to(cx, delta + current_scroll_offset, ScrollBehavior::Auto)
+        });
     }
 
     /// Get or create a pointer ID for the given touch identifier.

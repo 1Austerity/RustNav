@@ -6,7 +6,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::cell::Ref;
 use script_bindings::reflector::reflect_dom_object;
-use servo_canvas_traits::webgl::{ActiveAttribInfo, WebGLResult, WebGLVertexArrayId};
+use servo_canvas_traits::webgl::{ActiveAttribInfo, WebGLResult, WebGLVersion, WebGLVertexArrayId};
 
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
@@ -111,6 +111,6 @@ impl WebGLVertexArrayObjectOES {
         active_attribs: &[ActiveAttribInfo],
     ) -> WebGLResult<()> {
         self.array_object
-            .validate_for_draw(required_len, instance_count, active_attribs)
+            .validate_for_draw(required_len, instance_count, active_attribs, WebGLVersion::WebGL1)
     }
 }

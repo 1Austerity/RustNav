@@ -72,6 +72,7 @@ use crate::dom::bindings::conversions::{
 };
 use crate::dom::bindings::error::{Error, report_pending_exception, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::refcounted::{
     LivePromiseReferences, Trusted, TrustedPromise, trace_refcounted_objects,
 };
@@ -1273,138 +1274,142 @@ unsafe extern "C" fn consume_stream(
     _mime_type: MimeType,
     consumer: *mut JSStreamConsumer,
 ) -> bool {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
-    let cx = &mut cx;
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
+    park_panics(false, || {
+        let mut cx = unsafe {
+            // SAFETY: We are in SM hook
+            JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
+        };
+        let cx = &mut cx;
+        let mut realm = CurrentRealm::assert(cx);
+        let global = GlobalScope::from_current_realm(&mut realm);
 
-    // Step 2.1 Upon fulfillment of source, store the Response with value unwrappedSource.
-    if let Ok(unwrapped_source) =
-        unsafe { root_from_handleobject::<Response>(cx, RustHandleObject::from_raw(obj)) }
-    {
-        // Step 2.2 Let mimeType be the result of extracting a MIME type from response’s header list.
-        let mimetype = unwrapped_source.Headers(cx).extract_mime_type();
+        // Step 2.1 Upon fulfillment of source, store the Response with value unwrappedSource.
+        if let Ok(unwrapped_source) =
+            unsafe { root_from_handleobject::<Response>(cx, RustHandleObject::from_raw(obj)) }
+        {
+            // Step 2.2 Let mimeType be the result of extracting a MIME type from response’s header list.
+            let mimetype = unwrapped_source.Headers(cx).extract_mime_type();
 
-        // Step 2.3 If mimeType is not `application/wasm`, return with a TypeError and abort these substeps.
-        if !&mimetype[..].eq_ignore_ascii_case(b"application/wasm") {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"Response has unsupported MIME type".to_owned()),
-            );
-            return false;
-        }
-
-        // Step 2.4 If response is not CORS-same-origin, return with a TypeError and abort these substeps.
-        match unwrapped_source.Type() {
-            DOMResponseType::Basic | DOMResponseType::Cors | DOMResponseType::Default => {},
-            _ => {
+            // Step 2.3 If mimeType is not `application/wasm`, return with a TypeError and abort these substeps.
+            if !&mimetype[..].eq_ignore_ascii_case(b"application/wasm") {
                 throw_dom_exception(
                     cx,
                     &global,
-                    Error::Type(c"Response.type must be 'basic', 'cors' or 'default'".to_owned()),
+                    Error::Type(c"Response has unsupported MIME type".to_owned()),
                 );
                 return false;
-            },
-        }
+            }
 
-        // Step 2.5 If response’s status is not an ok status, return with a TypeError and abort these substeps.
-        if !unwrapped_source.Ok() {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"Response does not have ok status".to_owned()),
-            );
-            return false;
-        }
+            // Step 2.4 If response is not CORS-same-origin, return with a TypeError and abort these substeps.
+            match unwrapped_source.Type() {
+                DOMResponseType::Basic | DOMResponseType::Cors | DOMResponseType::Default => {},
+                _ => {
+                    throw_dom_exception(
+                        cx,
+                        &global,
+                        Error::Type(c"Response.type must be 'basic', 'cors' or 'default'".to_owned()),
+                    );
+                    return false;
+                },
+            }
 
-        // Step 2.6.1 If response body is locked, return with a TypeError and abort these substeps.
-        if unwrapped_source.is_locked() {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"There was an error consuming the Response".to_owned()),
-            );
-            return false;
-        }
-
-        // Step 2.6.2 If response body is alreaady consumed, return with a TypeError and abort these substeps.
-        if unwrapped_source.is_disturbed() {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"Response already consumed".to_owned()),
-            );
-            return false;
-        }
-
-        let consumer1 = StreamConsumer(consumer);
-        let Some(body_stream) = unwrapped_source.body() else {
-            consumer1.stream_end();
-            return true;
-        };
-        let consumer2 = StreamConsumer(consumer);
-        let aborted = Rc::new(Cell::new(false));
-        let aborted2 = aborted.clone();
-        let reader = match body_stream.acquire_default_reader(cx) {
-            Ok(reader) => reader,
-            Err(error) => {
-                throw_dom_exception(cx, &global, error);
+            // Step 2.5 If response’s status is not an ok status, return with a TypeError and abort these substeps.
+            if !unwrapped_source.Ok() {
+                throw_dom_exception(
+                    cx,
+                    &global,
+                    Error::Type(c"Response does not have ok status".to_owned()),
+                );
                 return false;
-            },
-        };
+            }
 
-        reader.read_all_bytes(
-            cx,
-            Rc::new(move |_cx, bytes| {
-                if !consumer1.consume_chunk(&bytes) {
-                    aborted.set(true);
-                } else {
-                    consumer1.stream_end();
-                }
-            }),
-            Rc::new(move |_cx, _v| {
-                if aborted2.get() {
-                    return;
-                }
-                consumer2.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
-            }),
-        );
-    } else {
-        // Step 3 Upon rejection of source, return with reason.
-        throw_dom_exception(
-            cx,
-            &global,
-            Error::Type(c"expected Response or Promise resolving to Response".to_owned()),
-        );
-        return false;
-    }
-    true
+            // Step 2.6.1 If response body is locked, return with a TypeError and abort these substeps.
+            if unwrapped_source.is_locked() {
+                throw_dom_exception(
+                    cx,
+                    &global,
+                    Error::Type(c"There was an error consuming the Response".to_owned()),
+                );
+                return false;
+            }
+
+            // Step 2.6.2 If response body is alreaady consumed, return with a TypeError and abort these substeps.
+            if unwrapped_source.is_disturbed() {
+                throw_dom_exception(
+                    cx,
+                    &global,
+                    Error::Type(c"Response already consumed".to_owned()),
+                );
+                return false;
+            }
+
+            let consumer1 = StreamConsumer(consumer);
+            let Some(body_stream) = unwrapped_source.body() else {
+                consumer1.stream_end();
+                return true;
+            };
+            let consumer2 = StreamConsumer(consumer);
+            let aborted = Rc::new(Cell::new(false));
+            let aborted2 = aborted.clone();
+            let reader = match body_stream.acquire_default_reader(cx) {
+                Ok(reader) => reader,
+                Err(error) => {
+                    throw_dom_exception(cx, &global, error);
+                    return false;
+                },
+            };
+
+            reader.read_all_bytes(
+                cx,
+                Rc::new(move |_cx, bytes| {
+                    if !consumer1.consume_chunk(&bytes) {
+                        aborted.set(true);
+                    } else {
+                        consumer1.stream_end();
+                    }
+                }),
+                Rc::new(move |_cx, _v| {
+                    if aborted2.get() {
+                        return;
+                    }
+                    consumer2.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+                }),
+            );
+        } else {
+            // Step 3 Upon rejection of source, return with reason.
+            throw_dom_exception(
+                cx,
+                &global,
+                Error::Type(c"expected Response or Promise resolving to Response".to_owned()),
+            );
+            return false;
+        }
+        true
+    })
 }
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn report_stream_error(cx: *mut RawJSContext, error_code: usize) {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
-    let cx = &mut cx;
+    park_panics((), || {
+        let mut cx = unsafe {
+            // SAFETY: We are in SM hook
+            JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
+        };
+        let cx = &mut cx;
 
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
+        let mut realm = CurrentRealm::assert(cx);
+        let global = GlobalScope::from_current_realm(&mut realm);
 
-    warn!("Error streaming to StreamConsumer: {:?}", unsafe {
-        RUST_js_GetErrorMessage(ptr::null_mut(), error_code as u32)
-    });
+        warn!("Error streaming to StreamConsumer: {:?}", unsafe {
+            RUST_js_GetErrorMessage(ptr::null_mut(), error_code as u32)
+        });
 
-    throw_dom_exception(
-        cx,
-        &global,
-        Error::Abort(Some("The operation was aborted.".to_owned())),
-    );
+        throw_dom_exception(
+            cx,
+            &global,
+            Error::Abort(Some("The operation was aborted.".to_owned())),
+        );
+    })
 }
 
 #[expect(unsafe_code)]
@@ -1412,17 +1417,19 @@ unsafe extern "C" fn invoke_script_environment_preparer(
     global: HandleObject,
     closure: *mut ScriptEnvironmentPreparer_Closure,
 ) {
-    // SAFETY: always safe from a JS engine hook.
-    let mut cx = unsafe { temp_cx() };
-    let global = unsafe { GlobalScope::from_object(global.get()) };
-    let mut realm = enter_auto_realm(&mut cx, &*global);
-    let cx = &mut realm.current_realm();
+    park_panics((), || {
+        // SAFETY: always safe from a JS engine hook.
+        let mut cx = unsafe { temp_cx() };
+        let global = unsafe { GlobalScope::from_object(global.get()) };
+        let mut realm = enter_auto_realm(&mut cx, &*global);
+        let cx = &mut realm.current_realm();
 
-    run_a_script::<DomTypeHolder, _, _>(cx, &global, |cx| {
-        if unsafe { !RunScriptEnvironmentPreparerClosure(cx.raw_cx(), closure) } {
-            report_pending_exception(cx);
-        };
-    });
+        run_a_script::<DomTypeHolder, _, _>(cx, &global, |cx| {
+            if unsafe { !RunScriptEnvironmentPreparerClosure(cx.raw_cx(), closure) } {
+                report_pending_exception(cx);
+            };
+        });
+    })
 }
 
 pub(crate) struct Runnable(*mut DispatchablePointer);

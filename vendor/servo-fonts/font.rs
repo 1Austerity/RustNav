@@ -380,6 +380,16 @@ impl Font {
     }
 
     /// Return a reference to the [`SkrifaFont`] for this [`Font`].
+    /// Cambio local de Oxido: posición de esta letra en los ejes de su archivo (grosor, ancho…),
+    /// normalizada como F2Dot14. Vacía si el archivo no es de grosor variable.
+    pub fn normalized_variation_coords(&self) -> Vec<i16> {
+        self.skrifa_font
+            .normalized_coords()
+            .iter()
+            .map(|coord| coord.to_bits())
+            .collect()
+    }
+
     pub(crate) fn skrifa_font(&self) -> &Arc<SkrifaFont> {
         &self.skrifa_font
     }
@@ -650,12 +660,16 @@ impl Font {
         // Find the DFLT (default) script record
         let script_list = horiz_axis.base_script_list().ok()?;
         let script_records = script_list.base_script_records();
-        let default_script_record_idx = script_records
-            .binary_search_by_key(&Tag::from_be_bytes(*b"DFLT"), |record| {
-                record.base_script_tag()
+        // Cambio local de Oxido: muchas fuentes solo declaran la escritura latina.
+        let default_script_record = [*b"DFLT", *b"latn"]
+            .into_iter()
+            .find_map(|tag| {
+                let tag = Tag::from_be_bytes(tag);
+                script_records
+                    .iter()
+                    .find(|record| record.base_script_tag() == tag)
             })
-            .ok()?;
-        let default_script_record = &script_records[default_script_record_idx];
+            .or(script_records.first())?;
 
         // Lookup the baseline coordinates DFLT script record
         let base_script = default_script_record

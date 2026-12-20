@@ -307,11 +307,15 @@ impl RequestListener {
         } else {
             // FIXME:(arihant2math) dispatch correct error
             // Substep 2
+            let error = match result {
+                Err(BackendError::Constraint) => Error::Constraint(None),
+                _ => Error::Data(None),
+            };
             Self::handle_async_request_error(
                 &global,
                 cx,
                 request,
-                Error::Data(None),
+                error,
                 self.request_id,
             );
         }
@@ -330,6 +334,13 @@ impl RequestListener {
             .transaction
             .get()
             .expect("Request has no transaction");
+        if request.internal.get() {
+            transaction.initiate_abort(cx, error);
+            transaction.request_backend_abort();
+            transaction.request_finished();
+            Self::send_request_handled(cx, &transaction, request_id);
+            return;
+        }
         // Substep 1: Set the result of request to undefined.
         rooted!(&in(cx) let undefined = UndefinedValue());
         request.set_result(undefined.handle());
@@ -403,6 +414,8 @@ pub struct IDBRequest {
     source: MutNullableDom<IDBObjectStore>,
     transaction: MutNullableDom<IDBTransaction>,
     ready_state: Cell<IDBRequestReadyState>,
+    /// Cambio local de Oxido: la ha hecho el motor; no hay a quién avisar con un evento.
+    internal: Cell<bool>,
 }
 
 impl IDBRequest {
@@ -415,6 +428,7 @@ impl IDBRequest {
             source: Default::default(),
             transaction: Default::default(),
             ready_state: Cell::new(IDBRequestReadyState::Pending),
+            internal: Cell::new(false),
         }
     }
 
@@ -424,6 +438,10 @@ impl IDBRequest {
 
     pub fn set_source(&self, source: Option<&IDBObjectStore>) {
         self.source.set(source);
+    }
+
+    pub(crate) fn set_internal(&self) {
+        self.internal.set(true);
     }
 
     pub fn set_ready_state_done(&self) {

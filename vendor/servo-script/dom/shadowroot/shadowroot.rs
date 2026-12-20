@@ -48,6 +48,7 @@ use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documentorshadowroot::{
     DocumentOrShadowRoot, ServoStylesheetInDocument, StylesheetSource,
 };
+use crate::dom::animation::Animation;
 use crate::dom::element::Element;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::htmldetailselement::DetailsNameGroups;
@@ -391,6 +392,11 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         self.custom_element_registry()
     }
 
+    /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<Animation>> {
+        DocumentOrShadowRoot::animations_in(cx, self.upcast())
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>
     fn ElementFromPoint(
         &self,
@@ -630,6 +636,15 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         }
 
         result
+    }
+
+    /// Cambio local de Oxido.
+    /// <https://w3c.github.io/pointerlock/#dom-documentorshadowroot-pointerlockelement>
+    fn GetPointerLockElement(&self) -> Option<DomRoot<Element>> {
+        DocumentOrShadowRoot::get_fullscreen_element(
+            self.upcast::<Node>(),
+            self.document.event_handler().pointer_lock_element(),
+        )
     }
 
     /// <https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement>

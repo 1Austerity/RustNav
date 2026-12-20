@@ -1600,7 +1600,8 @@ impl ParserContext {
                 NetworkError::LocalDirectoryError |
                 NetworkError::PartialResponseToNonRangeRequestError |
                 NetworkError::ProtocolHandlerSubstitutionError |
-                NetworkError::DecompressionError => {
+                NetworkError::DecompressionError |
+                NetworkError::IncompleteBody => {
                     let page = resources::read_string(Resource::NetErrorHTML);
                     page.replace("${reason}", &format!("{:?}", error))
                 },
@@ -1678,7 +1679,8 @@ impl ParserContext {
         let mut realm = enter_auto_realm(cx, &*document);
         let cx = &mut realm;
 
-        if status.is_ok() {
+        // Cambio local de Oxido: con la página cortada se enseña lo que ha llegado.
+        if matches!(status, Ok(()) | Err(NetworkError::IncompleteBody)) {
             // Step 15 of https://html.spec.whatwg.org/multipage/#initialise-the-document-object
 
             // Step 15.1. Let fullTimingInfo be the result of extracting the full timing info

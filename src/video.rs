@@ -1,7 +1,7 @@
 //! Conecta el reproductor de Windows (`medios`) con los `<video>` y `<audio>` de Servo.
 //!
-//! Servo viene con un reproductor vacío; este lo sustituye. Lo que aún no se usa
-//! (videollamadas, sonido generado por la página) sigue yendo al vacío.
+//! Servo viene con un reproductor vacío; este lo sustituye. El sonido que fabrica la
+//! página va por `sonido`, y lo que aún no se usa (videollamadas) sigue yendo al vacío.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,7 +11,7 @@ use std::time::Duration;
 use medios::{Fotograma, Motor, Oyente, Pista};
 use servo_base::generic_channel::{self, GenericCallback};
 use servo_malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
-use servo_media::audio::context::{AudioContext, AudioContextOptions};
+use servo_media::audio::context::{AudioContext, AudioContextOptions, ProcessingState};
 use servo_media::audio::sink::AudioSinkError;
 use servo_media::player::audio::AudioRenderer;
 use servo_media::player::context::PlayerGLContext;
@@ -41,23 +41,29 @@ fn bloquear<T: ?Sized>(cerrojo: &Mutex<T>) -> MutexGuard<'_, T> {
     cerrojo.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type Pagina = (ClientContextId, Weak<Control>);
+type De<T> = (ClientContextId, Weak<T>);
 
 #[derive(Default)]
 struct Reproductores {
     /// Los vivos de cada página, para pararlos todos a la vez al salir de ella.
-    vivos: Mutex<Vec<Pagina>>,
+    vivos: Mutex<Vec<De<Control>>>,
+    sonidos: Mutex<Vec<De<Mutex<AudioContext>>>>,
+}
+
+/// Los de una página. De paso, olvida los que ya no existen.
+fn vivos_de<T>(lista: &Mutex<Vec<De<T>>>, pagina: &ClientContextId) -> Vec<Arc<T>> {
+    let mut lista = bloquear(lista);
+    lista.retain(|(_, uno)| uno.strong_count() > 0);
+    lista
+        .iter()
+        .filter(|(id, _)| id == pagina)
+        .filter_map(|(_, uno)| uno.upgrade())
+        .collect()
 }
 
 impl Reproductores {
     fn de(&self, pagina: &ClientContextId) -> Vec<Arc<Control>> {
-        let mut vivos = bloquear(&self.vivos);
-        vivos.retain(|(_, control)| control.strong_count() > 0);
-        vivos
-            .iter()
-            .filter(|(id, _)| id == pagina)
-            .filter_map(|(_, control)| control.upgrade())
-            .collect()
+        vivos_de(&self.vivos, pagina)
     }
 }
 
@@ -119,17 +125,30 @@ impl Backend for Reproductores {
         for control in self.de(pagina) {
             let _ = control.silenciar(si);
         }
+        for sonido in vivos_de(&self.sonidos, pagina) {
+            let _ = bloquear(&sonido).mute(si);
+        }
     }
 
     fn suspend(&self, pagina: &ClientContextId) {
         for control in self.de(pagina) {
             control.suspender();
         }
+        for sonido in vivos_de(&self.sonidos, pagina) {
+            let _ = MediaInstance::suspend(&*bloquear(&sonido));
+        }
     }
 
     fn resume(&self, pagina: &ClientContextId) {
         for control in self.de(pagina) {
             control.reanudar();
+        }
+        for sonido in vivos_de(&self.sonidos, pagina) {
+            let sonido = bloquear(&sonido);
+            // Solo lo que sonaba: la página puede tenerlo parado a propósito.
+            if sonido.state() == ProcessingState::Running {
+                let _ = MediaInstance::resume(&*sonido);
+            }
         }
     }
 
@@ -165,7 +184,11 @@ impl Backend for Reproductores {
         pagina: &ClientContextId,
         opciones: AudioContextOptions,
     ) -> Result<Arc<Mutex<AudioContext>>, AudioSinkError> {
-        DummyBackend.create_audio_context(pagina, opciones)
+        let contexto = Arc::new(Mutex::new(crate::sonido::contexto(pagina, opciones)?));
+        let mut sonidos = bloquear(&self.sonidos);
+        sonidos.retain(|(_, uno)| uno.strong_count() > 0);
+        sonidos.push((*pagina, Arc::downgrade(&contexto)));
+        Ok(contexto)
     }
 
     fn create_webrtc(&self, avisos: Box<dyn WebRtcSignaller>) -> WebRtcController {

@@ -439,6 +439,7 @@ impl WebGLExtensions {
         self.register::<ext::webglcolorbufferfloat::WEBGLColorBufferFloat>();
         self.register::<ext::webglcompressedtextureetc1::WEBGLCompressedTextureETC1>();
         self.register::<ext::webglcompressedtextures3tc::WEBGLCompressedTextureS3TC>();
+        self.register::<ext::webglcompressedtextures3tcsrgb::WEBGLCompressedTextureS3TCsRGB>();
         self.register::<ext::webgldebugrendererinfo::WEBGLDebugRendererInfo>();
         self.register::<ext::webgldebugshaders::WEBGLDebugShaders>();
     }

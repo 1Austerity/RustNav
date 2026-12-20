@@ -8,7 +8,7 @@ use std::fmt;
 
 use embedder_traits::UntrustedNodeAddress;
 use js::context::JSContext;
-use layout_api::HitTestFlags;
+use layout_api::{HitTestFlags, QueryMsg};
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
@@ -23,6 +23,8 @@ use webrender_api::units::LayoutPoint;
 
 use crate::css::stylesheet_set::StylesheetSetRef;
 use crate::dom::Document;
+use crate::dom::animation::Animation;
+use crate::dom::document::animation_manager::AnimationTarget;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::GetRootNodeOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -31,7 +33,8 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
-use crate::dom::node::{self, Node};
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::types::{CSSStyleSheet, EventTarget, ShadowRoot};
 use crate::dom::window::Window;
 
@@ -123,6 +126,23 @@ pub(crate) struct DocumentOrShadowRoot {
 }
 
 impl DocumentOrShadowRoot {
+    /// Cambio local de Oxido: las animaciones de todo lo que hay bajo `root`.
+    /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
+    pub(crate) fn animations_in(cx: &mut JSContext, root: &Node) -> Vec<DomRoot<Animation>> {
+        let document = root.owner_document();
+        document.window().layout_reflow(cx, QueryMsg::StyleQuery);
+        let elements: Vec<_> = root
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<Element>)
+            .collect();
+        document.animation_manager().animations_of(
+            cx,
+            &elements,
+            AnimationTarget::All,
+            document.current_animation_timeline_value(),
+        )
+    }
+
     pub(crate) fn new(window: &Window) -> Self {
         Self {
             window: Dom::from_ref(window),

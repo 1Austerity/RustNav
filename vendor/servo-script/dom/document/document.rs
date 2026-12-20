@@ -224,6 +224,7 @@ use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
+use crate::dom::window::scroll_snap::ScrolledBox;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::window::{PerformReflow, Window};
 use crate::dom::windowproxy::WindowProxy;
@@ -547,6 +548,8 @@ pub(crate) struct Document {
     animation_frame_list: DomRefCell<VecDeque<(u32, Option<AnimationFrameCallback>)>>,
     /// Cambio local de Oxido: los desplazamientos suaves que están en marcha.
     smooth_scrolls: DomRefCell<Vec<SmoothScroll>>,
+    /// Cambio local de Oxido: lo que se ha desplazado, para `scroll-snap`.
+    scrolled_boxes: DomRefCell<Vec<ScrolledBox>>,
     /// Whether we're in the process of running animation callbacks.
     ///
     /// Tracking this is not necessary for correctness. Instead, it is an optimization to avoid
@@ -947,13 +950,16 @@ impl Document {
             .remove(&Dom::from_ref(element));
     }
 
-    fn clean_up_media_elements(&self, no_gc: &NoGC) {
-        let media_elements: Vec<DomRoot<HTMLMediaElement>> = self
-            .active_media_elements
+    fn active_media_elements(&self) -> Vec<DomRoot<HTMLMediaElement>> {
+        self.active_media_elements
             .borrow()
             .iter()
-            .map(|e| DomRoot::from_ref(&**e))
-            .collect();
+            .map(|element| element.as_rooted())
+            .collect()
+    }
+
+    fn clean_up_media_elements(&self, no_gc: &NoGC) {
+        let media_elements = self.active_media_elements();
         self.active_media_elements.borrow_mut().clear();
         for element in &media_elements {
             element.clean_up_on_document_unload(self, no_gc);
@@ -1196,7 +1202,11 @@ impl Document {
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
 
         if activity != DocumentActivity::FullyActive {
+            for element in self.active_media_elements() {
+                element.release_screen();
+            }
             if !self.window_detached() {
+                self.window().release_wake_locks(cx);
                 self.window().suspend(cx);
             }
             media.suspend(&client_context_id);
@@ -1234,15 +1244,15 @@ impl Document {
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
                 // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                document.update_visibility_state(cx, window.system_visibility_state());
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
                     cx,
                     window,
                     atom!("pageshow"),
-                    false, // bubbles
-                    false, // cancelable
+                    true,  // bubbles
+                    true,  // cancelable
                     true, // persisted
                 );
                 let event = event.upcast::<Event>();
@@ -1766,6 +1776,17 @@ impl Document {
         window.send_to_embedder(msg);
     }
 
+    /// Cambio local de Oxido: hay que volver a calcular el estilo de todos los elementos.
+    pub(crate) fn restyle_everything(&self, no_gc: &NoGC) {
+        let Some(root) = self.GetDocumentElement() else {
+            return;
+        };
+        root.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+        self.ensure_pending_restyle(&root)
+            .hint
+            .insert(RestyleHint::restyle_subtree());
+    }
+
     pub(crate) fn dirty_all_nodes(&self, no_gc: &NoGC) {
         let root = match self.GetDocumentElement() {
             Some(root) => root,
@@ -1783,22 +1804,14 @@ impl Document {
     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
         // Step 1: For each scrolling box `box` that was scrolled:
         //
-        // Note: Since scrolling is currently synchronous (no scroll animations /
-        // smooth scrolling), we consider any box event target that had a scroll
-        // event to be a box that scrolled. Once scrolling is asynchronous this
-        // should reflect scrolling targets which have finished their scroll
-        // animation.
+        // Cambio local de Oxido: the boxes that the user is scrolling and the ones with a smooth
+        // scroll have not finished yet.
         let boxes_that_were_scrolled: Vec<_> = self
             .pending_scroll_events
             .borrow()
             .iter()
-            .filter_map(|pending_event| {
-                if &*pending_event.event == "scroll" {
-                    Some(pending_event.target.as_rooted())
-                } else {
-                    None
-                }
-            })
+            .filter(|pending_event| &*pending_event.event == "scroll")
+            .map(|pending_event| pending_event.target.as_rooted())
             .collect();
 
         for target in boxes_that_were_scrolled.into_iter() {
@@ -1807,31 +1820,23 @@ impl Document {
             // let doc be the VisualViewport’s associated document and target be the
             // VisualViewport. Otherwise, box belongs to an element and let doc be the
             // element’s node document and target be the element.
-            let Some(element) = target.downcast::<Element>() else {
+            let element = target.downcast::<Element>();
+            if element.is_none() && !target.is::<Document>() {
                 continue;
-            };
-            let document = element.owner_document();
+            }
 
             // Step 1.2: If box belongs to a snap container, snapcontainer, run the
             // update scrollsnapchange targets steps for snapcontainer.
             // TODO: Implement this.
 
-            // Step 1.3: If (target, "scrollend") is already in doc’s pending scroll
-            // events, abort these steps.
-            let mut pending_scroll_events = document.pending_scroll_events.borrow_mut();
-            let event = "scrollend".into();
-            if pending_scroll_events
-                .iter()
-                .any(|existing| existing.equivalent(&target, &event))
-            {
-                continue;
+            let is_moving = self.has_smooth_scroll(self.window().external_scroll_id(element)) ||
+                self.scrolled_boxes
+                    .borrow()
+                    .iter()
+                    .any(|scrolled| scrolled.is_being_scrolled_by_the_user(element));
+            if !is_moving {
+                self.queue_scrollend(element);
             }
-
-            // > Step 1.4: Append (target, "scrollend") to doc’s pending scroll events.
-            pending_scroll_events.push(PendingScrollEvent {
-                target: target.as_traced(),
-                event: "scrollend".into(),
-            });
         }
 
         // Step 2: For each item (target, type) in doc’s pending scroll events, in
@@ -1859,6 +1864,26 @@ impl Document {
 
         // Step 3. Empty doc’s pending scroll events.
         // Note: This is done above.
+    }
+
+    /// Announces that a box, or the viewport, has finished scrolling.
+    pub(crate) fn queue_scrollend(&self, element: Option<&Element>) {
+        let target: &EventTarget = element.map_or(self.upcast(), |element| element.upcast());
+        // > Step 1.3: If (target, "scrollend") is already in doc’s pending scroll
+        // > events, abort these steps.
+        let event = "scrollend".into();
+        let mut pending_scroll_events = self.pending_scroll_events.borrow_mut();
+        if pending_scroll_events
+            .iter()
+            .any(|existing| existing.equivalent(target, &event))
+        {
+            return;
+        }
+        // > Step 1.4: Append (target, "scrollend") to doc’s pending scroll events.
+        pending_scroll_events.push(PendingScrollEvent {
+            target: Dom::from_ref(target),
+            event,
+        });
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
@@ -2040,14 +2065,35 @@ impl Document {
     /// Whether or not this `Document` has any active requestAnimationFrame callbacks
     /// registered.
     pub(crate) fn has_active_request_animation_frame_callbacks(&self) -> bool {
-        !self.animation_frame_list.borrow().is_empty() || !self.smooth_scrolls.borrow().is_empty()
+        !self.animation_frame_list.borrow().is_empty() ||
+            !self.smooth_scrolls.borrow().is_empty() ||
+            self.scrolled_boxes
+                .borrow()
+                .iter()
+                .any(ScrolledBox::is_waiting_to_snap)
+    }
+
+    pub(crate) fn scrolled_boxes(&self) -> &DomRefCell<Vec<ScrolledBox>> {
+        &self.scrolled_boxes
+    }
+
+    pub(crate) fn has_smooth_scroll(&self, scroll_id: webrender_api::ExternalScrollId) -> bool {
+        self.smooth_scrolls
+            .borrow()
+            .iter()
+            .any(|scroll| scroll.scroll_id == scroll_id)
     }
 
     /// Cambio local de Oxido: empieza un desplazamiento suave, que avanza en cada fotograma.
     pub(crate) fn start_smooth_scroll(&self, scroll: SmoothScroll) {
+        self.run_with_animation_frames(|| self.smooth_scrolls.borrow_mut().push(scroll));
+    }
+
+    /// Runs something that may need the next frames, and asks for them if so.
+    pub(crate) fn run_with_animation_frames(&self, callback: impl FnOnce()) {
         let was_animating = self.has_active_request_animation_frame_callbacks();
-        self.smooth_scrolls.borrow_mut().push(scroll);
-        if !was_animating {
+        callback();
+        if !was_animating && self.has_active_request_animation_frame_callbacks() {
             self.window().send_to_constellation(
                 ScriptToConstellationMessage::ChangeRunningAnimationsState(
                     AnimationState::AnimationCallbacksPresent,
@@ -2535,8 +2581,8 @@ impl Document {
                 cx,
                 &self.window,
                 atom!("pagehide"),
-                false,                  // bubbles
-                false,                  // cancelable
+                true,                   // bubbles
+                true,                   // cancelable
                 self.salvageable.get(), // persisted
             );
             let event = event.upcast::<Event>();
@@ -2718,8 +2764,8 @@ impl Document {
                     cx,
                     window,
                     atom!("pageshow"),
-                    false, // bubbles
-                    false, // cancelable
+                    true,  // bubbles
+                    true,  // cancelable
                     false, // persisted
                 );
                 let page_show_event = page_show_event.upcast::<Event>();
@@ -4507,6 +4553,7 @@ impl Document {
             animation_frame_ident: Cell::new(0),
             animation_frame_list: DomRefCell::new(VecDeque::new()),
             smooth_scrolls: Default::default(),
+            scrolled_boxes: Default::default(),
             running_animation_callbacks: Cell::new(false),
             loader: DomRefCell::new(doc_loader),
             current_parser: Default::default(),
@@ -5554,6 +5601,26 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
+    /// <https://html.spec.whatwg.org/multipage/#system-visibility-state>
+    /// Cambio local de Oxido: cambiar de pestaña o minimizar la ventana también cuenta.
+    pub(crate) fn system_visibility_state_changed(&self, cx: &mut JSContext) {
+        let visibility_state = self.window.system_visibility_state();
+        // A document that comes back from the session history becomes visible right before its
+        // `pageshow`, not earlier.
+        if visibility_state == DocumentVisibilityState::Visible &&
+            !self.page_showing.get() &&
+            self.ready_state.get() == DocumentReadyState::Complete
+        {
+            return;
+        }
+        self.update_visibility_state(cx, visibility_state);
+    }
+
+    /// For a document whose page is already hidden when it is created, so without any event.
+    pub(crate) fn set_initially_hidden(&self) {
+        self.visibility_state.set(DocumentVisibilityState::Hidden);
+    }
+
     fn update_visibility_state(
         &self,
         cx: &mut JSContext,
@@ -5605,6 +5672,14 @@ impl Document {
                         g.vibration_actuator().handle_visibility_change();
                     }
                 });
+        }
+
+        // <https://w3c.github.io/screen-wake-lock/#handling-document-loss-of-visibility>
+        if visibility_state == DocumentVisibilityState::Hidden {
+            self.window.release_wake_locks(cx);
+        }
+        for element in self.active_media_elements() {
+            element.update_screen_use(cx);
         }
 
         // Step 7 Fire an event named visibilitychange at document, with its bubbles attribute initialized to true.
@@ -7578,6 +7653,29 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     // https://fullscreen.spec.whatwg.org/#handler-document-onfullscreenerror
     event_handler!(fullscreenerror, GetOnfullscreenerror, SetOnfullscreenerror);
 
+    // Cambio local de Oxido, hasta `GetPointerLockElement`.
+    // https://html.spec.whatwg.org/multipage/#handler-onvisibilitychange
+    event_handler!(visibilitychange, GetOnvisibilitychange, SetOnvisibilitychange);
+
+    // https://w3c.github.io/pointerlock/#dom-document-onpointerlockchange
+    event_handler!(pointerlockchange, GetOnpointerlockchange, SetOnpointerlockchange);
+
+    // https://w3c.github.io/pointerlock/#dom-document-onpointerlockerror
+    event_handler!(pointerlockerror, GetOnpointerlockerror, SetOnpointerlockerror);
+
+    /// <https://w3c.github.io/pointerlock/#dom-document-exitpointerlock>
+    fn ExitPointerLock(&self) {
+        self.event_handler().exit_pointer_lock();
+    }
+
+    /// <https://w3c.github.io/pointerlock/#dom-documentorshadowroot-pointerlockelement>
+    fn GetPointerLockElement(&self) -> Option<DomRoot<Element>> {
+        DocumentOrShadowRoot::get_fullscreen_element(
+            &self.node,
+            self.event_handler().pointer_lock_element(),
+        )
+    }
+
     // https://fullscreen.spec.whatwg.org/#handler-document-onfullscreenchange
     event_handler!(
         fullscreenchange,
@@ -7644,11 +7742,15 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-hidden>
     fn Hidden(&self) -> bool {
-        self.visibility_state.get() == DocumentVisibilityState::Hidden
+        self.VisibilityState() == DocumentVisibilityState::Hidden
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-visibilitystate>
     fn VisibilityState(&self) -> DocumentVisibilityState {
+        // A document without a browsing context is never shown.
+        if !self.has_browsing_context {
+            return DocumentVisibilityState::Hidden;
+        }
         self.visibility_state.get()
     }
 
@@ -7733,8 +7835,9 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         )
     }
 
-    fn GetAnimations(&self) -> Vec<DomRoot<Animation>> {
-        self.animation_manager.script_animations()
+    /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<Animation>> {
+        DocumentOrShadowRoot::animations_in(cx, self.upcast())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-document-timeline>

@@ -16,6 +16,7 @@ use js::conversions::{FromJSValConvertible, ToJSValConvertible};
 use js::glue::UnwrapObjectStatic;
 use js::jsapi::{HandleValueArray, Heap, IsCallable, IsConstructor, JSObject};
 use js::jsval::{BooleanValue, JSVal, NullValue, ObjectValue, UndefinedValue};
+use js::panic::maybe_resume_unwind;
 use js::realm::{AutoRealm, CurrentRealm};
 use js::rust::wrappers2::{Construct1, SameValue};
 use js::rust::{HandleObject, MutableHandleValue};
@@ -960,12 +961,12 @@ impl CustomElementDefinition {
             run_a_script::<DomTypeHolder, _, _>(cx, window.upcast(), |cx| {
                 run_a_callback::<DomTypeHolder, _>(window.upcast(), || {
                     let args = HandleValueArray::empty();
-                    if unsafe { !Construct1(cx, constructor.handle(), &args, element.handle_mut()) }
-                    {
-                        Err(Error::JSFailed)
-                    } else {
-                        Ok(())
-                    }
+                    let ok = unsafe {
+                        Construct1(cx, constructor.handle(), &args, element.handle_mut())
+                    };
+                    // Cambio local de Oxido: un fallo del motor dentro de esta llamada tiene que seguir su camino.
+                    maybe_resume_unwind();
+                    if ok { Ok(()) } else { Err(Error::JSFailed) }
                 })
             })?;
         }
@@ -1163,18 +1164,17 @@ fn run_upgrade_constructor(
         // https://webidl.spec.whatwg.org/#construct-a-callback-function
         run_a_script::<DomTypeHolder, _, _>(cx, window.upcast(), |cx| {
             run_a_callback::<DomTypeHolder, _>(window.upcast(), || {
-                if unsafe {
-                    !Construct1(
+                let ok = unsafe {
+                    Construct1(
                         cx,
                         constructor_val.handle(),
                         &args,
                         construct_result.handle_mut(),
                     )
-                } {
-                    Err(Error::JSFailed)
-                } else {
-                    Ok(())
-                }
+                };
+                // Cambio local de Oxido: un fallo del motor dentro de esta llamada tiene que seguir su camino.
+                maybe_resume_unwind();
+                if ok { Ok(()) } else { Err(Error::JSFailed) }
             })
         })?;
 

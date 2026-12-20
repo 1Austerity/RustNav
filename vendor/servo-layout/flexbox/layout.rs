@@ -2123,6 +2123,15 @@ impl FlexItem<'_> {
 
     #[inline]
     fn inline_content_sizes(&self, flex_context: &FlexContext, block_size: Au) -> ContentSizes {
+        // Cambio local de Oxido: con `aspect-ratio` y un alto ya conocido, el ancho sale de la
+        // proporción y no del contenido. Sin esto, un juego centrado en una columna medía 0.
+        // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-size-transfers>
+        if let Some(ratio) = self.preferred_aspect_ratio {
+            return ratio
+                .compute_dependent_size(LogicalAxis::Inline, block_size)
+                .max(Au::zero())
+                .into();
+        }
         self.box_.inline_content_sizes(
             flex_context,
             SizeConstraint::Definite(block_size),

@@ -15,7 +15,7 @@ use webrender_api::units::DevicePixel;
 
 use super::canvas_state::CanvasState;
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
+    CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin, ImageSmoothingQuality,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::PaintRenderingContext2DBinding::PaintRenderingContext2DMethods;
@@ -352,6 +352,26 @@ impl PaintRenderingContext2DMethods<crate::DomTypeHolder> for PaintRenderingCont
             .ellipse(x, y, rx, ry, rotation, start, end, ccw)
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn ImageSmoothingQuality(&self) -> ImageSmoothingQuality {
+        self.canvas_state.image_smoothing_quality()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn SetImageSmoothingQuality(&self, value: ImageSmoothingQuality) {
+        self.canvas_state.set_image_smoothing_quality(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke(&self, x: f64, y: f64) -> bool {
+        self.canvas_state.is_point_in_stroke(None, x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke_(&self, path: &Path2D, x: f64, y: f64) -> bool {
+        self.canvas_state.is_point_in_stroke(Some(path.segments()), x, y)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingenabled>
     fn ImageSmoothingEnabled(&self) -> bool {
         self.canvas_state.image_smoothing_enabled()
@@ -393,6 +413,18 @@ impl PaintRenderingContext2DMethods<crate::DomTypeHolder> for PaintRenderingCont
     ) -> DomRoot<CanvasGradient> {
         self.canvas_state
             .create_linear_gradient(&self.global(), cx, x0, y0, x1, y1)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createradialgradient>
+    fn CreateConicGradient(
+        &self,
+        cx: &mut JSContext,
+        start_angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        self.canvas_state
+            .create_conic_gradient(&self.global(), cx, start_angle, x, y)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createradialgradient>

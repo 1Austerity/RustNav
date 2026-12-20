@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use euclid::Scale;
 use servo::{
     CompositionEvent, CompositionState, CookieSource, DevicePoint, EmbedderControl, ImeEvent,
-    InputEvent, JSValue, LoadStatus, MouseButton as BotonServo, MouseButtonAction, PrefValue,
+    GamepadEvent, InputEvent, JSValue, LoadStatus, MouseButton as BotonServo, MouseButtonAction, PrefValue,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, OffscreenRenderingContext,
     RenderingContext, Servo, StorageType, Theme, TouchEvent, TouchEventType, TouchId,
     TouchPointerType, UserContentManager, WebViewBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
@@ -22,10 +22,12 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase,
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use winit::window::{Fullscreen, ResizeDirection, Window};
+use winit::window::{CursorGrabMode, Fullscreen, ResizeDirection, Window};
 
 use crate::accion::Accion;
-use crate::almacen::{Almacen, DescargaGuardada, NOMBRE_APP, PestanaGuardada, Tema};
+use crate::almacen::{
+    Almacen, DescargaGuardada, NOMBRE_APP, PestanaGuardada, TITULOS_DE_ERROR, Tema,
+};
 use crate::delegado::{Aviso, Delegado};
 use crate::descargas::{self, Descarga, Estado};
 use crate::pestana::{Contenido, Pendiente, Pestana};
@@ -37,9 +39,27 @@ const MAX_CERRADAS: usize = 25;
 /// Ancho del borde que sirve para cambiar el tamaño de la ventana, en puntos.
 const BORDE: f64 = 5.0;
 
+/// Anota lo copiado en un archivo, para no tocar el portapapeles de quien hace las pruebas.
+#[cfg(feature = "pruebas")]
+struct PortapapelesDePrueba(PathBuf);
+
+#[cfg(feature = "pruebas")]
+impl servo::ClipboardDelegate for PortapapelesDePrueba {
+    fn get_text(&self, _: servo::WebView, peticion: servo::StringRequest) {
+        peticion.success("secreto".into());
+    }
+
+    fn set_text(&self, _: servo::WebView, texto: String) {
+        use std::io::Write;
+        let archivo = std::fs::File::options().create(true).append(true).open(&self.0);
+        let _ = archivo.and_then(|mut archivo| writeln!(archivo, "{texto}"));
+    }
+}
+
 pub enum Evento {
     Despertar,
     Repintar(Duration),
+    Mando(GamepadEvent),
 }
 
 /// Lo que comparten todas las ventanas.
@@ -117,6 +137,8 @@ pub struct Ventana {
     /// Última vez que se usó el ratón o el teclado aquí.
     ultimo_uso: Instant,
     con_foco: bool,
+    /// La página tiene el ratón para ella sola.
+    captura: bool,
     minimizada: bool,
     delegado: Rc<Delegado>,
     egui: egui_glow::EguiGlow,
@@ -211,6 +233,7 @@ impl Ventana {
             ritmo,
             ultimo_uso: Instant::now(),
             con_foco: true,
+            captura: false,
             minimizada: false,
             delegado,
             egui,
@@ -301,15 +324,21 @@ impl Ventana {
             return;
         };
         let _ = self.lienzo_ventana.make_current();
-        let vista = WebViewBuilder::new(
+        let constructor = WebViewBuilder::new(
             &nucleo.servo,
             self.delegado.lienzo.clone() as Rc<dyn RenderingContext>,
         )
         .url(url)
         .hidpi_scale_factor(Scale::new(self.ventana.scale_factor() as f32))
         .delegate(self.delegado.clone())
-        .user_content_manager(nucleo.contenidos.clone())
-        .build();
+        .gamepad_delegate(self.delegado.clone())
+        .user_content_manager(nucleo.contenidos.clone());
+        #[cfg(feature = "pruebas")]
+        let constructor = match std::env::var_os("RUSTNAV_PORTAPAPELES") {
+            Some(ruta) => constructor.clipboard_delegate(Rc::new(PortapapelesDePrueba(ruta.into()))),
+            None => constructor,
+        };
+        let vista = constructor.build();
         vista.set_page_zoom(self.pestanas[i].zoom);
         // Siempre claro: con el tema oscuro, el motor aclara el texto pero deja el
         // fondo blanco, y muchas páginas quedan ilegibles.
@@ -441,7 +470,7 @@ impl Ventana {
     fn recargar(&mut self, nucleo: &mut Nucleo) {
         let i = self.activa;
         let pestana = &mut self.pestanas[i];
-        if matches!(pestana.contenido, Contenido::Fallo(_)) {
+        if matches!(pestana.contenido, Contenido::Fallo(_) | Contenido::SinCifrar(_)) {
             pestana.contenido = Contenido::Web;
         }
         if pestana.contenido != Contenido::Web {
@@ -726,6 +755,12 @@ impl Ventana {
             Accion::Atras => self.atras(),
             Accion::Adelante => self.adelante(nucleo),
             Accion::Recargar => self.recargar(nucleo),
+            Accion::AbrirSinCifrar(url) => {
+                if let Some(sitio) = url.host_str() {
+                    cifrado::permitir(sitio);
+                }
+                self.navegar(nucleo, url);
+            },
             Accion::Inicio => self.inicio(nucleo),
             Accion::MostrarPagina(pagina) => {
                 // Se abre aparte para no perder lo que se esté viendo.
@@ -928,6 +963,13 @@ impl Ventana {
                             &pestana.url,
                             chrono::Utc::now().timestamp(),
                         );
+                        // No se pudo abrir cifrada, y la dirección original no lo estaba.
+                        if pestana.contenido == Contenido::Web
+                            && TITULOS_DE_ERROR.contains(&pestana.titulo.as_str())
+                            && let Some(original) = cifrado::original(&format!("{vista:?}"))
+                        {
+                            pestana.contenido = Contenido::SinCifrar(original);
+                        }
                     },
                     LoadStatus::Stopped => pestana.cargando = false,
                     LoadStatus::HeadParsed => {},
@@ -999,6 +1041,10 @@ impl Ventana {
                 match nucleo.almacen.ajustes.permisos.get(&clave) {
                     Some(true) => peticion.allow(),
                     Some(false) => peticion.deny(),
+                    // Como en los demás navegadores: solo vale con la página a la vista.
+                    None if matches!(peticion.feature(), servo::PermissionFeature::ScreenWakeLock(_)) => {
+                        peticion.allow()
+                    },
                     None => self.pestanas[i]
                         .pendientes
                         .push_back(Pendiente::Permiso { peticion, sitio }),
@@ -1128,6 +1174,26 @@ impl Ventana {
     /// Ejecuta en la página el JavaScript del archivo RUSTNAV_JS y anota el resultado.
     #[cfg(feature = "pruebas")]
     pub fn consultar(&self) {
+        // Una pulsación cerca de la esquina de la página, para lo que las webs no pueden hacer solas.
+        if std::env::var_os("RUSTNAV_PULSA").is_some() {
+            self.anotar_gesto();
+            for accion in [MouseButtonAction::Down, MouseButtonAction::Up] {
+                let punto = DevicePoint::new(40.0, 40.0);
+                self.enviar(InputEvent::MouseButton(MouseButtonEvent::new(
+                    accion,
+                    BotonServo::Primary,
+                    punto.into(),
+                )));
+            }
+        }
+        // Un golpe de rueda en el mismo sitio.
+        if let Some(y) = std::env::var("RUSTNAV_RUEDA").ok().and_then(|y| y.parse().ok()) {
+            self.enviar(InputEvent::Wheel(WheelEvent::new(
+                WheelDelta { x: 0.0, y, z: 0.0, mode: WheelMode::DeltaPixel },
+                DevicePoint::new(40.0, 40.0).into(),
+                teclado::modificadores(self.mods),
+            )));
+        }
         let Some(ruta) = std::env::var_os("RUSTNAV_JS") else {
             return;
         };
@@ -1258,7 +1324,11 @@ impl Ventana {
 
         let mut acciones = Vec::new();
         let maximizada = self.ventana.is_maximized();
-        let cursor_borde = self.borde_bajo_puntero().map(cursor_de_borde);
+        let cursor_borde = if self.captura {
+            Some(egui::CursorIcon::None)
+        } else {
+            self.borde_bajo_puntero().map(cursor_de_borde)
+        };
         let Self {
             egui,
             ventana,
@@ -1450,6 +1520,9 @@ impl Ventana {
             },
             _ => {},
         }
+        if self.captura && self.evento_capturado(evento) {
+            return None;
+        }
         match evento {
             WindowEvent::Resized(tamano) => {
                 self.minimizada = self.ventana.is_minimized() == Some(true);
@@ -1594,6 +1667,96 @@ impl Ventana {
             _ => {},
         }
         None
+    }
+
+    // ----- Captura del ratón (ver el módulo `puntero`) -----
+
+    /// Sujeta o suelta el puntero según lo que haya pedido la página.
+    pub fn revisar_captura(&mut self) {
+        let quiere = puntero::activa() && self.con_foco && self.sobre_web();
+        if quiere == self.captura {
+            return;
+        }
+        self.captura = quiere;
+        if quiere {
+            // Con el puntero oculto, queda fijo en el centro de la ventana.
+            if let Err(error) = self.ventana.set_cursor_grab(CursorGrabMode::Confined) {
+                log::warn!("No se ha podido sujetar el puntero: {error}");
+            }
+            self.ventana.set_cursor_visible(false);
+            self.estado
+                .avisar("La página está usando el ratón. Pulsa Esc para recuperarlo.");
+        } else {
+            puntero::quitar(false);
+            let _ = self.ventana.set_cursor_grab(CursorGrabMode::None);
+            let _ = self.ventana.set_cursor_position(self.puntero);
+            self.ventana.set_cursor_visible(true);
+            // Para que la página se entere de que ya no lo tiene.
+            let punto = self.punto_web(self.puntero);
+            self.enviar(InputEvent::MouseMove(MouseMoveEvent::new(punto.into())));
+        }
+        self.ventana.request_redraw();
+    }
+
+    /// Lo que se ha movido el ratón de verdad, aunque el puntero esté sujeto.
+    pub fn mover_capturado(&mut self, (x, y): (f64, f64)) {
+        if !self.captura {
+            return;
+        }
+        let escala = self.ventana.scale_factor() * self.pestana().zoom as f64;
+        puntero::mover(x / escala, y / escala);
+        self.ultimo_uso = Instant::now();
+        let punto = self.punto_web(self.puntero);
+        self.enviar(InputEvent::MouseMove(MouseMoveEvent::new(punto.into())));
+    }
+
+    /// Dice si el evento termina aquí.
+    fn evento_capturado(&mut self, evento: &WindowEvent) -> bool {
+        match evento {
+            // El movimiento llega por `mover_capturado`.
+            WindowEvent::CursorMoved { .. } => true,
+            WindowEvent::KeyboardInput { event, .. }
+                if event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                if event.state == ElementState::Pressed {
+                    puntero::quitar(true);
+                    self.revisar_captura();
+                }
+                true
+            },
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                // Solo las teclas de función siguen siendo del navegador: en un juego es
+                // fácil pulsar Ctrl y W a la vez, y se cerraría la pestaña.
+                if matches!(event.logical_key, Key::Named(NamedKey::F11)) {
+                    return false;
+                }
+                self.enviar(InputEvent::Keyboard(teclado::evento(event, self.mods)));
+                true
+            },
+            WindowEvent::CursorLeft { .. } => true,
+            WindowEvent::Focused(_) => {
+                self.revisar_captura();
+                false
+            },
+            _ => false,
+        }
+    }
+
+    // ----- Mandos de juego -----
+
+    pub fn mando(&mut self, suceso: &GamepadEvent) {
+        if matches!(suceso, GamepadEvent::Updated(..)) {
+            if !self.con_foco {
+                return;
+            }
+            self.ultimo_uso = Instant::now();
+            self.ajustar_ritmo();
+        }
+        self.enviar(InputEvent::Gamepad(suceso.clone()));
     }
 
     fn salir_de_la_pagina(&self) {

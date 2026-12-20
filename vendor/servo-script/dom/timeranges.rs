@@ -54,6 +54,7 @@ impl fmt::Debug for TimeRange {
 #[derive(Debug)]
 pub enum TimeRangesError {
     EndOlderThanStart,
+    NotFinite,
     OutOfRange,
 }
 
@@ -86,7 +87,13 @@ impl TimeRangesContainer {
             .ok_or(TimeRangesError::OutOfRange)
     }
 
+    /// Cambio local de Oxido: `TimeRanges` solo puede dar números finitos a la página, y el
+    /// reproductor contesta «infinito» o `NaN` en los directos.
     pub fn add(&mut self, start: f64, end: f64) -> Result<(), TimeRangesError> {
+        if !start.is_finite() || !end.is_finite() {
+            return Err(TimeRangesError::NotFinite);
+        }
+
         if start > end {
             return Err(TimeRangesError::EndOlderThanStart);
         }

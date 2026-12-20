@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -15,46 +16,52 @@ use cssparser::color::clamp_unit_f32;
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
 use euclid::{Vector2D, vec2};
 use fonts::{
-    FontBaseline, FontContext, FontGroup, FontIdentifier, FontMetrics, FontRef, ShapingFlags,
+    FontBaseline, FontContext, FontGroup, FontIdentifier, FontRef, ShapingFlags,
     ShapingOptions,
 };
 use icu_locale_core::LanguageIdentifier;
 use js::context::{JSContext, NoGC};
-use net_traits::image_cache::{ImageCache, ImageResponse};
+use net_traits::image_cache::{Image, ImageCache, ImageResponse};
 use net_traits::request::CorsSettings;
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericBufferedSender;
+use servo_base::text::is_bidi_control;
 use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::canvas::{
-    CanvasCommand, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
+    CanvasCommand, CanvasFilter, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
     FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions,
-    LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
+    ConicGradientStyle, LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
     ShadowOptions, TextRun,
 };
 use servo_config::pref;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
+use style::computed_values::direction::T as Direction;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
 use style::context::QuirksMode;
+use style::parser::Parse;
 use style::properties::longhands::font_variant_caps::computed_value::T as FontVariantCaps;
 use style::properties::shorthands::font;
 use style::properties::style_structs::Font;
 use style::stylesheets::CssRuleType;
 use style::values::computed::color::Color as ComputedColor;
-use style::values::computed::font::{FontStyle, GenericFontFamily};
+use style::values::computed::effects::Filter as ComputedFilter;
+use style::values::computed::font::{FontStyle, FontWeight, GenericFontFamily};
 use style::values::computed::{
     CSSPixelLength, FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures,
     FontVariantNumeric, NonNegativeLength, font as computed_font,
 };
 use style::values::specified::color::Color;
+use style::values::specified::effects::Filter as SpecifiedFilter;
 use style::values::specified::font::{self as specified_font, KeywordInfo};
 use style::values::specified::{LengthPercentage, LengthUnit};
 use style::{Atom, Zero};
 use style_traits::values::ToCss;
 use style_traits::{CssWriter, ParsingMode};
+use unicode_bidi::{BidiInfo, Level};
 use unicode_script::Script;
 use webrender_api::ImageKey;
 
@@ -62,8 +69,9 @@ use crate::canvas_context::{CanvasContext, OffscreenRenderingContext, RenderingC
 use crate::conversions::Convert;
 use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
-    CanvasTextAlign, CanvasTextBaseline, ImageDataMethods,
+    CanvasDirection, CanvasFillRule, CanvasFontKerning, CanvasFontStretch, CanvasFontVariantCaps,
+    CanvasImageSource, CanvasLineCap, CanvasLineJoin, CanvasTextAlign, CanvasTextRendering,
+    CanvasTextBaseline, ImageDataMethods, ImageSmoothingQuality,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::UnionTypes::{
@@ -119,6 +127,7 @@ pub(super) struct CanvasContextState {
     #[no_trace]
     global_composition: CompositionOrBlending,
     image_smoothing_enabled: bool,
+    image_smoothing_quality: ImageSmoothingQuality,
     fill_style: CanvasFillOrStrokeStyle,
     stroke_style: CanvasFillOrStrokeStyle,
     line_width: f64,
@@ -142,6 +151,19 @@ pub(super) struct CanvasContextState {
     text_align: CanvasTextAlign,
     text_baseline: CanvasTextBaseline,
     direction: CanvasDirection,
+    /// Cambio local de Oxido: cantidad y unidad de `letterSpacing` y `wordSpacing`.
+    letter_spacing: (f64, String),
+    word_spacing: (f64, String),
+    /// Cambio local de Oxido, hasta `filters`.
+    lang: String,
+    font_kerning: CanvasFontKerning,
+    font_stretch: CanvasFontStretch,
+    font_variant_caps: CanvasFontVariantCaps,
+    text_rendering: CanvasTextRendering,
+    /// `filter` tal como se escribió, y lo que significa.
+    filter: String,
+    #[no_trace]
+    filters: Vec<CanvasFilter>,
     /// The number of clips pushed onto the context while in this state.
     /// When restoring old state, same number of clips will be popped to restore state.
     clips_pushed: usize,
@@ -157,6 +179,7 @@ impl CanvasContextState {
             global_alpha: 1.0,
             global_composition: CompositionOrBlending::default(),
             image_smoothing_enabled: true,
+            image_smoothing_quality: ImageSmoothingQuality::Low,
             fill_style: CanvasFillOrStrokeStyle::Color(AbsoluteColor::BLACK),
             stroke_style: CanvasFillOrStrokeStyle::Color(AbsoluteColor::BLACK),
             line_width: 1.0,
@@ -172,6 +195,15 @@ impl CanvasContextState {
             text_align: CanvasTextAlign::Start,
             text_baseline: CanvasTextBaseline::Alphabetic,
             direction: CanvasDirection::Inherit,
+            letter_spacing: (0., "px".to_owned()),
+            word_spacing: (0., "px".to_owned()),
+            lang: "inherit".to_owned(),
+            font_kerning: CanvasFontKerning::Auto,
+            font_stretch: CanvasFontStretch::Normal,
+            font_variant_caps: CanvasFontVariantCaps::Normal,
+            text_rendering: CanvasTextRendering::Auto,
+            filter: "none".to_owned(),
+            filters: Vec::new(),
             line_dash: Vec::new(),
             line_dash_offset: 0.0,
             clips_pushed: 0,
@@ -191,6 +223,7 @@ impl CanvasContextState {
             offset_y: self.shadow_offset_y,
             blur: self.shadow_blur,
             color: self.shadow_color,
+            filters: self.filters.clone(),
         }
     }
 
@@ -631,12 +664,34 @@ impl CanvasState {
         dw: Option<f64>,
         dh: Option<f64>,
     ) {
-        let Some(snapshot) = image.get_raster_image_data() else {
+        // Cambio local de Oxido: un dibujo vectorial se pinta al tamaño con que va a verse, para que
+        // no salga borroso al ampliarlo. Va a saltos, para reutilizar lo ya pintado.
+        let Some(image_data) = image.image_data() else {
+            return;
+        };
+        let natural_size = image_data.metadata();
+        let image_size = Size2D::new(natural_size.width, natural_size.height);
+        let scale = if matches!(image_data, Image::Vector(_)) {
+            let transform = self.state.borrow().transform;
+            let wanted = |drawn: Option<f64>, source: Option<f64>, natural: u32, x: f64, y: f64| {
+                let source = source.unwrap_or(natural as f64);
+                (drawn.unwrap_or(natural as f64) / source).abs() * x.hypot(y)
+            };
+            let wanted = wanted(dw, sw, image_size.width, transform.m11, transform.m12)
+                .max(wanted(dh, sh, image_size.height, transform.m21, transform.m22));
+            let largest = image_size.width.max(image_size.height).max(1);
+            [8, 4, 2]
+                .into_iter()
+                .find(|scale| largest * scale <= 4096 && wanted > *scale as f64 / 2. + 0.01)
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        let Some(snapshot) = image.get_scaled_image_data(scale) else {
             return;
         };
 
         // Step 4. Establish the source and destination rectangles.
-        let image_size = snapshot.size();
         let dw = dw.unwrap_or(image_size.width as f64);
         let dh = dh.unwrap_or(image_size.height as f64);
         let sw = sw.unwrap_or(image_size.width as f64);
@@ -650,6 +705,7 @@ impl CanvasState {
             return;
         }
 
+        let source_rect = source_rect.scale(scale as f64, scale as f64);
         let smoothing_enabled = self.state.borrow().image_smoothing_enabled;
 
         self.send_canvas_command(CanvasCommand::DrawImage(
@@ -1391,6 +1447,27 @@ impl CanvasState {
         ))
     }
 
+    /// Cambio local de Oxido: <https://html.spec.whatwg.org/multipage/#dom-context-2d-createconicgradient>
+    pub(super) fn create_conic_gradient(
+        &self,
+        global: &GlobalScope,
+        cx: &mut JSContext,
+        start_angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        CanvasGradient::new(
+            global,
+            cx,
+            CanvasGradientStyle::Conic(ConicGradientStyle {
+                start_angle: *start_angle,
+                x: *x,
+                y: *y,
+                stops: Vec::new(),
+            }),
+        )
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
     pub(super) fn create_pattern(
         &self,
@@ -1527,6 +1604,14 @@ impl CanvasState {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingenabled>
+    pub(super) fn image_smoothing_quality(&self) -> ImageSmoothingQuality {
+        self.state.borrow().image_smoothing_quality
+    }
+
+    pub(super) fn set_image_smoothing_quality(&self, value: ImageSmoothingQuality) {
+        self.state.borrow_mut().image_smoothing_quality = value;
+    }
+
     pub(super) fn set_image_smoothing_enabled(&self, value: bool) {
         self.state.borrow_mut().image_smoothing_enabled = value;
     }
@@ -1560,6 +1645,7 @@ impl CanvasState {
             )
         }
         let size = self.font_style().font_size.computed_size().px() as f64;
+        let is_rtl = self.is_rtl(cx, canvas);
 
         let Some((bounds, text_run)) = self.text_with_size(
             global_scope,
@@ -1567,6 +1653,7 @@ impl CanvasState {
             Point2D::new(x, y),
             size,
             max_width,
+            is_rtl,
         ) else {
             return;
         };
@@ -1609,6 +1696,7 @@ impl CanvasState {
             )
         }
         let size = self.font_style().font_size.computed_size().px() as f64;
+        let is_rtl = self.is_rtl(cx, canvas);
 
         let Some((bounds, text_run)) = self.text_with_size(
             global_scope,
@@ -1616,6 +1704,7 @@ impl CanvasState {
             Point2D::new(x, y),
             size,
             max_width,
+            is_rtl,
         ) else {
             return;
         };
@@ -1658,25 +1747,16 @@ impl CanvasState {
         }
 
         let font_context = &global.font_context();
-        let font_style = self.font_style();
-        let font_group = font_context.font_group(font_style);
+        let font_group = font_context.font_group(self.used_font_style());
         let Some(font) = font_group.first(font_context) else {
             warn!("Could not measure canvas text, because there was no first font.");
             return TextMetrics::new(global, cx, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.);
         };
         let ascent = font.metrics().ascent.to_f64_px();
         let descent = font.metrics().descent.to_f64_px();
-        let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
-
-        let mut total_advance = 0.0;
-        let shaped_runs: Vec<_> = runs
-            .into_iter()
-            .filter_map(|unshaped_text_run| {
-                let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
-                total_advance += text_run.advance;
-                Some(text_run)
-            })
-            .collect();
+        let is_rtl = self.is_rtl(cx, canvas);
+        let (shaped_runs, total_advance) =
+            self.shape_line(font_context, &text, &font_group, is_rtl);
 
         let bounding_box = shaped_runs
             .iter()
@@ -1684,30 +1764,13 @@ impl CanvasState {
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
 
-        let baseline = font.baseline().unwrap_or_else(|| FontBaseline {
-            hanging_baseline: (ascent * HANGING_BASELINE_DEFAULT) as f32,
-            ideographic_baseline: (-descent * IDEOGRAPHIC_BASELINE_DEFAULT) as f32,
-            alphabetic_baseline: 0.,
-        });
+        let baseline = baseline_of(&font);
         let ideographic_baseline = baseline.ideographic_baseline as f64;
         let alphabetic_baseline = baseline.alphabetic_baseline as f64;
         let hanging_baseline = baseline.hanging_baseline as f64;
 
-        let state = self.state.borrow();
-        let anchor_x = match state.text_align {
-            CanvasTextAlign::End => total_advance,
-            CanvasTextAlign::Center => total_advance / 2.,
-            CanvasTextAlign::Right => total_advance,
-            _ => 0.,
-        } as f64;
-        let anchor_y = match state.text_baseline {
-            CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => hanging_baseline,
-            CanvasTextBaseline::Ideographic => ideographic_baseline,
-            CanvasTextBaseline::Middle => (ascent - descent) / 2.,
-            CanvasTextBaseline::Alphabetic => alphabetic_baseline,
-            CanvasTextBaseline::Bottom => -descent,
-        };
+        let anchor = self.anchor_point(&font, total_advance as f64, is_rtl);
+        let (anchor_x, anchor_y) = (anchor.x, anchor.y);
 
         TextMetrics::new(
             global,
@@ -1715,10 +1778,12 @@ impl CanvasState {
             total_advance as f64,
             anchor_x - bounding_box.min_x(),
             bounding_box.max_x() - anchor_x,
-            bounding_box.max_y() - anchor_y,
-            anchor_y - bounding_box.min_y(),
+            // Cambio local de Oxido: primero las medidas de la letra y después las del texto,
+            // que es el orden de `TextMetrics::new`.
             ascent - anchor_y,
             descent + anchor_y,
+            bounding_box.max_y() - anchor_y,
+            anchor_y - bounding_box.min_y(),
             ascent - anchor_y,
             descent + anchor_y,
             hanging_baseline - anchor_y,
@@ -1793,6 +1858,167 @@ impl CanvasState {
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-direction>
     pub(super) fn direction(&self) -> CanvasDirection {
         self.state.borrow().direction
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    pub(super) fn letter_spacing(&self) -> DOMString {
+        let state = self.state.borrow();
+        format!("{}{}", state.letter_spacing.0, state.letter_spacing.1).into()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    pub(super) fn set_letter_spacing(&self, value: DOMString) {
+        if let Some(value) = leer_espaciado(&value.str()) {
+            self.state.borrow_mut().letter_spacing = value;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    pub(super) fn word_spacing(&self) -> DOMString {
+        let state = self.state.borrow();
+        format!("{}{}", state.word_spacing.0, state.word_spacing.1).into()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    pub(super) fn set_word_spacing(&self, value: DOMString) {
+        if let Some(value) = leer_espaciado(&value.str()) {
+            self.state.borrow_mut().word_spacing = value;
+        }
+    }
+
+    /// Cambio local de Oxido, hasta `is_rtl`.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    pub(super) fn lang(&self) -> DOMString {
+        self.state.borrow().lang.clone().into()
+    }
+
+    pub(super) fn set_lang(&self, value: DOMString) {
+        self.state.borrow_mut().lang = value.into();
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    pub(super) fn font_kerning(&self) -> CanvasFontKerning {
+        self.state.borrow().font_kerning
+    }
+
+    pub(super) fn set_font_kerning(&self, value: CanvasFontKerning) {
+        self.state.borrow_mut().font_kerning = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    pub(super) fn font_stretch(&self) -> CanvasFontStretch {
+        self.state.borrow().font_stretch
+    }
+
+    pub(super) fn set_font_stretch(&self, value: CanvasFontStretch) {
+        self.state.borrow_mut().font_stretch = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    pub(super) fn font_variant_caps(&self) -> CanvasFontVariantCaps {
+        self.state.borrow().font_variant_caps
+    }
+
+    pub(super) fn set_font_variant_caps(&self, value: CanvasFontVariantCaps) {
+        self.state.borrow_mut().font_variant_caps = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    pub(super) fn text_rendering(&self) -> CanvasTextRendering {
+        self.state.borrow().text_rendering
+    }
+
+    pub(super) fn set_text_rendering(&self, value: CanvasTextRendering) {
+        self.state.borrow_mut().text_rendering = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn filter(&self) -> DOMString {
+        self.state.borrow().filter.clone().into()
+    }
+
+    pub(super) fn set_filter(&self, value: DOMString) {
+        let Some(filters) = parse_filters(&value.str()) else {
+            return;
+        };
+        let mut state = self.state.borrow_mut();
+        state.filters = filters;
+        state.filter = value.into();
+    }
+
+    /// La fuente de `font` con lo que cambian `fontStretch` y `fontVariantCaps`.
+    fn used_font_style(&self) -> ServoArc<Font> {
+        let style = self.font_style();
+        let state = self.state.borrow();
+        let width = match state.font_stretch {
+            CanvasFontStretch::Normal => None,
+            CanvasFontStretch::Ultra_condensed => Some(computed_font::FontWidth::ULTRA_CONDENSED),
+            CanvasFontStretch::Extra_condensed => Some(computed_font::FontWidth::EXTRA_CONDENSED),
+            CanvasFontStretch::Condensed => Some(computed_font::FontWidth::CONDENSED),
+            CanvasFontStretch::Semi_condensed => Some(computed_font::FontWidth::SEMI_CONDENSED),
+            CanvasFontStretch::Semi_expanded => Some(computed_font::FontWidth::SEMI_EXPANDED),
+            CanvasFontStretch::Expanded => Some(computed_font::FontWidth::EXPANDED),
+            CanvasFontStretch::Extra_expanded => Some(computed_font::FontWidth::EXTRA_EXPANDED),
+            CanvasFontStretch::Ultra_expanded => Some(computed_font::FontWidth::ULTRA_EXPANDED),
+        };
+        // Las demás variantes no las sabe pintar el motor, tampoco desde CSS.
+        let small_caps = state.font_variant_caps == CanvasFontVariantCaps::Small_caps;
+        if width.is_none() && !small_caps {
+            return style;
+        }
+        let mut style = (*style).clone();
+        if let Some(width) = width {
+            style.set_font_width(width);
+        }
+        if small_caps {
+            style.set_font_variant_caps(FontVariantCaps::SmallCaps);
+        }
+        style.compute_font_hash();
+        ServoArc::new(style)
+    }
+
+    /// Si la línea de texto va de derecha a izquierda.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-direction>
+    fn is_rtl(&self, cx: &mut JSContext, canvas: Option<&HTMLCanvasElement>) -> bool {
+        match self.direction() {
+            CanvasDirection::Ltr => false,
+            CanvasDirection::Rtl => true,
+            CanvasDirection::Inherit => canvas
+                .and_then(|canvas| canvas.upcast::<Element>().style(cx))
+                .is_some_and(|style| style.get_inherited_box().direction == Direction::Rtl),
+        }
+    }
+
+    /// Cambio local de Oxido: espacio extra, en píxeles, entre letras y entre palabras.
+    fn espaciado(&self) -> (f32, f32) {
+        let state = self.state.borrow();
+        let letra = state
+            .font_style
+            .as_ref()
+            .map_or(CanvasContextState::DEFAULT_FONT_SIZE_PX, |font| {
+                font.font_size.computed_size().px()
+            }) as f64;
+        let en_pixeles = |(cantidad, unidad): &(f64, String)| {
+            (cantidad *
+                match unidad.as_str() {
+                    "em" | "ic" => letra,
+                    "ex" | "ch" => letra / 2.,
+                    "rem" => 16.,
+                    "pt" => 4. / 3.,
+                    "pc" => 16.,
+                    "in" => 96.,
+                    "cm" => 96. / 2.54,
+                    "mm" => 9.6 / 2.54,
+                    "q" => 2.4 / 2.54,
+                    _ => 1.,
+                }) as f32
+        };
+        (
+            en_pixeles(&state.letter_spacing),
+            en_pixeles(&state.word_spacing),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-direction>
@@ -1985,7 +2211,27 @@ impl CanvasState {
                 },
                 SnapshotPixelFormat::RGBA,
             );
-            Some(snapshot.into())
+            let pixels: Vec<u8> = snapshot.into();
+            Some(if read_rect.size == size {
+                pixels
+            } else {
+                // Cambio local de Oxido: lo que cae fuera del lienzo es transparente.
+                let length = pixels::compute_rgba8_byte_length_if_within_limit(
+                    size.width as usize,
+                    size.height as usize,
+                )
+                .ok_or(Error::Range(
+                    c"The requested image size exceeds the supported range".to_owned(),
+                ))?;
+                let mut padded = vec![0; length as usize];
+                let start = (read_rect.origin.to_i64() - origin.to_i64()).to_usize();
+                let row_length = read_rect.size.width as usize * 4;
+                for (row, pixels) in pixels.chunks_exact(row_length).enumerate() {
+                    let at = ((start.y + row) * size.width as usize + start.x) * 4;
+                    padded[at..at + row_length].copy_from_slice(pixels);
+                }
+                padded
+            })
         } else {
             None
         };
@@ -2227,9 +2473,28 @@ impl CanvasState {
         y: f64,
         fill_rule: CanvasFillRule,
     ) -> bool {
-        let mut path = self.current_default_path.borrow().clone();
-        path.transform(self.state.borrow().transform.cast());
-        self.is_point_in_path_(global, path, x, y, fill_rule)
+        // Cambio local de Oxido: se deshace la transformación en el punto, que con escalas enormes no
+        // se sale de rango.
+        let Some(inverse) = self.state.borrow().transform.inverse() else {
+            return false;
+        };
+        let point = inverse.transform_point(Point2D::new(x, y));
+        let path = self.current_default_path.borrow().clone();
+        self.is_point_in_path_(global, path, point.x, point.y, fill_rule)
+    }
+
+    /// Cambio local de Oxido: el punto llega sin transformar, y el trazo se calcula en las
+    /// coordenadas del camino porque la transformación también deforma su grosor.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke(&self, path: Option<Path>, x: f64, y: f64) -> bool {
+        let state = self.state.borrow();
+        let Some(inverse) = state.transform.inverse() else {
+            return false;
+        };
+        let point = inverse.transform_point(Point2D::new(x, y));
+        let path = path.unwrap_or_else(|| self.current_default_path.borrow().clone());
+        path.is_point_in_stroke(point.x, point.y, &state.line_options())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinpath>
@@ -2461,6 +2726,7 @@ impl CanvasState {
         origin: Point2D<f64>,
         size: f64,
         max_width: Option<f64>,
+        is_rtl: bool,
     ) -> Option<(Rect<f64>, Vec<TextRun>)> {
         let font_context = &global_scope.font_context();
 
@@ -2474,26 +2740,17 @@ impl CanvasState {
 
         // > Step 3: Let font be the current font of target, as given by that object's font
         // > attribute.
-        let font_style = self.font_style();
-        let font_group = font_context.font_group_with_size(font_style, Au::from_f64_px(size));
+        let font_group =
+            font_context.font_group_with_size(self.used_font_style(), Au::from_f64_px(size));
         let Some(first_font) = font_group.first(font_context) else {
             warn!("Could not render canvas text, because there was no first font.");
             return None;
         };
 
-        let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
-
         // TODO: This doesn't do any kind of line layout at all. In particular, there needs
-        // to be some alignment along a baseline and also support for bidi text.
-        let mut total_advance = 0.0;
-        let mut shaped_runs: Vec<_> = runs
-            .into_iter()
-            .filter_map(|unshaped_text_run| {
-                let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
-                total_advance += text_run.advance;
-                Some(text_run)
-            })
-            .collect();
+        // to be some alignment along a baseline.
+        let (mut shaped_runs, total_advance) =
+            self.shape_line(font_context, &text, &font_group, is_rtl);
 
         // > Step 6: If maxWidth was provided and the hypothetical width of the inline box in the
         // > hypothetical line box is greater than maxWidth CSS pixels, then change font to have a
@@ -2508,34 +2765,113 @@ impl CanvasState {
         if let Some(max_width) = max_width {
             let new_size = (max_width / total_advance * size).floor().max(5.);
             if total_advance > max_width && new_size != size {
-                return self.text_with_size(global_scope, &text, origin, new_size, Some(max_width));
+                return self.text_with_size(
+                    global_scope,
+                    &text,
+                    origin,
+                    new_size,
+                    Some(max_width),
+                    is_rtl,
+                );
             }
         }
 
         // > Step 7: Find the anchor point for the line of text.
-        let start =
-            self.find_anchor_point_for_line_of_text(origin, first_font.metrics(), total_advance);
+        let anchor = self.anchor_point(&first_font, total_advance, is_rtl);
+        let start = origin + Vector2D::new(-anchor.x, anchor.y);
 
         // > Step 8: Let result be an array constructed by iterating over each glyph in the inline box
         // > from left to right (if any), adding to the array, for each glyph, the shape of the glyph
         // > as it is in the inline box, positioned on a coordinate space using CSS pixels with its
         // > origin is at the anchor point.
-        let mut bounds = None;
+        //
+        // Cambio local de Oxido: la zona del dibujo es la línea entera más lo que sobresalga
+        // algún glifo. Los glifos se miden hacia arriba y el lienzo va hacia abajo.
+        let metrics = first_font.metrics();
+        let mut bounds = Rect::new(
+            Point2D::new(total_advance.min(0.), -metrics.ascent.to_f64_px()),
+            Size2D::new(
+                total_advance.abs(),
+                metrics.ascent.to_f64_px() + metrics.descent.to_f64_px(),
+            ),
+        );
         for text_run in shaped_runs.iter_mut() {
             for glyph_and_position in text_run.glyphs_and_positions.iter_mut() {
                 glyph_and_position.point += Vector2D::new(start.x as f32, start.y as f32);
             }
-            bounds
-                .get_or_insert(text_run.bounds)
-                .union(&text_run.bounds);
+            bounds = bounds.union(&Rect::new(
+                Point2D::new(text_run.bounds.min_x(), -text_run.bounds.max_y()),
+                text_run.bounds.size,
+            ));
         }
 
         Some((
-            bounds
-                .unwrap_or_default()
-                .translate(start.to_vector().cast_unit()),
+            bounds.translate(start.to_vector().cast_unit()),
             shaped_runs,
         ))
+    }
+
+    /// Cambio local de Oxido: los trozos de una línea de texto, colocados de izquierda a derecha, y
+    /// lo que avanzan en total.
+    fn shape_line(
+        &self,
+        font_context: &FontContext,
+        text: &str,
+        font_group: &FontGroup,
+        is_rtl: bool,
+    ) -> (Vec<TextRun>, f32) {
+        let (letter_spacing, word_spacing) = self.espaciado();
+        let (disable_kerning, disable_ligatures) = {
+            let state = self.state.borrow();
+            let is_fast = state.text_rendering == CanvasTextRendering::OptimizeSpeed;
+            (
+                match state.font_kerning {
+                    CanvasFontKerning::Auto => is_fast,
+                    CanvasFontKerning::Normal => false,
+                    CanvasFontKerning::None => true,
+                },
+                is_fast || letter_spacing != 0.,
+            )
+        };
+
+        let mut shaped_runs = Vec::new();
+        let mut total_advance = 0.0;
+        for (range, is_rtl) in visual_runs(text, is_rtl) {
+            let mut runs = self.build_unshaped_text_runs(font_context, &text[range], font_group);
+            if is_rtl {
+                runs.reverse();
+            }
+            let mut flags = ShapingFlags::empty();
+            flags.set(ShapingFlags::RTL_FLAG, is_rtl);
+            flags.set(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG, disable_kerning);
+            for run in runs {
+                let options = ShapingOptions {
+                    letter_spacing: Au::zero(),
+                    word_spacing: Au::from_f32_px(word_spacing),
+                    script: run.script,
+                    language: run.language.clone(),
+                    language_override: None,
+                    flags,
+                    ligatures: if disable_ligatures {
+                        FontVariantLigatures::NONE
+                    } else {
+                        FontVariantLigatures::NORMAL
+                    },
+                    numeric: FontVariantNumeric::NORMAL,
+                    east_asian: FontVariantEastAsian::NORMAL,
+                    feature_settings: FontFeatureSettings::normal(),
+                    position: FontVariantPosition::Normal,
+                    alternates: Default::default(),
+                };
+                if let Some(text_run) =
+                    run.into_shaped_text_run(total_advance, letter_spacing, &options)
+                {
+                    total_advance += text_run.advance;
+                    shaped_runs.push(text_run);
+                }
+            }
+        }
+        (shaped_runs, total_advance)
     }
 
     fn build_unshaped_text_runs<'text>(
@@ -2545,101 +2881,91 @@ impl CanvasState {
         font_group: &FontGroup,
     ) -> Vec<UnshapedTextRun<'text>> {
         let mut runs = Vec::new();
-        // TODO: canvas also has experimental `lang` attribute (https://developer.mozilla.org/en-US/docs/Web/API/CanvasRenderingContext2D/lang),
-        // which Servo doesn't support yet. When this attribute is supported, some changes may be needed here.
-        let language = self.font_style()._x_lang.0.clone();
+        let language = match &*self.state.borrow().lang {
+            "inherit" => None,
+            language => Some(Atom::from(language)),
+        }
+        .unwrap_or_else(|| self.font_style()._x_lang.0.clone());
         let language_for_fallback = LanguageIdentifier::try_from_locale_bytes(language.as_bytes())
             .unwrap_or(LanguageIdentifier::UNKNOWN)
             .language;
-        let mut current_text_run = UnshapedTextRun::new(language.clone());
-        let mut current_text_run_start_index = 0;
-
-        // Variation Selectors (U+FE00–U+FE0F) and Variation Selectors Supplement (U+E0100–U+E01EF)
-        // are used to select specific glyph variants (e.g., text vs. emoji presentation).
-        // They must be attached to the preceding base character and do not start new runs.
-        // - VS1–VS16 (U+FE00..U+FE0F) in the Variation Selectors block.
-        // - VS17–VS256 (U+E0100..U+E01EF) in the Variation Selectors Supplement block.
-        fn is_variation_selector(c: char) -> bool {
-            matches!(c as u32, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
-        }
+        let mut current: Option<(Range<usize>, FontRef, Script)> = None;
+        let mut finish = |current: Option<(Range<usize>, FontRef, Script)>| {
+            if let Some((range, font, script)) = current {
+                runs.push(UnshapedTextRun {
+                    font,
+                    script,
+                    string: &text[range],
+                    language: language.clone(),
+                });
+            }
+        };
 
         for (index, character) in text.char_indices() {
-            let next_char = text[index + character.len_utf8()..].chars().next();
-            let script = Script::from(character);
-            let font = font_group.find_by_codepoint(
-                font_context,
-                character,
-                next_char,
-                language_for_fallback,
-            );
-            if !is_variation_selector(character) &&
-                !current_text_run.script_and_font_compatible(script, &font)
-            {
-                let previous_text_run = std::mem::replace(
-                    &mut current_text_run,
-                    UnshapedTextRun {
-                        font: font.clone(),
-                        script,
-                        string: Default::default(),
-                        language: language.clone(),
-                    },
+            let end = index + character.len_utf8();
+            // Cambio local de Oxido: como en el texto de las páginas, los signos y espacios siguen en
+            // el trozo en que están, y los acentos y uniones, además, con su fuente.
+            let (font, script) = if cannot_change_font(character) {
+                (None, Script::Common)
+            } else {
+                let font = font_group.find_by_codepoint(
+                    font_context,
+                    character,
+                    text[end..].chars().next(),
+                    language_for_fallback,
                 );
-                current_text_run_start_index = index;
-                if !previous_text_run.string.is_empty() && previous_text_run.font.is_some() {
-                    runs.push(previous_text_run);
+                (font, Script::from(character))
+            };
+
+            if let Some((range, current_font, current_script)) = &mut current &&
+                font.as_ref()
+                    .is_none_or(|font| *font.identifier() == *current_font.identifier()) &&
+                (*current_script == script ||
+                    !is_specific(*current_script) ||
+                    !is_specific(script))
+            {
+                range.end = end;
+                if !is_specific(*current_script) {
+                    *current_script = script;
                 }
+                continue;
             }
 
-            current_text_run.string =
-                &text[current_text_run_start_index..index + character.len_utf8()];
+            finish(current.take());
+            current = font
+                .or_else(|| font_group.first(font_context))
+                .map(|font| (index..end, font, script));
         }
-
-        if !current_text_run.string.is_empty() && current_text_run.font.is_some() {
-            runs.push(current_text_run);
-        }
+        finish(current);
         runs
     }
 
-    /// Find the *anchor_point* for the given parameters of a line of text.
-    /// See <https://html.spec.whatwg.org/multipage/#text-preparation-algorithm>.
-    fn find_anchor_point_for_line_of_text(
-        &self,
-        origin: Point2D<f64>,
-        metrics: &FontMetrics,
-        width: f64,
-    ) -> Point2D<f64> {
-        let state = self.state.borrow();
-        let is_rtl = match state.direction {
-            CanvasDirection::Ltr => false,
-            CanvasDirection::Rtl => true,
-            CanvasDirection::Inherit => false, // TODO: resolve direction wrt to canvas element
+    /// Cambio local de Oxido: el punto de una línea de texto que se coloca donde pide la página,
+    /// medido desde su principio por la izquierda y, hacia arriba, desde la línea de base alfabética.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#text-preparation-algorithm>
+    fn anchor_point(&self, font: &FontRef, width: f64, is_rtl: bool) -> Point2D<f64> {
+        let anchor_x = match self.text_align() {
+            CanvasTextAlign::Center => width / 2.,
+            CanvasTextAlign::Right => width,
+            CanvasTextAlign::Left => 0.,
+            CanvasTextAlign::Start if is_rtl => width,
+            CanvasTextAlign::Start => 0.,
+            CanvasTextAlign::End if is_rtl => 0.,
+            CanvasTextAlign::End => width,
         };
 
-        let text_align = match self.text_align() {
-            CanvasTextAlign::Start if is_rtl => CanvasTextAlign::Right,
-            CanvasTextAlign::Start => CanvasTextAlign::Left,
-            CanvasTextAlign::End if is_rtl => CanvasTextAlign::Left,
-            CanvasTextAlign::End => CanvasTextAlign::Right,
-            text_align => text_align,
-        };
-        let anchor_x = match text_align {
-            CanvasTextAlign::Center => -width / 2.,
-            CanvasTextAlign::Right => -width,
-            _ => 0.,
-        };
-
-        let ascent = metrics.ascent.to_f64_px();
-        let descent = metrics.descent.to_f64_px();
+        let ascent = font.metrics().ascent.to_f64_px();
+        let descent = font.metrics().descent.to_f64_px();
         let anchor_y = match self.text_baseline() {
             CanvasTextBaseline::Top => ascent,
-            CanvasTextBaseline::Hanging => ascent * HANGING_BASELINE_DEFAULT,
-            CanvasTextBaseline::Ideographic => -descent * IDEOGRAPHIC_BASELINE_DEFAULT,
+            CanvasTextBaseline::Hanging => baseline_of(font).hanging_baseline as f64,
+            CanvasTextBaseline::Ideographic => baseline_of(font).ideographic_baseline as f64,
             CanvasTextBaseline::Middle => (ascent - descent) / 2.,
             CanvasTextBaseline::Alphabetic => 0.,
             CanvasTextBaseline::Bottom => -descent,
         };
-
-        origin + Vector2D::new(anchor_x, anchor_y)
+        Point2D::new(anchor_x, anchor_y)
     }
 }
 
@@ -2654,54 +2980,22 @@ impl Drop for CanvasState {
 }
 
 struct UnshapedTextRun<'a> {
-    font: Option<FontRef>,
+    font: FontRef,
     script: Script,
     string: &'a str,
     language: Atom,
 }
 
 impl UnshapedTextRun<'_> {
-    fn new(language: Atom) -> Self {
-        Self {
-            font: Default::default(),
-            script: Default::default(),
-            string: Default::default(),
-            language,
-        }
-    }
+    fn into_shaped_text_run(
+        self,
+        previous_advance: f32,
+        letter_spacing: f32,
+        options: &ShapingOptions,
+    ) -> Option<TextRun> {
+        let font = self.font;
 
-    fn script_and_font_compatible(&self, script: Script, other_font: &Option<FontRef>) -> bool {
-        if self.script != script {
-            return false;
-        }
-
-        match (&self.font, other_font) {
-            (Some(font_a), Some(font_b)) => *font_a.identifier() == *font_b.identifier(),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
-    fn into_shaped_text_run(self, previous_advance: f32) -> Option<TextRun> {
-        debug_assert!(!self.string.is_empty() && self.font.is_some());
-        let font = self.font?;
-
-        let options = ShapingOptions {
-            letter_spacing: Au::zero(),
-            word_spacing: Au::zero(),
-            script: self.script,
-            language: self.language,
-            language_override: None,
-            flags: ShapingFlags::empty(),
-            ligatures: FontVariantLigatures::NORMAL,
-            numeric: FontVariantNumeric::NORMAL,
-            east_asian: FontVariantEastAsian::NORMAL,
-            feature_settings: FontFeatureSettings::normal(),
-            position: FontVariantPosition::Normal,
-            alternates: Default::default(),
-        };
-
-        let glyphs = font.shape_text(self.string, &options);
+        let glyphs = font.shape_text(self.string, options);
 
         let mut advance = 0.0;
         let mut bounds = None;
@@ -2711,15 +3005,26 @@ impl UnshapedTextRun<'_> {
                 let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
                 let glyph_and_position = GlyphAndPosition {
                     id: glyph.id(),
-                    point: Point2D::new(previous_advance + advance, glyph_offset.y.to_f32_px()),
+                    point: Point2D::new(
+                        previous_advance + advance + glyph_offset.x.to_f32_px(),
+                        glyph_offset.y.to_f32_px(),
+                    ),
                 };
 
                 let glyph_bounds = font
                     .typographic_bounds(glyph.id())
-                    .translate(Vector2D::new(advance + previous_advance, 0.0));
+                    .translate(Vector2D::new(
+                        advance + previous_advance + glyph_offset.x.to_f32_px(),
+                        -glyph_offset.y.to_f32_px(),
+                    ));
                 bounds = Some(bounds.get_or_insert(glyph_bounds).union(&glyph_bounds));
 
-                advance += glyph.advance().to_f32_px();
+                let propio = glyph.advance().to_f32_px();
+                advance += propio;
+                // Las marcas que van sobre otra letra no avanzan, ni separan.
+                if propio != 0. {
+                    advance += letter_spacing;
+                }
 
                 glyph_and_position
             })
@@ -2736,6 +3041,7 @@ impl UnshapedTextRun<'_> {
         let canvas_font = CanvasFont {
             identifier: identifier.to_owned(),
             data: font_data,
+            variation_coords: font.normalized_variation_coords(),
         };
 
         Some(TextRun {
@@ -2859,7 +3165,10 @@ where
     if style.font_style == FontStyle::ITALIC {
         write!(dest, "{} ", style.font_style.to_css_string())?;
     }
-    if style.font_weight.is_bold() {
+    // Cambio local de Oxido: antes se perdían los grosores que no son negrita (300, 500…).
+    if style.font_weight == FontWeight::BOLD {
+        write!(dest, "bold ")?;
+    } else if style.font_weight != FontWeight::NORMAL {
         write!(dest, "{} ", style.font_weight.to_css_string())?;
     }
     if style.font_variant_caps == FontVariantCaps::SmallCaps {
@@ -2900,6 +3209,229 @@ impl Convert<FillRule> for CanvasFillRule {
             CanvasFillRule::Evenodd => FillRule::Evenodd,
         }
     }
+}
+
+/// Cambio local de Oxido: las líneas de base que declara la fuente o, si no, unas aproximadas.
+fn baseline_of(font: &FontRef) -> FontBaseline {
+    font.baseline().unwrap_or_else(|| {
+        let ascent = font.metrics().ascent.to_f64_px();
+        let descent = font.metrics().descent.to_f64_px();
+        FontBaseline {
+            hanging_baseline: (ascent * HANGING_BASELINE_DEFAULT) as f32,
+            ideographic_baseline: (-descent * IDEOGRAPHIC_BASELINE_DEFAULT) as f32,
+            alphabetic_baseline: 0.,
+        }
+    })
+}
+
+/// Cambio local de Oxido: si una escritura no es de las que comparten todas.
+fn is_specific(script: Script) -> bool {
+    !matches!(script, Script::Common | Script::Inherited | Script::Unknown)
+}
+
+/// Cambio local de Oxido: caracteres que no se ven solos, así que van con la fuente de los de al lado.
+fn cannot_change_font(character: char) -> bool {
+    !is_bidi_control(character) &&
+        (character.is_control() ||
+            matches!(character, '\u{00A0}' | '\u{200B}' | '\u{2060}') ||
+            Script::from(character) == Script::Inherited)
+}
+
+/// Cambio local de Oxido: los trozos de un texto con una sola dirección, en el orden en que se ven,
+/// y si van de derecha a izquierda.
+fn visual_runs(text: &str, is_rtl: bool) -> Vec<(Range<usize>, bool)> {
+    // Antes no hay ningún carácter que se escriba de derecha a izquierda ni que cambie el orden.
+    const FIRST_RTL_CHARACTER: char = '\u{0590}';
+    if !is_rtl && text.chars().all(|character| character < FIRST_RTL_CHARACTER) {
+        return vec![(0..text.len(), false)];
+    }
+    let level = if is_rtl { Level::rtl() } else { Level::ltr() };
+    let info = BidiInfo::new(text, Some(level));
+    let mut visual_runs = Vec::new();
+    for paragraph in &info.paragraphs {
+        let (levels, runs) = info.visual_runs(paragraph, paragraph.range.clone());
+        visual_runs.extend(runs.into_iter().map(|run| {
+            let is_rtl = levels[run.start].is_rtl();
+            (run, is_rtl)
+        }));
+    }
+    visual_runs
+}
+
+/// Cambio local de Oxido: lee el valor de `filter`. Devuelve `None` si no es válido.
+///
+/// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+fn parse_filters(text: &str) -> Option<Vec<CanvasFilter>> {
+    let context = parser_context_for_anonymous_content(
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &ANONYMOUS_CONTENT_URL_DATA,
+    );
+    let filters = Parser::new(text)
+        .parse_entirely(|input| {
+            let mut filters = Vec::new();
+            if input
+                .try_parse(|input| input.expect_ident_matching("none"))
+                .is_ok()
+            {
+                return Ok(filters);
+            }
+            loop {
+                filters.push(SpecifiedFilter::parse(&context, input)?);
+                if input.is_exhausted() {
+                    return Ok(filters);
+                }
+            }
+        })
+        .ok()?;
+    filters
+        .iter()
+        .map(|filter| Some(canvas_filter(filter.to_computed_value_without_context().ok()?)))
+        .collect()
+}
+
+/// Cambio local de Oxido: <https://drafts.fxtf.org/filter-effects/#ShorthandEquivalents>
+fn canvas_filter(filter: ComputedFilter) -> CanvasFilter {
+    // El color cambia según estas tres filas y la opacidad se queda igual.
+    let color = |rows: [[f32; 3]; 3]| {
+        let mut matrix = [0.; 20];
+        for (row, factors) in rows.iter().enumerate() {
+            matrix[row * 5..row * 5 + 3].copy_from_slice(factors);
+        }
+        matrix[18] = 1.;
+        CanvasFilter::ColorMatrix(matrix)
+    };
+    let linear = |slope: f32, intercept: f32| {
+        let mut matrix = [0.; 20];
+        for row in 0..3 {
+            matrix[row * 6] = slope;
+            matrix[row * 5 + 4] = intercept;
+        }
+        matrix[18] = 1.;
+        CanvasFilter::ColorMatrix(matrix)
+    };
+    match filter {
+        ComputedFilter::Blur(length) => CanvasFilter::Blur(length.px().into()),
+        ComputedFilter::Brightness(amount) => linear(amount.0, 0.),
+        ComputedFilter::Contrast(amount) => linear(amount.0, 0.5 - 0.5 * amount.0),
+        ComputedFilter::Invert(amount) => linear(1. - 2. * amount.0, amount.0),
+        ComputedFilter::Opacity(amount) => {
+            let mut matrix = [0.; 20];
+            for channel in 0..3 {
+                matrix[channel * 6] = 1.;
+            }
+            matrix[18] = amount.0;
+            CanvasFilter::ColorMatrix(matrix)
+        },
+        ComputedFilter::Grayscale(amount) => {
+            let rest = 1. - amount.0;
+            color([
+                [
+                    0.2126 + 0.7874 * rest,
+                    0.7152 - 0.7152 * rest,
+                    0.0722 - 0.0722 * rest,
+                ],
+                [
+                    0.2126 - 0.2126 * rest,
+                    0.7152 + 0.2848 * rest,
+                    0.0722 - 0.0722 * rest,
+                ],
+                [
+                    0.2126 - 0.2126 * rest,
+                    0.7152 - 0.7152 * rest,
+                    0.0722 + 0.9278 * rest,
+                ],
+            ])
+        },
+        ComputedFilter::Sepia(amount) => {
+            let rest = 1. - amount.0;
+            color([
+                [
+                    0.393 + 0.607 * rest,
+                    0.769 - 0.769 * rest,
+                    0.189 - 0.189 * rest,
+                ],
+                [
+                    0.349 - 0.349 * rest,
+                    0.686 + 0.314 * rest,
+                    0.168 - 0.168 * rest,
+                ],
+                [
+                    0.272 - 0.272 * rest,
+                    0.534 - 0.534 * rest,
+                    0.131 + 0.869 * rest,
+                ],
+            ])
+        },
+        ComputedFilter::Saturate(amount) => {
+            let amount = amount.0;
+            color([
+                [
+                    0.213 + 0.787 * amount,
+                    0.715 - 0.715 * amount,
+                    0.072 - 0.072 * amount,
+                ],
+                [
+                    0.213 - 0.213 * amount,
+                    0.715 + 0.285 * amount,
+                    0.072 - 0.072 * amount,
+                ],
+                [
+                    0.213 - 0.213 * amount,
+                    0.715 - 0.715 * amount,
+                    0.072 + 0.928 * amount,
+                ],
+            ])
+        },
+        ComputedFilter::HueRotate(angle) => {
+            let (sin, cos) = angle.radians().sin_cos();
+            color([
+                [
+                    0.213 + cos * 0.787 - sin * 0.213,
+                    0.715 - cos * 0.715 - sin * 0.715,
+                    0.072 - cos * 0.072 + sin * 0.928,
+                ],
+                [
+                    0.213 - cos * 0.213 + sin * 0.143,
+                    0.715 + cos * 0.285 + sin * 0.140,
+                    0.072 - cos * 0.072 - sin * 0.283,
+                ],
+                [
+                    0.213 - cos * 0.213 - sin * 0.787,
+                    0.715 - cos * 0.715 + sin * 0.715,
+                    0.072 + cos * 0.928 + sin * 0.072,
+                ],
+            ])
+        },
+        ComputedFilter::DropShadow(shadow) => {
+            let color = shadow
+                .color
+                .resolve_to_absolute(&AbsoluteColor::BLACK)
+                .to_color_space(ColorSpace::Srgb);
+            CanvasFilter::DropShadow {
+                offset: Vector2D::new(shadow.horizontal.px().into(), shadow.vertical.px().into()),
+                blur: shadow.blur.px().into(),
+                color: color
+                    .raw_components()
+                    .map(|component| component.clamp(0., 1.)),
+            }
+        },
+        ComputedFilter::Url(_) => unreachable!("The parser does not accept it"),
+    }
+}
+
+/// Cambio local de Oxido: lee una longitud de `letterSpacing` o `wordSpacing`.
+fn leer_espaciado(texto: &str) -> Option<(f64, String)> {
+    let texto = texto.trim().to_ascii_lowercase();
+    const UNIDADES: [&str; 12] = [
+        "ic", "px", "rem", "em", "ex", "ch", "pt", "pc", "in", "cm", "mm", "q",
+    ];
+    let (numero, unidad) = UNIDADES
+        .iter()
+        .find_map(|unidad| Some((texto.strip_suffix(unidad)?, *unidad)))
+        .or_else(|| (texto == "0").then_some(("0", "px")))?;
+    let cantidad: f64 = numero.parse().ok()?;
+    cantidad.is_finite().then(|| (cantidad, unidad.to_owned()))
 }
 
 fn replace_ascii_whitespace(text: &str) -> String {

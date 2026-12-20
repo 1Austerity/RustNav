@@ -9,12 +9,11 @@ use js::context::{JSContext, NoGC};
 use js::gc::CustomAutoRooterGuard;
 use js::jsapi::JSObject;
 use js::rust::HandleObject;
-use js::typedarray;
 use js::typedarray::HeapUint8Array;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::trace::RootedTraceableBox;
 
-use crate::dom::bindings::buffer_source::create_buffer_source;
+use crate::dom::bindings::buffer_source::{MaybeSharedUint8Array, create_buffer_source};
 use crate::dom::bindings::codegen::Bindings::TextEncoderBinding::{
     TextEncoderEncodeIntoResult, TextEncoderMethods,
 };
@@ -74,45 +73,16 @@ impl TextEncoderMethods<crate::DomTypeHolder> for TextEncoder {
         &self,
         no_gc: &NoGC,
         source: USVString,
-        mut destination: CustomAutoRooterGuard<typedarray::Uint8Array>,
+        destination: CustomAutoRooterGuard<MaybeSharedUint8Array>,
     ) -> TextEncoderEncodeIntoResult {
-        let dest = destination.as_mut_slice_safe(no_gc).unwrap_or(&mut []);
-
-        let available = dest.len();
-
-        // Bail out if the destination has no space available.
-        if available == 0 {
-            return TextEncoderEncodeIntoResult {
-                read: Some(0),
-                written: Some(0),
-            };
-        }
-
-        let mut read = 0;
-        let mut written = 0;
-
-        // Step 3, 4, 5, 6
-        // Turn the source into a queue of scalar values.
-        // Iterate over the source values.
-        for result in source.0.chars() {
-            let utf8_len = result.len_utf8();
-            if available - written >= utf8_len {
-                // Step 6.4.1
-                // If destination’s byte length − written is greater than or equal to the number of bytes in result
-                read += if result > '\u{FFFF}' { 2 } else { 1 };
-
-                // Write the bytes in result into destination, with startingOffset set to written.
-                let target = &mut dest[written..written + utf8_len];
-                result.encode_utf8(target);
-
-                // Increment written by the number of bytes in result.
-                written += utf8_len;
-            } else {
-                // Step 6.4.2
-                // Bail out when destination buffer is full.
-                break;
-            }
-        }
+        // Cambio local de Oxido: una cadena de Rust ya es UTF-8, así que los pasos 3 a 6 son copiar
+        // los caracteres enteros que caben.
+        let written = source.0.floor_char_boundary(destination.len());
+        let written_text = &source.0[..written];
+        destination
+            .write(no_gc, 0, written_text.as_bytes())
+            .expect("cabe: se acaba de medir");
+        let read = written_text.encode_utf16().count() as u64;
 
         TextEncoderEncodeIntoResult {
             read: Some(read),

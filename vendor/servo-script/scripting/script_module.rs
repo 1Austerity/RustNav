@@ -55,6 +55,7 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
 use crate::dom::bindings::codegen::UnionTypes::MediaListOrString;
 use crate::dom::bindings::error::{ErrorToJsval, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::RootedTraceableBox;
@@ -462,7 +463,7 @@ impl FetchResponseListener for ModuleContext {
         // Step 1. If any of the following are true: bodyBytes is null or failure; or response's
         // status is not an ok status, then:
         if let (Err(error), _) | (_, Err(error)) = (response.as_ref(), self.status.as_ref()) {
-            error!("Fetching module script failed {:?}", error);
+            error!("Fetching module script failed {:?} ({})", error, self.module_request.0);
             // Step 1.1. Let callbacks be moduleMap[(url, moduleType)].
             // Step 1.2. Remove moduleMap[(url, moduleType)].
             let Some(ModuleStatus::Fetching(callbacks)) = global.with_module_map(|module_map| {
@@ -688,28 +689,30 @@ unsafe extern "C" fn HostLoadImportedModule(
     _line_number: u32,
     _column_number: ColumnNumberOneOrigin,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let cx = &mut realm;
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let mut realm = CurrentRealm::assert(&mut cx);
+        let cx = &mut realm;
 
-    let referrer = unsafe { Handle::from_raw(referrer) };
-    let module_request = unsafe { Handle::from_raw(module_request) };
-    let host_defined = unsafe { Handle::from_raw(host_defined) };
-    let payload = unsafe { Handle::from_raw(payload) };
+        let referrer = unsafe { Handle::from_raw(referrer) };
+        let module_request = unsafe { Handle::from_raw(module_request) };
+        let host_defined = unsafe { Handle::from_raw(host_defined) };
+        let payload = unsafe { Handle::from_raw(payload) };
 
-    let jsstr = unsafe { GetModuleRequestSpecifier(cx, module_request) };
-    let specifier = unsafe { jsstr_to_string(cx, NonNull::new(jsstr).unwrap()) };
+        let jsstr = unsafe { GetModuleRequestSpecifier(cx, module_request) };
+        let specifier = unsafe { jsstr_to_string(cx, NonNull::new(jsstr).unwrap()) };
 
-    host_load_imported_module(
-        cx,
-        referrer,
-        module_request,
-        specifier,
-        host_defined,
-        payload,
-    );
-    true
+        host_load_imported_module(
+            cx,
+            referrer,
+            module_request,
+            specifier,
+            host_defined,
+            payload,
+        );
+        true
+    })
 }
 
 /// <https://searchfox.org/firefox-main/rev/9a8a80db6ce10ffc2fc91a1e25685eed59ce3501/js/loader/ModuleLoaderBase.h#597>
@@ -724,115 +727,119 @@ unsafe extern "C" fn HostPopulateImportMeta(
     module_record: RawHandle<*mut JSObject>,
     meta_object: RawHandle<*mut JSObject>,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let global_scope = GlobalScope::from_current_realm(&mut realm);
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let mut realm = CurrentRealm::assert(&mut cx);
+        let global_scope = GlobalScope::from_current_realm(&mut realm);
 
-    // Step 2.
-    rooted!(&in(cx) let mut module_private: JSVal);
-    unsafe { JS_GetModulePrivate(module_record.get(), module_private.handle_mut()) };
-    let base_url = match unsafe { module_script_from_reference_private(module_private.handle()) } {
-        Some(module_data) => module_data.base_url.clone(),
-        None => global_scope.api_base_url(),
-    };
+        // Step 2.
+        rooted!(&in(cx) let mut module_private: JSVal);
+        unsafe { JS_GetModulePrivate(module_record.get(), module_private.handle_mut()) };
+        let base_url = match unsafe { module_script_from_reference_private(module_private.handle()) } {
+            Some(module_data) => module_data.base_url.clone(),
+            None => global_scope.api_base_url(),
+        };
 
-    unsafe {
-        let url_string = JS_NewStringCopyN(
-            &mut cx,
-            base_url.as_str().as_ptr() as *const _,
-            base_url.as_str().len(),
-        );
-        rooted!(&in(cx) let url_string = url_string);
+        unsafe {
+            let url_string = JS_NewStringCopyN(
+                &mut cx,
+                base_url.as_str().as_ptr() as *const _,
+                base_url.as_str().len(),
+            );
+            rooted!(&in(cx) let url_string = url_string);
 
-        // Step 3.
-        if !JS_DefineProperty4(
-            &mut cx,
-            Handle::from_raw(meta_object),
-            c"url".as_ptr(),
-            url_string.handle(),
-            JSPROP_ENUMERATE.into(),
-        ) {
-            return false;
+            // Step 3.
+            if !JS_DefineProperty4(
+                &mut cx,
+                Handle::from_raw(meta_object),
+                c"url".as_ptr(),
+                url_string.handle(),
+                JSPROP_ENUMERATE.into(),
+            ) {
+                return false;
+            }
+
+            // Step 5. Let resolveFunction be ! CreateBuiltinFunction(steps, 1, "resolve", « »).
+            let resolve_function = DefineFunctionWithReserved(
+                &mut cx,
+                meta_object.get(),
+                c"resolve".as_ptr(),
+                Some(import_meta_resolve),
+                1,
+                JSPROP_ENUMERATE.into(),
+            );
+
+            if resolve_function.is_null() {
+                return false;
+            }
+
+            rooted!(&in(cx) let obj = JS_GetFunctionObject(resolve_function));
+            assert!(!obj.is_null());
+            SetFunctionNativeReserved(
+                obj.get(),
+                MODULE_RECORD_SLOT,
+                &ObjectValue(module_record.get()),
+            );
         }
 
-        // Step 5. Let resolveFunction be ! CreateBuiltinFunction(steps, 1, "resolve", « »).
-        let resolve_function = DefineFunctionWithReserved(
-            &mut cx,
-            meta_object.get(),
-            c"resolve".as_ptr(),
-            Some(import_meta_resolve),
-            1,
-            JSPROP_ENUMERATE.into(),
-        );
-
-        if resolve_function.is_null() {
-            return false;
-        }
-
-        rooted!(&in(cx) let obj = JS_GetFunctionObject(resolve_function));
-        assert!(!obj.is_null());
-        SetFunctionNativeReserved(
-            obj.get(),
-            MODULE_RECORD_SLOT,
-            &ObjectValue(module_record.get()),
-        );
-    }
-
-    true
+        true
+    })
 }
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn import_meta_resolve(cx: *mut RawJSContext, argc: u32, vp: *mut JSVal) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let global_scope = GlobalScope::from_current_realm(&mut realm);
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let mut realm = CurrentRealm::assert(&mut cx);
+        let global_scope = GlobalScope::from_current_realm(&mut realm);
 
-    let cx = &mut realm;
+        let cx = &mut realm;
 
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
+        let args = unsafe { CallArgs::from_vp(vp, argc) };
 
-    rooted!(&in(cx) let module_value = unsafe { *GetFunctionNativeReserved(args.callee(), MODULE_RECORD_SLOT) });
-    assert!(!module_value.is_undefined());
-    rooted!(&in(cx) let module_record = module_value.to_object());
-    rooted!(&in(cx) let mut module_private: JSVal);
-    unsafe { JS_GetModulePrivate(module_record.get(), module_private.handle_mut()) };
-    assert!(!module_private.is_undefined());
-    let module_data = unsafe { module_script_from_reference_private(module_private.handle()) };
+        rooted!(&in(cx) let module_value = unsafe { *GetFunctionNativeReserved(args.callee(), MODULE_RECORD_SLOT) });
+        assert!(!module_value.is_undefined());
+        rooted!(&in(cx) let module_record = module_value.to_object());
+        rooted!(&in(cx) let mut module_private: JSVal);
+        unsafe { JS_GetModulePrivate(module_record.get(), module_private.handle_mut()) };
+        assert!(!module_private.is_undefined());
+        let module_data = unsafe { module_script_from_reference_private(module_private.handle()) };
 
-    // https://html.spec.whatwg.org/multipage/#hostgetimportmetaproperties
+        // https://html.spec.whatwg.org/multipage/#hostgetimportmetaproperties
 
-    // Step 4.1. Set specifier to ? ToString(specifier).
-    let specifier = unsafe {
-        let value = HandleValue::from_raw(args.get(0));
+        // Step 4.1. Set specifier to ? ToString(specifier).
+        let specifier = unsafe {
+            let value = HandleValue::from_raw(args.get(0));
 
-        match NonNull::new(ToString(cx, value)) {
-            Some(jsstr) => jsstr_to_string(cx, jsstr),
-            None => return false,
+            match NonNull::new(ToString(cx, value)) {
+                Some(jsstr) => jsstr_to_string(cx, jsstr),
+                None => return false,
+            }
+        };
+
+        // Step 4.2. Let url be the result of resolving a module specifier given moduleScript and specifier.
+        let referring_script = module_data.map(|script| ReferringScript {
+            script,
+            settings_object: unsafe { GlobalScope::from_object(module_record.get()) },
+        });
+        let url =
+            ImportMap::resolve_module_specifier(&global_scope, referring_script.as_ref(), specifier);
+
+        match url {
+            Ok(url) => {
+                // Step 4.3. Return the serialization of url.
+                url.as_str()
+                    .to_jsval(cx, unsafe { MutableHandleValue::from_raw(args.rval()) });
+                true
+            },
+            Err(error) => {
+                throw_dom_exception(cx, &global_scope, error);
+                false
+            },
         }
-    };
-
-    // Step 4.2. Let url be the result of resolving a module specifier given moduleScript and specifier.
-    let referring_script = module_data.map(|script| ReferringScript {
-        script,
-        settings_object: unsafe { GlobalScope::from_object(module_record.get()) },
-    });
-    let url =
-        ImportMap::resolve_module_specifier(&global_scope, referring_script.as_ref(), specifier);
-
-    match url {
-        Ok(url) => {
-            // Step 4.3. Return the serialization of url.
-            url.as_str()
-                .to_jsval(cx, unsafe { MutableHandleValue::from_raw(args.rval()) });
-            true
-        },
-        Err(error) => {
-            throw_dom_exception(cx, &global_scope, error);
-            false
-        },
-    }
+    })
 }
 
 #[expect(clippy::too_many_arguments)]

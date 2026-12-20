@@ -9,7 +9,7 @@ use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
-use js::jsval::{JSVal, NullValue};
+use js::jsval::{JSVal, NullValue, UndefinedValue};
 use js::rust::HandleValue;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::IDBIndexParameters;
@@ -17,10 +17,11 @@ use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel::{GenericSend, GenericSender};
+use profile_traits::generic_callback::GenericCallback;
+use servo_base::generic_channel::{GenericSend, GenericSender, SendError};
 use storage_traits::indexeddb::{
     self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    IndexedDBKeyType, IndexedDBThreadMsg,
+    IndexFill, IndexSource, IndexedDBKeyType, IndexedDBThreadMsg,
 };
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
@@ -46,8 +47,9 @@ use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::{
     ExtractionResult, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
-    extract_key, inject_key_into_value, is_valid_key_path,
+    extract_key, index_keys, inject_key_into_value, is_valid_key_path,
 };
+use crate::realms::enter_auto_realm;
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 pub enum KeyPath {
@@ -475,6 +477,7 @@ impl IDBObjectStore {
         let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
             return Err(Error::InvalidState(None));
         };
+        let index_keys = self.index_keys(cx, cloned_js_value.handle());
         // Step 12. Let operation be an algorithm to run store a record into an object store with
         // store, clone, key, and no-overwrite flag.
         let request = IDBRequest::execute_async(
@@ -487,6 +490,7 @@ impl IDBObjectStore {
                     value: serialized_value,
                     should_overwrite: !no_overwrite,
                     key_generator_current_number: key_generator_current_number_for_put,
+                    index_keys,
                 })
             },
             None,
@@ -568,15 +572,11 @@ impl IDBObjectStore {
             count: None,
         };
 
+        let operation = cursor.prepare_iteration(&iteration_param);
         IDBRequest::execute_async(
             cx,
             self,
-            |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
-                    callback,
-                    key_range: range,
-                })
-            },
+            operation,
             None,
             Some(iteration_param),
         )
@@ -603,6 +603,67 @@ impl IDBObjectStore {
             .safe_borrow_mut(cx.no_gc())
             .insert(name.traced(), Dom::from_ref(&index));
         index
+    }
+
+    /// Cambio local de Oxido: las claves de un valor en cada índice del almacén.
+    pub(crate) fn index_keys(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+    ) -> Vec<(String, Vec<IndexedDBKeyType>)> {
+        let indexes: Vec<_> = self
+            .index_set
+            .borrow()
+            .values()
+            .map(|index| index.as_rooted())
+            .collect();
+        indexes
+            .iter()
+            .map(|index| (index.get_name().to_string(), index.keys_of(cx, value)))
+            .collect()
+    }
+
+    /// Cambio local de Oxido: con qué nombre busca el almacén un índice y cómo pide sus claves.
+    pub(crate) fn index_source(&self, name: String) -> IndexSource {
+        let store = Trusted::new(self);
+        let task_source = self
+            .global()
+            .task_manager()
+            .database_access_task_source()
+            .to_sendable();
+        let fill = GenericCallback::new(move |message: Result<IndexFill, SendError>| {
+            let Ok(fill) = message else {
+                return;
+            };
+            let store = store.clone();
+            task_source.queue(task!(fill_index: move |cx| {
+                store.root().fill_index(cx, fill);
+            }));
+        })
+        .expect("Could not create callback");
+        IndexSource { name, fill }
+    }
+
+    fn fill_index(&self, cx: &mut JSContext, fill: IndexFill) {
+        let global = self.global();
+        let mut realm = enter_auto_realm(cx, self);
+        let cx: &mut JSContext = &mut realm;
+        let key_path = KeyPath::from(fill.key_path);
+        let keys = fill
+            .records
+            .iter()
+            .map(|record| {
+                rooted!(&in(cx) let mut value = UndefinedValue());
+                let Ok(data) = postcard::from_bytes(record) else {
+                    return vec![];
+                };
+                match structuredclone::read(cx, &global, data, value.handle_mut()) {
+                    Ok(_) => index_keys(cx, value.handle(), &key_path, fill.multi_entry),
+                    Err(_) => vec![],
+                }
+            })
+            .collect();
+        let _ = fill.reply.send(keys);
     }
 
     pub(crate) fn has_index(&self, name: &TracedDOMString) -> bool {
@@ -745,6 +806,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetItem {
                         callback,
                         key_range: q,
+                        index: None,
                     })
                 },
                 None,
@@ -777,6 +839,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetKey {
                         callback,
                         key_range: q,
+                        index: None,
                     })
                 },
                 None,
@@ -814,6 +877,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllItems {
                         callback,
                         key_range: q,
+                        index: None,
                         count,
                     })
                 },
@@ -852,6 +916,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::GetAllKeys {
                         callback,
                         key_range: q,
+                        index: None,
                         count,
                     })
                 },
@@ -884,6 +949,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Count {
                         callback,
                         key_range: q,
+                        index: None,
                     })
                 },
                 None,
@@ -1056,6 +1122,30 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             .is_err()
         {
             return Err(Error::Operation(None));
+        }
+
+        // Cambio local de Oxido:
+        // > If there are existing records in store which would violate the unique constraint, the
+        // > implementation must abort the transaction with a "ConstraintError" DOMException.
+        // La transacción espera el resultado, pero la página no ve ninguna petición.
+        if options.unique {
+            let index = self.index_source(name.to_string());
+            let request = IDBRequest::new(cx, &self.global());
+            request.set_internal();
+            request.set_source(Some(self));
+            request.set_transaction(&self.transaction);
+            IDBRequest::execute_async(
+                cx,
+                self,
+                |callback| {
+                    AsyncOperation::ReadWrite(AsyncReadWriteOperation::CheckUniqueIndex {
+                        callback,
+                        index,
+                    })
+                },
+                Some(request),
+                None,
+            )?;
         }
 
         // Step 12. Add index to this object store handle's index set.

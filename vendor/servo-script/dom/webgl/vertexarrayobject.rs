@@ -221,6 +221,7 @@ impl VertexArrayObject {
         required_len: u32,
         instance_count: u32,
         active_attribs: &[ActiveAttribInfo],
+        version: WebGLVersion,
     ) -> WebGLResult<()> {
         // TODO(nox): Cache limits per VAO.
         let attribs = self.vertex_attribs.borrow();
@@ -260,7 +261,8 @@ impl VertexArrayObject {
                 }
             }
         }
-        if has_active_attrib && !has_divisor_0 {
+        // Cambio local de Oxido: solo lo exige ANGLE_instanced_arrays, no WebGL 2.
+        if version == WebGLVersion::WebGL1 && has_active_attrib && !has_divisor_0 {
             return Err(WebGLError::InvalidOperation);
         }
         Ok(())

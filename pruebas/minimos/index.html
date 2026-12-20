@@ -1,0 +1,52 @@
+<!doctype html><meta charset=utf8><title>...</title><body><pre id=o></pre><div id=z></div><div style="height:9000px"></div><img id=lejos loading=lazy src="/img?lejos" width=20 height=20>
+<script>
+const R=[],C=[],caso=(n,f)=>C.push([n,f]),z=document.getElementById('z'),esp=ms=>new Promise(r=>setTimeout(r,ms)),pon=h=>{z.innerHTML=h;return z.firstElementChild};
+const obrero=c=>new Promise((r,j)=>{const w=new Worker(URL.createObjectURL(new Blob([`(async()=>{try{postMessage(await(${c})())}catch(e){postMessage('ERR '+e)}})()`])));w.onmessage=e=>r(e.data);w.onerror=e=>j(e.message);setTimeout(()=>j('sin respuesta'),4000)});
+caso('carga diferida: imagen lejana no se pide',async()=>{await esp(400);return !(await(await fetch('/vistos')).text()).includes('lejos')});
+caso('escritura vertical: estilo calculado',()=>getComputedStyle(pon('<p style="writing-mode:vertical-rl">x</p>')).writingMode=='vertical-rl');
+caso('escritura vertical: la línea es vertical',()=>{const s=pon('<div style="writing-mode:vertical-rl;font:20px sans-serif;height:400px"><span>palabra larga</span></div>').firstElementChild.getBoundingClientRect();return s.height>s.width||`${s.width|0}x${s.height|0}`});
+caso('scroll-snap obligatorio',async()=>{const d=pon('<div style="width:200px;height:100px;overflow-x:scroll;scroll-snap-type:x mandatory;white-space:nowrap;display:flex">'+'<div style="flex:0 0 200px;height:50px;scroll-snap-align:start"></div>'.repeat(4)+'</div>');d.scrollTo(130,0);await esp(300);return d.scrollLeft==200||'quedó en '+d.scrollLeft});
+caso('scroll-margin en CSS',()=>CSS.supports('scroll-margin-top','10px'));
+caso('scrollbar-gutter',()=>CSS.supports('scrollbar-gutter','stable'));
+caso('subgrid',()=>CSS.supports('grid-template-columns','subgrid'));
+caso(':dir()',()=>CSS.supports('selector(:dir(ltr))'));
+caso('scheduler en worker',()=>obrero(`async()=>typeof scheduler+'/'+await scheduler.postTask(()=>7)`).then(x=>x=='object/7'||x));
+caso('scheduler: prioridades',async()=>{const o=[];await Promise.all([['background','b'],['user-visible','v'],['user-blocking','u']].map(([p,c])=>scheduler.postTask(()=>o.push(c),{priority:p})));return o.join('')=='uvb'||o.join('')});
+caso('WebSocket.extensions',()=>'extensions' in WebSocket.prototype);
+caso('descarga cortada: text() rechaza',()=>fetch('/corta').then(r=>r.text()).then(t=>'aceptó '+t.length+' de 1000',()=>true));
+caso('descarga cortada: XHR da error',()=>new Promise(r=>{const x=new XMLHttpRequest;x.open('GET','/corta');x.onload=()=>r('load con '+x.responseText.length);x.onerror=()=>r(true);x.send()}));
+caso('fetch entrega el cuerpo por trozos',async()=>{const r=(await fetch('/trozos')).body.getReader();let n=0;for(;;){const{done}=await r.read();if(done)break;n++}return n>=3||n+' trozos'});
+caso('MSE changeType',()=>'changeType' in SourceBuffer.prototype);
+for(const t of ['video/mp4; codecs="avc1.64001f"','video/mp4; codecs="hvc1.1.6.L93.B0"','video/mp4; codecs="av01.0.05M.08"','video/webm; codecs="vp9"','video/webm; codecs="vp8"','audio/webm; codecs="opus"','audio/mp4; codecs="mp4a.40.2"','audio/mp4; codecs="ec-3"','audio/mpeg'])caso('MSE '+t,()=>MediaSource.isTypeSupported(t));
+caso('AudioWorklet',()=>typeof AudioWorkletNode=='function');
+caso('decodeAudioData',async()=>{const n=800,b=new ArrayBuffer(44+n*2),v=new DataView(b),s=(o,t)=>[...t].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));s(0,'RIFF');v.setUint32(4,36+n*2,true);s(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,8000,true);v.setUint32(28,16000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);s(36,'data');v.setUint32(40,n*2,true);const a=await new OfflineAudioContext(1,10,44100).decodeAudioData(b);return Math.abs(a.duration-.1)<.01||a.duration});
+caso('ConvolverNode',()=>{new ConvolverNode(new OfflineAudioContext(1,10,44100));return true});
+for(const n of ['VideoDecoder','RTCPeerConnection','MediaRecorder','MediaKeys','SharedWorker','BroadcastChannel','CookieStore','Navigation','CloseWatcher','ScreenOrientation','TaskController','PerformanceEventTiming','VideoFrame','Highlight'])caso('interfaz '+n,()=>n in window);
+caso('serviceWorker',()=>'serviceWorker' in navigator);caso('caches',()=>'caches' in window);caso('requestMediaKeySystemAccess',()=>'requestMediaKeySystemAccess' in navigator);caso('mediaCapabilities',()=>'mediaCapabilities' in navigator);caso('startViewTransition',()=>'startViewTransition' in document);caso('navigator.clipboard',()=>'clipboard' in navigator);caso('navigator.wakeLock',()=>'wakeLock' in navigator);
+caso('lienzo a un worker (transferControlToOffscreen)',()=>'transferControlToOffscreen' in HTMLCanvasElement.prototype);
+caso('WebGL2 en OffscreenCanvas',()=>!!new OffscreenCanvas(8,8).getContext('webgl2'));
+caso('WebGL2 en worker',()=>obrero(`()=>{const g=new OffscreenCanvas(8,8).getContext('webgl2');return g?'si':'no hay contexto'}`).then(x=>x=='si'||x));
+caso('2D en worker',()=>obrero(`()=>{const g=new OffscreenCanvas(8,8).getContext('2d');g.fillStyle='#f00';g.fillRect(0,0,8,8);return g.getImageData(1,1,1,1).data.join()}`).then(x=>x=='255,0,0,255'||x));
+const gl=document.createElement('canvas').getContext('webgl2');
+for(const e of ['WEBGL_compressed_texture_etc','WEBGL_compressed_texture_astc','WEBGL_compressed_texture_s3tc','EXT_texture_compression_bptc','EXT_texture_compression_rgtc','WEBGL_lose_context','WEBGL_multi_draw','EXT_disjoint_timer_query_webgl2','OES_draw_buffers_indexed','EXT_color_buffer_float','KHR_parallel_shader_compile','WEBGL_provoking_vertex'])caso('WebGL2 '+e,()=>!!gl.getExtension(e));
+caso('WebGL2 consultas de oclusión',()=>{const q=gl.createQuery();gl.beginQuery(gl.ANY_SAMPLES_PASSED,q);gl.endQuery(gl.ANY_SAMPLES_PASSED);return gl.getError()==0});
+caso('WebGL2 varios destinos (MRT)',()=>{const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);[0,1].forEach(i=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,4,4,0,gl.RGBA,gl.UNSIGNED_BYTE,null);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0+i,gl.TEXTURE_2D,t,0)});gl.drawBuffers([gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1]);const s=gl.checkFramebufferStatus(gl.FRAMEBUFFER);gl.bindFramebuffer(gl.FRAMEBUFFER,null);return s==gl.FRAMEBUFFER_COMPLETE&&gl.getError()==0||'estado '+s});
+caso('WebGL: sombreadores de programa borrado',()=>{const p=gl.createProgram();for(const t of[gl.VERTEX_SHADER,gl.FRAGMENT_SHADER]){const s=gl.createShader(t);gl.shaderSource(s,'#version 300 es\nprecision highp float;'+(t==gl.VERTEX_SHADER?'void main(){gl_Position=vec4(0);}':'out vec4 c;void main(){c=vec4(1);}'));gl.compileShader(s);gl.attachShader(p,s)}gl.linkProgram(p);gl.useProgram(p);gl.deleteProgram(p);const n=gl.getAttachedShaders(p);gl.useProgram(null);while(gl.getError());return !!n&&n.length==2});
+caso('WebGL desynchronized/xr no falla',()=>!!document.createElement('canvas').getContext('webgl',{desynchronized:true,xrCompatible:false}));
+caso('wasm SIMD',()=>WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11])));
+caso('wasm compileStreaming',async()=>{try{await WebAssembly.compileStreaming(new Response(new Uint8Array([0,97,115,109,1,0,0,0]),{headers:{'Content-Type':'application/wasm'}}));return true}catch(e){return ''+e}});
+caso('wasm memoria compartida',()=>{new WebAssembly.Memory({initial:1,maximum:1,shared:true});return true});
+caso('aislamiento entre orígenes (hilos)',()=>location.pathname!='/aislada'?null:(self.crossOriginIsolated&&typeof SharedArrayBuffer=='function')||`isolated=${self.crossOriginIsolated} SAB=${typeof SharedArrayBuffer}`);
+caso('getSelection().modify',()=>'modify' in Selection.prototype);
+caso('indexedDB: índice único roto aborta',()=>new Promise(r=>{const n='p'+Math.random(),q=indexedDB.open(n,1);q.onupgradeneeded=()=>{const s=q.result.createObjectStore('s');s.add({a:1},1);s.add({a:1},2);s.createIndex('i','a',{unique:true})};q.onsuccess=()=>r('aceptado');q.onerror=()=>r(q.error.name=='AbortError'||q.error.name)}));
+caso('animación: transitionend de varias propiedades',()=>new Promise(r=>{const d=pon('<div style="transition:border-top-width 60ms,left 60ms;border-top:1px solid;left:0;position:relative">x</div>'),s=new Set;d.addEventListener('transitionend',e=>{s.add(e.propertyName);if(s.size==2)r(true)});d.offsetTop;requestAnimationFrame(()=>{d.style.borderTopWidth='9px';d.style.left='20px'});setTimeout(()=>r([...s].join()||'ninguno'),900)}));
+caso('IntersectionObserver en SVG',()=>new Promise(r=>{const c=pon('<svg width=100 height=100><rect width=50 height=40 /></svg>').firstElementChild;new IntersectionObserver(e=>r(Math.round(e[0].boundingClientRect.width)==50||'ancho '+e[0].boundingClientRect.width)).observe(c);setTimeout(()=>r('sin aviso'),900)}));
+caso('ResizeObserver en SVG',()=>new Promise(r=>{const c=pon('<svg width=100 height=100><rect width=50 height=40 /></svg>').firstElementChild;new ResizeObserver(e=>r(e[0].contentRect.width==50||'ancho '+e[0].contentRect.width)).observe(c);setTimeout(()=>r('sin aviso'),900)}));
+caso('popover',()=>{const d=pon('<div popover>x</div>');d.showPopover();const v=d.matches(':popover-open');d.hidePopover();return v});
+caso('dialog modal',()=>{const d=pon('<dialog>x</dialog>');d.showModal();const v=d.matches(':modal');d.close();return v});
+caso('history.scrollRestoration es del motor',()=>/native/.test(Object.getOwnPropertyDescriptor(History.prototype,'scrollRestoration').get));
+caso('zoom CSS',()=>{const d=pon('<div style="zoom:2;width:50px;height:10px"></div>');return d.getBoundingClientRect().width==100||d.getBoundingClientRect().width});
+caso('filter en canvas',()=>{const c=document.createElement('canvas').getContext('2d');c.filter='invert(1)';c.fillStyle='#000';c.fillRect(0,0,9,9);return c.getImageData(1,1,1,1).data[0]>250});
+caso('canvas createConicGradient/roundRect/reset',()=>['createConicGradient','roundRect','reset'].every(x=>x in CanvasRenderingContext2D.prototype));
+onload=async()=>{for(const[n,f]of C){let v;try{v=await Promise.race([f(),esp(5000).then(()=>'TIEMPO')])}catch(e){v=''+e}if(v!==null)R.push((v===true?'BIEN ':'MAL  ')+n+(v===true||v===false?'':' -> '+v))}document.getElementById('o').textContent=R.join('\n');document.title='LISTO '+R.filter(x=>x[0]=='B').length+'/'+R.length}
+</script>

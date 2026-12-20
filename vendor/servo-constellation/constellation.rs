@@ -512,9 +512,10 @@ pub struct Constellation<STF, SWF> {
     /// Pipeline ID of the active media session.
     active_media_session: Option<PipelineId>,
 
-    /// Aggregate screen wake lock count across all webviews. The provider is notified
-    /// only when this transitions 0→1 (acquire) or N→0 (release).
-    screen_wake_lock_count: u32,
+    /// Screen wake locks held by each pipeline. The provider is notified only when the first
+    /// one is acquired and when the last one is released.
+    /// Cambio local de Oxido: por página, para soltar los de una que se cierra o falla.
+    screen_wake_locks: FxHashMap<PipelineId, u32>,
 
     /// Provider for OS-level screen wake lock acquisition and release.
     wake_lock_provider: Box<dyn WakeLockDelegate>,
@@ -760,7 +761,7 @@ where
                     active_keyboard_modifiers: Modifiers::empty(),
                     hard_fail,
                     active_media_session: None,
-                    screen_wake_lock_count: 0,
+                    screen_wake_locks: Default::default(),
                     wake_lock_provider: state.wake_lock_provider,
                     #[cfg(feature = "multiprocess")]
                     broken_image_icon_data: broken_image_icon_data.clone(),
@@ -2125,22 +2126,23 @@ where
             },
             ScriptToConstellationMessage::AcquireWakeLock(type_) => match type_ {
                 WakeLockType::Screen => {
-                    self.screen_wake_lock_count += 1;
-                    if self.screen_wake_lock_count == 1 &&
-                        let Err(e) = self.wake_lock_provider.acquire(type_)
-                    {
+                    if !self.pipelines.contains_key(&source_pipeline_id) {
+                        return;
+                    }
+                    let is_first = self.screen_wake_locks.is_empty();
+                    *self.screen_wake_locks.entry(source_pipeline_id).or_default() += 1;
+                    if is_first && let Err(e) = self.wake_lock_provider.acquire(type_) {
                         warn!("Failed to acquire screen wake lock: {e}");
                     }
                 },
             },
             ScriptToConstellationMessage::ReleaseWakeLock(type_) => match type_ {
                 WakeLockType::Screen => {
-                    self.screen_wake_lock_count = self.screen_wake_lock_count.saturating_sub(1);
-                    if self.screen_wake_lock_count == 0 &&
-                        let Err(e) = self.wake_lock_provider.release(type_)
-                    {
-                        warn!("Failed to release screen wake lock: {e}");
-                    }
+                    let remaining = self
+                        .screen_wake_locks
+                        .get(&source_pipeline_id)
+                        .map_or(0, |count| count - 1);
+                    self.set_screen_wake_locks(source_pipeline_id, remaining);
                 },
             },
             ScriptToConstellationMessage::AddTupleToUpgradeInsecureNavigationsSet(tuple) => {
@@ -3116,9 +3118,27 @@ where
             });
     }
 
+    /// Set how many screen wake locks a pipeline that may hold some still has.
+    fn set_screen_wake_locks(&mut self, pipeline_id: PipelineId, count: u32) {
+        let Some(current) = self.screen_wake_locks.get_mut(&pipeline_id) else {
+            return;
+        };
+        *current = count;
+        if count > 0 {
+            return;
+        }
+        self.screen_wake_locks.remove(&pipeline_id);
+        if self.screen_wake_locks.is_empty() &&
+            let Err(e) = self.wake_lock_provider.release(WakeLockType::Screen)
+        {
+            warn!("Failed to release screen wake lock: {e}");
+        }
+    }
+
     fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
         debug!("{}: Exited", pipeline_id);
         self.remove_worker_animation_frame_providers_for_pipeline(pipeline_id);
+        self.set_screen_wake_locks(pipeline_id, 0);
 
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;
@@ -3188,6 +3208,21 @@ where
             if pipeline.event_loop.id() == event_loop_id {
                 crashed_pipelines.push(pipeline.id);
                 webview_ids.insert(pipeline.webview_id);
+            }
+        }
+
+        // Cambio local de Oxido: la página que contiene un marco que ha fallado mientras cargaba
+        // deja de esperarlo. Si no, nunca recibiría su propio `load`.
+        for &pipeline_id in &crashed_pipelines {
+            let loading_frame = self
+                .pipelines
+                .get(&pipeline_id)
+                .filter(|pipeline| !pipeline.load_finished)
+                .and_then(|pipeline| self.browsing_contexts.get(&pipeline.browsing_context_id))
+                .and_then(|context| context.parent_pipeline_id)
+                .is_some_and(|parent| !crashed_pipelines.contains(&parent));
+            if loading_frame {
+                self.handle_subframe_load_finished(pipeline_id, true, false);
             }
         }
 
@@ -6308,10 +6343,11 @@ where
     #[servo_tracing::instrument(skip_all)]
     fn unload_document(&mut self, pipeline_id: PipelineId) {
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
-            pipeline.set_has_active_document(false);
+            // Unload first: `pagehide` comes before the `visibilitychange` that throttling causes.
             let _ = pipeline
                 .event_loop
                 .send(ScriptThreadMessage::UnloadDocument(pipeline_id));
+            pipeline.set_has_active_document(false);
         }
     }
 

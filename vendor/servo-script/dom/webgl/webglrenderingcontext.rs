@@ -17,7 +17,7 @@ use js::conversions::ToJSValConvertible;
 use js::jsapi::{JSObject, Type};
 use js::jsval::{BooleanValue, DoubleValue, Int32Value, NullValue, ObjectValue, UInt32Value};
 use js::rust::{CustomAutoRooterGuard, MutableHandleObject, MutableHandleValue};
-use js::typedarray::{ArrayBufferView, Float32, Int32, TypedArrayElementCreator, Uint32};
+use js::typedarray::{Float32, Int32, TypedArrayElementCreator, Uint32};
 use pixels::{self, Alpha, PixelFormat, Snapshot, SnapshotPixelFormat};
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::reflector::{
@@ -40,7 +40,9 @@ use webrender_api::ImageKey;
 use crate::canvas_context::{CanvasContext, HTMLCanvasElementOrOffscreenCanvas};
 #[cfg(feature = "webxr")]
 use crate::dom::RootedPromise;
-use crate::dom::bindings::buffer_source::{create_buffer_source, get_buffer_source_slice};
+use crate::dom::bindings::buffer_source::{
+    BufferData, MaybeSharedArrayBufferView, create_buffer_source, get_maybe_shared_buffer_source,
+};
 use crate::dom::bindings::codegen::Bindings::ANGLEInstancedArraysBinding::ANGLEInstancedArraysConstants;
 use crate::dom::bindings::codegen::Bindings::EXTBlendMinmaxBinding::EXTBlendMinmaxConstants;
 use crate::dom::bindings::codegen::Bindings::OESVertexArrayObjectBinding::OESVertexArrayObjectConstants;
@@ -51,9 +53,9 @@ use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::{
     WebGLRenderingContextMethods,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
-    ArrayBufferViewOrArrayBuffer, Float32ArrayOrUnrestrictedFloatSequence,
+    MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer, MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas,
-    Int32ArrayOrLongSequence,
+    MaybeSharedInt32ArrayOrLongSequence,
 };
 use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
@@ -387,9 +389,12 @@ impl WebGLRenderingContext {
     /// Copies a `width` x `height` x `depth` block of `cpp`-byte pixels out of `data` under the
     /// unpack layout, as rows padded to the unpack alignment; `None` depth is a 2D upload.
     /// Generates `INVALID_OPERATION` when the block does not fit.
+    ///
+    /// Cambio local de Oxido: sin opciones de lectura devuelve justo lo que ocupa la imagen, o todo
+    /// lo que haya si no llega. Los programas de WebAssembly pasan su memoria entera.
     pub(crate) fn unpack_block<'a>(
         &self,
-        data: &'a [u8],
+        data: BufferData<'a, u8>,
         width: u32,
         height: u32,
         depth: Option<u32>,
@@ -401,7 +406,15 @@ impl WebGLRenderingContext {
             layout.skip_images = 0;
         }
         if layout == UnpackLayout::default() {
-            return Ok(Cow::Borrowed(data));
+            let rows = u64::from(height) * u64::from(depth.unwrap_or(1));
+            let row = u64::from(width) * u64::from(cpp);
+            let stride = row.next_multiple_of(u64::from(self.texture_unpacking_alignment.get()));
+            let needed = match rows.checked_sub(1) {
+                Some(padded_rows) => padded_rows.saturating_mul(stride).saturating_add(row),
+                None => 0,
+            };
+            let needed = needed.min(data.len() as u64) as usize;
+            return Ok(data.get(0..needed).expect("cabe en los datos").read());
         }
         // <https://registry.khronos.org/webgl/specs/latest/2.0/#PIXEL_STORE_PARAM_CONSTRAINTS>
         let data_store_width = if layout.row_length > 0 {
@@ -468,7 +481,9 @@ impl WebGLRenderingContext {
             for row in 0..height {
                 let src = start + image * src_image + row * src_stride;
                 let dst = (image * height + row) * dst_stride;
-                block[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
+                data.get(src..src + row_bytes)
+                    .expect("cabe en los datos")
+                    .copy_to(&mut block[dst..dst + row_bytes]);
             }
         }
         Ok(Cow::Owned(block))
@@ -930,7 +945,7 @@ impl WebGLRenderingContext {
         format: TexFormat,
         data_type: TexDataType,
         unpacking_alignment: u32,
-        data: Option<&ArrayBufferView>,
+        data: Option<&MaybeSharedArrayBufferView>,
     ) -> Result<u32, ()> {
         let element_size = data_type.element_size();
         let components_per_element = data_type.components_per_element();
@@ -1041,7 +1056,7 @@ impl WebGLRenderingContext {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tex_sub_image_2d(
+    pub(crate) fn tex_sub_image_2d(
         &self,
         texture: DomRoot<WebGLTexture>,
         target: TexImageTarget,
@@ -1108,6 +1123,98 @@ impl WebGLRenderingContext {
             pixel_format: pixels.pixel_format,
             data: pixels.data.into(),
         });
+    }
+
+    /// Cambio local de Oxido: era el cuerpo de `TexSubImage2D`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tex_sub_image_2d_from_view(
+        &self,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+        src_view: Option<&MaybeSharedArrayBufferView>,
+        data: Option<BufferData<'_, u8>>,
+    ) {
+        let validator = TexImage2DValidator::new_sub_image(
+            self, target, level, width, height, format, data_type,
+        );
+        let TexImage2DValidatorResult {
+            texture,
+            target,
+            width,
+            height,
+            level,
+            format,
+            data_type,
+            ..
+        } = match validator.validate() {
+            Ok(result) => result,
+            Err(_) => return, // NB: The validator sets the correct error for us.
+        };
+
+        let unpacking_alignment = self.texture_unpacking_alignment.get();
+
+        let expected_byte_length = match self.validate_tex_image_2d_data(
+            width,
+            height,
+            format,
+            data_type,
+            unpacking_alignment,
+            src_view,
+        ) {
+            Ok(byte_length) => byte_length,
+            Err(()) => return,
+        };
+
+        let Some(data) = data else {
+            return self.webgl_error(InvalidValue);
+        };
+        let block = match self.unpack_block(
+            data,
+            width,
+            height,
+            None,
+            bytes_per_pixel(format, data_type),
+        ) {
+            Ok(block) => block,
+            Err(()) => return,
+        };
+        let buff = GenericSharedMemory::from_bytes(&block);
+
+        // From the WebGL spec:
+        //
+        //     "If pixels is non-null but its size is less than what
+        //      is required by the specified width, height, format,
+        //      type, and pixel storage parameters, generates an
+        //      INVALID_OPERATION error."
+        if buff.len() < expected_byte_length as usize {
+            return self.webgl_error(InvalidOperation);
+        }
+
+        let (alpha_treatment, y_axis_treatment) =
+            self.get_current_unpack_state(Alpha::NotPremultiplied);
+
+        self.tex_sub_image_2d(
+            texture,
+            target,
+            level,
+            xoffset,
+            yoffset,
+            format,
+            data_type,
+            unpacking_alignment,
+            TexPixels::from_array(
+                buff,
+                Size2D::new(width, height),
+                alpha_treatment,
+                y_axis_treatment,
+            ),
+        );
     }
 
     fn get_gl_extensions(&self) -> String {
@@ -1480,7 +1587,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         target: u32,
-        data: Option<ArrayBufferViewOrArrayBuffer>,
+        data: Option<MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer>,
         usage: u32,
         bound_buffer: Option<DomRoot<WebGLBuffer>>,
     ) {
@@ -1491,8 +1598,8 @@ impl WebGLRenderingContext {
             return self.webgl_error(InvalidOperation);
         };
 
-        let data = get_buffer_source_slice(&data, no_gc);
-        if let Err(error) = bound_buffer.buffer_data(target, data, usage) {
+        let data = get_maybe_shared_buffer_source(&data, no_gc).read();
+        if let Err(error) = bound_buffer.buffer_data(target, &data, usage) {
             self.webgl_error(error);
         }
     }
@@ -1525,7 +1632,7 @@ impl WebGLRenderingContext {
         no_gc: &NoGC,
         target: u32,
         offset: i64,
-        data: ArrayBufferViewOrArrayBuffer,
+        data: MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
         bound_buffer: Option<DomRoot<WebGLBuffer>>,
     ) {
         let Some(bound_buffer) = bound_buffer else {
@@ -1536,7 +1643,7 @@ impl WebGLRenderingContext {
             return self.webgl_error(InvalidValue);
         }
 
-        let data = get_buffer_source_slice(&data, no_gc);
+        let data = get_maybe_shared_buffer_source(&data, no_gc);
         if (offset as u64) + data.len() as u64 > bound_buffer.capacity() as u64 {
             return self.webgl_error(InvalidValue);
         }
@@ -1546,7 +1653,7 @@ impl WebGLRenderingContext {
             offset as isize,
             receiver,
         ));
-        let buffer = GenericSharedMemory::from_bytes(data);
+        let buffer = GenericSharedMemory::from_bytes(&data.read());
         sender.send(buffer).unwrap();
     }
 
@@ -1604,17 +1711,17 @@ impl WebGLRenderingContext {
     fn uniform_vec_section_int(
         &self,
         no_gc: &NoGC,
-        vec: Int32ArrayOrLongSequence,
+        vec: MaybeSharedInt32ArrayOrLongSequence,
         offset: u32,
         length: u32,
         uniform_size: usize,
         uniform_location: &WebGLUniformLocation,
     ) -> WebGLResult<Vec<i32>> {
-        let vec = match vec {
-            Int32ArrayOrLongSequence::Int32Array(v) => {
-                Cow::Borrowed(v.as_slice_safe(no_gc).unwrap_or(&[]))
+        let vec = match &vec {
+            MaybeSharedInt32ArrayOrLongSequence::Int32Array(v) => v.data(no_gc),
+            MaybeSharedInt32ArrayOrLongSequence::LongSequence(v) => {
+                BufferData::from(&v[..])
             },
-            Int32ArrayOrLongSequence::LongSequence(v) => Cow::Owned(v),
         };
         self.uniform_vec_section::<i32>(vec, offset, length, uniform_size, uniform_location)
     }
@@ -1622,24 +1729,24 @@ impl WebGLRenderingContext {
     fn uniform_vec_section_float(
         &self,
         no_gc: &NoGC,
-        vec: Float32ArrayOrUnrestrictedFloatSequence,
+        vec: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         offset: u32,
         length: u32,
         uniform_size: usize,
         uniform_location: &WebGLUniformLocation,
     ) -> WebGLResult<Vec<f32>> {
-        let vec = match vec {
-            Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                Cow::Borrowed(v.as_slice_safe(no_gc).unwrap_or(&[]))
+        let vec = match &vec {
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => v.data(no_gc),
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => {
+                BufferData::from(&v[..])
             },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => Cow::Owned(v),
         };
         self.uniform_vec_section::<f32>(vec, offset, length, uniform_size, uniform_location)
     }
 
-    pub(crate) fn uniform_vec_section<T: Clone>(
+    pub(crate) fn uniform_vec_section<T: Copy>(
         &self,
-        vec: Cow<'_, [T]>,
+        vec: BufferData<'_, T>,
         offset: u32,
         length: u32,
         uniform_size: usize,
@@ -1666,18 +1773,15 @@ impl WebGLRenderingContext {
             return Err(InvalidOperation);
         }
 
-        Ok(if offset == 0 && length == vec.len() {
-            vec.into_owned()
-        } else {
-            vec[offset..offset + length].to_vec()
-        })
+        let section = vec.get(offset..offset + length).ok_or(InvalidValue)?;
+        Ok(section.read().into_owned())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn uniform_matrix_section(
         &self,
         no_gc: &NoGC,
-        vec: Float32ArrayOrUnrestrictedFloatSequence,
+        vec: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         offset: u32,
         length: u32,
         transpose: bool,
@@ -1889,7 +1993,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -1932,7 +2036,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -1952,7 +2056,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -1972,7 +2076,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -1992,7 +2096,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2012,7 +2116,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2032,7 +2136,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2052,7 +2156,7 @@ impl WebGLRenderingContext {
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2073,7 +2177,7 @@ impl WebGLRenderingContext {
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2095,7 +2199,7 @@ impl WebGLRenderingContext {
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2117,7 +2221,7 @@ impl WebGLRenderingContext {
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2966,7 +3070,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         cx: &mut JSContext,
         target: u32,
-        data: Option<ArrayBufferViewOrArrayBuffer>,
+        data: Option<MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer>,
         usage: u32,
     ) {
         let usage = match self.buffer_usage(usage) {
@@ -2999,7 +3103,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         cx: &mut JSContext,
         target: u32,
         offset: i64,
-        data: ArrayBufferViewOrArrayBuffer,
+        data: MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
     ) {
         let bound_buffer = match self.bound_buffer(cx, target) {
             Ok(bound_buffer) => bound_buffer,
@@ -3018,10 +3122,10 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         width: i32,
         height: i32,
         border: i32,
-        data: CustomAutoRooterGuard<ArrayBufferView>,
+        data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
     ) {
-        let data = data.as_slice_safe(no_gc).unwrap_or(&[]);
-        self.compressed_tex_image_2d(target, level, internal_format, width, height, border, data)
+        let data = data.data(no_gc).read();
+        self.compressed_tex_image_2d(target, level, internal_format, width, height, border, &data)
     }
 
     // https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8
@@ -3035,11 +3139,11 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         width: i32,
         height: i32,
         format: u32,
-        data: CustomAutoRooterGuard<ArrayBufferView>,
+        data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
     ) {
-        let data = data.as_slice_safe(no_gc).unwrap_or(&[]);
+        let data = data.data(no_gc).read();
         self.compressed_tex_sub_image_2d(
-            target, level, xoffset, yoffset, width, height, format, data,
+            target, level, xoffset, yoffset, width, height, format, &data,
         )
     }
 
@@ -4170,7 +4274,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         height: i32,
         format: u32,
         pixel_type: u32,
-        mut pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        mut pixels: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
     ) {
         if let Err(error) = self.validate_read_framebuffer() {
             return self.webgl_error(error);
@@ -4221,8 +4325,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             return self.webgl_error(InvalidOperation);
         };
 
-        let dest = pixels.as_mut_slice_safe(no_gc).unwrap_or(&mut []);
-        if dest.len() < required_dest_len as usize {
+        if pixels.len() < required_dest_len as usize {
             return self.webgl_error(InvalidOperation);
         }
 
@@ -4256,10 +4359,11 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         let src_row_len = src_rect.size.width as usize * bytes_per_pixel as usize;
         for i in 0..src_rect.size.height {
             let dest_start = dest_offset as usize + i as usize * dest_stride as usize;
-            let dest_end = dest_start + src_row_len;
             let src_start = i as usize * src_row_len;
             let src_end = src_start + src_row_len;
-            dest[dest_start..dest_end].copy_from_slice(&src[src_start..src_end]);
+            pixels
+                .write(no_gc, dest_start, &src[src_start..src_end])
+                .expect("cabe: se ha comprobado antes");
         }
     }
 
@@ -4429,7 +4533,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
     ) {
         self.uniform1iv(no_gc, location, val, 0, 0)
     }
@@ -4439,7 +4543,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.uniform1fv(no_gc, location, val, 0, 0)
     }
@@ -4461,7 +4565,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.uniform2fv(no_gc, location, val, 0, 0)
     }
@@ -4483,7 +4587,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
     ) {
         self.uniform2iv(no_gc, location, val, 0, 0)
     }
@@ -4505,7 +4609,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.uniform3fv(no_gc, location, val, 0, 0)
     }
@@ -4527,7 +4631,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
     ) {
         self.uniform3iv(no_gc, location, val, 0, 0)
     }
@@ -4549,7 +4653,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Int32ArrayOrLongSequence,
+        val: MaybeSharedInt32ArrayOrLongSequence,
     ) {
         self.uniform4iv(no_gc, location, val, 0, 0)
     }
@@ -4571,7 +4675,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.uniform4fv(no_gc, location, val, 0, 0)
     }
@@ -4582,7 +4686,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.uniform_matrix_2fv(no_gc, location, transpose, val, 0, 0)
     }
@@ -4593,7 +4697,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.uniform_matrix_3fv(no_gc, location, transpose, val, 0, 0)
     }
@@ -4604,7 +4708,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.uniform_matrix_4fv(no_gc, location, transpose, val, 0, 0)
     }
@@ -4729,13 +4833,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         _cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         let values = match v {
-            Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                v.to_vec().unwrap_or_default()
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
+                v.first(1)
             },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
         };
         if values.is_empty() {
             // https://github.com/KhronosGroup/WebGL/issues/2700
@@ -4754,13 +4858,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         _cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         let values = match v {
-            Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                v.to_vec().unwrap_or_default()
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
+                v.first(2)
             },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
         };
         if values.len() < 2 {
             // https://github.com/KhronosGroup/WebGL/issues/2700
@@ -4779,13 +4883,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         _cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         let values = match v {
-            Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                v.to_vec().unwrap_or_default()
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
+                v.first(3)
             },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
         };
         if values.len() < 3 {
             // https://github.com/KhronosGroup/WebGL/issues/2700
@@ -4804,13 +4908,13 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         &self,
         _cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         let values = match v {
-            Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                v.to_vec().unwrap_or_default()
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
+                v.first(4)
             },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
         };
         if values.len() < 4 {
             // https://github.com/KhronosGroup/WebGL/issues/2700
@@ -4865,7 +4969,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         border: i32,
         format: u32,
         data_type: u32,
-        pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        pixels: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
     ) -> ErrorResult {
         if !self.extension_manager.is_tex_type_enabled(data_type) {
             self.webgl_error(InvalidEnum);
@@ -4932,7 +5036,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             None => GenericSharedMemory::from_byte(0, expected_byte_length as usize),
             Some(ref data) => {
                 let block = match self.unpack_block(
-                    data.as_slice_safe(no_gc).unwrap_or_default(),
+                    data.data(no_gc),
                     width,
                     height,
                     None,
@@ -5099,89 +5203,21 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         height: i32,
         format: u32,
         data_type: u32,
-        pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        pixels: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
     ) -> ErrorResult {
-        let validator = TexImage2DValidator::new_sub_image(
-            self, target, level, width, height, format, data_type,
-        );
-        let TexImage2DValidatorResult {
-            texture,
-            target,
-            width,
-            height,
-            level,
-            format,
-            data_type,
-            ..
-        } = match validator.validate() {
-            Ok(result) => result,
-            Err(_) => return Ok(()), // NB: The validator sets the correct error for us.
-        };
-
-        let unpacking_alignment = self.texture_unpacking_alignment.get();
-
-        let expected_byte_length = match self.validate_tex_image_2d_data(
-            width,
-            height,
-            format,
-            data_type,
-            unpacking_alignment,
-            pixels.as_ref(),
-        ) {
-            Ok(byte_length) => byte_length,
-            Err(()) => return Ok(()),
-        };
-
-        let Some(data) = pixels
-            .as_ref()
-            .map(|p| p.as_slice_safe(no_gc).unwrap_or(&[]))
-        else {
-            self.webgl_error(InvalidValue);
-            return Ok(());
-        };
-        let block = match self.unpack_block(
-            data,
-            width,
-            height,
-            None,
-            bytes_per_pixel(format, data_type),
-        ) {
-            Ok(block) => block,
-            Err(()) => return Ok(()),
-        };
-        let buff = GenericSharedMemory::from_bytes(&block);
-
-        // From the WebGL spec:
-        //
-        //     "If pixels is non-null but its size is less than what
-        //      is required by the specified width, height, format,
-        //      type, and pixel storage parameters, generates an
-        //      INVALID_OPERATION error."
-        if buff.len() < expected_byte_length as usize {
-            return {
-                self.webgl_error(InvalidOperation);
-                Ok(())
-            };
-        }
-
-        let (alpha_treatment, y_axis_treatment) =
-            self.get_current_unpack_state(Alpha::NotPremultiplied);
-
-        self.tex_sub_image_2d(
-            texture,
+        self.tex_sub_image_2d_from_view(
             target,
             level,
             xoffset,
             yoffset,
+            width,
+            height,
             format,
             data_type,
-            unpacking_alignment,
-            TexPixels::from_array(
-                buff,
-                Size2D::new(width, height),
-                alpha_treatment,
-                y_axis_treatment,
-            ),
+            pixels.as_ref(),
+            pixels
+                .as_ref()
+                .map(|pixels| pixels.data(no_gc)),
         );
         Ok(())
     }

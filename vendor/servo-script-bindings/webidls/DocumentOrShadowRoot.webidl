@@ -27,3 +27,14 @@ partial interface mixin DocumentOrShadowRoot {
 partial interface mixin DocumentOrShadowRoot {
   [LegacyLenientSetter] readonly attribute Element? fullscreenElement;
 };
+
+// Cambio local de Oxido: https://w3c.github.io/pointerlock/#extensions-to-the-documentorshadowroot-mixin
+partial interface mixin DocumentOrShadowRoot {
+  readonly attribute Element? pointerLockElement;
+};
+
+// Cambio local de Oxido: https://drafts.csswg.org/web-animations-1/#extensions-to-the-documentorshadowroot-interface-mixin
+partial interface mixin DocumentOrShadowRoot {
+  [Pref="dom_web_animations_enabled"]
+  sequence<Animation> getAnimations();
+};

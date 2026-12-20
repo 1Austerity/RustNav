@@ -16,9 +16,13 @@ use style::values::computed::Overflow;
 use style_traits::CSSPixel;
 use webrender_api::units::{LayoutSize, LayoutVector2D};
 
+use style::values::computed::PositionProperty;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::{Document, Element};
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::window::scroll_snap::scroll_padding;
 
 pub(crate) struct ScrollingBox {
     target: ScrollingBoxSource,
@@ -48,19 +52,27 @@ pub(crate) enum ScrollRequirement {
 }
 
 impl ScrollRequirement {
-    fn compute_need_scroll(
+    /// Where to align the element, or `None` if it should not be scrolled.
+    ///
+    /// Cambio local de Oxido: un elemento que solo se ve en parte se acaba de mostrar por el lado
+    /// más cercano.
+    fn needed_position(
         &self,
+        position: ScrollLogicalPosition,
         element_start: f32,
         element_end: f32,
         container_size: f32,
-    ) -> bool {
+    ) -> Option<ScrollLogicalPosition> {
         match self {
-            ScrollRequirement::Always => true,
+            ScrollRequirement::Always => Some(position),
             ScrollRequirement::IfNotVisible => {
-                let scrollport_start = 0.;
-                let scrollport_end = container_size;
-
-                element_end <= scrollport_start || element_start >= scrollport_end
+                if element_end <= 0. || element_start >= container_size {
+                    Some(position)
+                } else if element_start < 0. || element_end > container_size {
+                    Some(ScrollLogicalPosition::Nearest)
+                } else {
+                    None
+                }
             },
         }
     }
@@ -210,6 +222,7 @@ impl ScrollingBox {
     pub(crate) fn determine_scroll_into_view_position(
         &self,
         cx: &mut JSContext,
+        element: &Element,
         block: ScrollAxisState,
         inline: ScrollAxisState,
         target_rect: Rect<Au, CSSPixel>,
@@ -251,22 +264,41 @@ impl ScrollingBox {
                 (block, block_flipped, inline, inline_flipped)
             };
 
+        // Cambio local de Oxido: lo que tapa una cabecera fija se descuenta con `scroll-padding`.
         let size = self.size(cx);
+        let styled = match self.target() {
+            ScrollingBoxSource::Element(element) => Some(element.clone()),
+            ScrollingBoxSource::Viewport(document) => document.GetDocumentElement(),
+        };
+        // Salvo que el elemento vaya en esa misma cabecera.
+        let is_sticky = element
+            .upcast::<Node>()
+            .inclusive_ancestors(ShadowIncluding::Yes)
+            .take_while(|ancestor| **ancestor != *self.node())
+            .filter_map(DomRoot::downcast::<Element>)
+            .filter_map(|ancestor| ancestor.style_without_reflow())
+            .any(|style| style.get_box().position == PositionProperty::Sticky);
+        let [top, right, bottom, left] = styled
+            .filter(|_| !is_sticky)
+            .and_then(|element| element.style(cx))
+            .map_or([0.; 4], |style| {
+                scroll_padding(&style, size.width, size.height)
+            });
         let current_scroll_position = self.scroll_position(cx);
         Vector2D::new(
             Self::calculate_scroll_position_one_axis(
                 x_scroll_axis_state,
-                adjusted_element_top_left.x,
-                adjusted_element_bottom_right.x,
-                size.width,
+                adjusted_element_top_left.x - left,
+                adjusted_element_bottom_right.x - left,
+                size.width - left - right,
                 current_scroll_position.x,
                 x_flipped,
             ),
             Self::calculate_scroll_position_one_axis(
                 y_scroll_axis_state,
-                adjusted_element_top_left.y,
-                adjusted_element_bottom_right.y,
-                size.height,
+                adjusted_element_top_left.y - top,
+                adjusted_element_bottom_right.y - top,
+                size.height - top - bottom,
                 current_scroll_position.y,
                 y_flipped,
             ),
@@ -282,16 +314,18 @@ impl ScrollingBox {
         current_scroll_offset: f32,
         flipped: bool,
     ) -> f32 {
-        if !state
-            .requirement
-            .compute_need_scroll(element_start, element_end, container_size)
-        {
+        let Some(position) = state.requirement.needed_position(
+            state.position,
+            element_start,
+            element_end,
+            container_size,
+        ) else {
             return current_scroll_offset;
-        }
+        };
 
         let element_size = element_end - element_start;
         current_scroll_offset +
-            match (state.position, flipped) {
+            match (position, flipped) {
                 // Step 1 & 5: If inline is "start", then align element start edge with scrolling box start edge.
                 (ScrollLogicalPosition::Start, false) | (ScrollLogicalPosition::End, true) => {
                     element_start

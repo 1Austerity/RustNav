@@ -17,12 +17,12 @@ use style::dom::OpaqueNode;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::document::document::{Document, LocalDescendantNavigablesIterator};
+use crate::dom::document::fullscreen_frames;
 use crate::dom::element::element::Element;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::event::eventtarget::EventTarget;
@@ -140,6 +140,7 @@ impl DocumentOverlayHandler {
         element.set_fullscreen_state(no_gc, false);
         if let Some(iframe) = element.downcast::<HTMLIFrameElement>() {
             iframe.set_iframe_fullscreen_flag(false);
+            fullscreen_frames::exit_contents(iframe);
         }
         // FIXME: Unset element’s keyboard lock flag.
         self.remove_an_element_from_the_top_layer_immediately(element, no_gc);
@@ -322,6 +323,13 @@ impl DocumentOverlayHandler {
         // Step 4. Let docs be the result of collecting documents to unfullscreen given doc.
         let docs = self.collect_documents_to_unfullscreen();
 
+        // Cambio local de Oxido: la lista se corta en las páginas de otro sitio, que se avisan aparte.
+        if let Some(last) = docs.last() &&
+            last.overlay_handler().is_simple_fullscreen_document()
+        {
+            fullscreen_frames::exit_container(last);
+        }
+
         // Step 5. Let topLevelDoc be doc’s node navigable’s top-level traversable’s active
         // document.
         // FIXME: Support cross-origin document
@@ -469,15 +477,10 @@ impl DocumentOverlayHandler {
         // 3. If the result of running is feature enabled in document for origin on feature,
         // document, and document's origin is "Enabled", then return true.
         //
-        // FIXME: Properly check if feature is enabled, for now we do a makeshift attribute check
-        // for iFrames and otherwise assume it always is.
         if self.document.window().is_top_level() {
             true
         } else {
-            self.document
-                .window()
-                .GetFrameElement()
-                .is_some_and(|el| el.has_attribute(&local_name!("allowfullscreen")))
+            fullscreen_frames::is_allowed(&self.document)
         }
 
         // FIXME: Return false.

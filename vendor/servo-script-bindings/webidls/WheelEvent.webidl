@@ -13,6 +13,10 @@ interface WheelEvent : MouseEvent {
     readonly    attribute double         deltaY;
     readonly    attribute double         deltaZ;
     readonly    attribute unsigned long  deltaMode;
+    // Cambio local de Oxido: no es estándar, pero lo tienen todos y muchos juegos lo usan.
+    readonly    attribute long           wheelDelta;
+    readonly    attribute long           wheelDeltaX;
+    readonly    attribute long           wheelDeltaY;
 };
 
 // https://w3c.github.io/pointerevents/#dom-wheeleventinit

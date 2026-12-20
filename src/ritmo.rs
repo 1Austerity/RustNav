@@ -1,6 +1,7 @@
 //! Marca el ritmo de las animaciones de las páginas. El temporizador de Servo va siempre
 //! al máximo, aunque nadie esté mirando, y cada fotograma rehace la página entera.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -23,11 +24,36 @@ pub fn separacion(con_foco: bool, sin_tocar: Duration, mirando: bool) -> Duratio
     }
 }
 
+/// El reloj de Windows avanza por defecto a saltos de 15 ms: un juego que se cita cada 16 ms
+/// acababa dibujando cada 28. Mientras se usa la ventana se pide de 1 ms, y se devuelve
+/// después, porque gasta batería.
+#[cfg(windows)]
+fn reloj_fino(activar: bool) {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(milisegundos: u32) -> u32;
+        fn timeEndPeriod(milisegundos: u32) -> u32;
+    }
+    // SAFETY: son llamadas sin punteros. Windows lleva la cuenta de las peticiones y
+    // `Ritmo` empareja cada activación con su desactivación.
+    unsafe {
+        if activar {
+            timeBeginPeriod(1);
+        } else {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn reloj_fino(_activar: bool) {}
+
 type Aviso = Box<dyn Fn() + Send + 'static>;
 
 pub struct Ritmo {
     avisos: Sender<Aviso>,
     micros: Arc<AtomicU64>,
+    fino: Cell<bool>,
 }
 
 impl Ritmo {
@@ -54,12 +80,25 @@ impl Ritmo {
                     }
                 }
             })?;
-        Ok(Self { avisos, micros })
+        reloj_fino(true);
+        Ok(Self { avisos, micros, fino: Cell::new(true) })
     }
 
     pub fn fijar(&self, separacion: Duration) {
         self.micros
             .store(separacion.as_micros() as u64, Ordering::Relaxed);
+        let fino = separacion <= FLUIDO;
+        if self.fino.replace(fino) != fino {
+            reloj_fino(fino);
+        }
+    }
+}
+
+impl Drop for Ritmo {
+    fn drop(&mut self) {
+        if self.fino.get() {
+            reloj_fino(false);
+        }
     }
 }
 

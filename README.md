@@ -55,21 +55,40 @@ Tus datos se guardan en `%APPDATA%\RustNav`. Si existe la carpeta del nombre ant
 
 Necesita Rust, Visual Studio Build Tools (C++), LLVM y Python 3. Copia `.cargo\config.ejemplo.toml` como `.cargo\config.toml` y pon las rutas de tu equipo.
 
+## Pruebas
+
+```powershell
+cargo test --release --features pruebas
+```
+
+- `tests\fallos.rs` abre el navegador de verdad y provoca fallos en sus páginas: las demás pestañas tienen que seguir vivas.
+- `tests\memoria_compartida.rs` pasa memoria compartida de WebAssembly, la de los juegos con hilos, a WebGL, `TextDecoder`, `fetch` y demás: tiene que funcionar o dar un `TypeError`, según diga la norma.
+- `tests\directo.rs` comprueba los vídeos en directo, que duran «infinito»; `tests\descargas_cortadas.rs`, que un archivo que llega a medias dé error y no se guarde en la caché, y `tests\indices.rs`, los índices únicos de las bases de datos.
+- `tests\imagenes.rs` comprueba que las imágenes y los marcos con `loading=lazy` esperan a estar cerca de la pantalla y siempre acaban cargando, también dentro de otra web; `tests\portapapeles.rs`, que las webs solo puedan copiar tras una pulsación y nunca leer lo copiado.
+- `tests\pantalla.rs` pregunta a Windows si la pantalla se queda encendida con un vídeo en marcha o con `navigator.wakeLock`, y si deja de estarlo en pausa, al terminar, al cambiar de pestaña o al quitar el marco. Mientras dura, ningún otro programa puede estar reproduciendo un vídeo.
+- `tests\encaje.rs` comprueba que los carruseles y las páginas con `scroll-snap` acaban encajados al moverlos con código o con la rueda del ratón, que siguen encajados al cambiar de medidas, y que `scroll-padding` y `scroll-margin` dejan el sitio que piden.
+- `tests\lienzo.rs` comprueba en el lienzo 2D los filtros, los patrones, los degradados, los trazos, la lectura de píxeles y el texto, también el árabe y el hebreo.
+- `tests\tareas.rs` comprueba las tareas con prioridad (`scheduler.postTask` y `scheduler.yield`): el orden, las esperas, las cancelaciones y lo que se hereda, en la página, entre marcos y en segundo plano.
+- `tests\animaciones.rs` comprueba las transiciones y animaciones CSS manejadas desde la página (`getAnimations()`: pararlas, moverlas, terminarlas, cancelarlas), sus avisos y las variables CSS animadas.
+- `pruebas\wpt` pasa en RustNav pruebas oficiales de [Web Platform Tests](https://web-platform-tests.org) y compara dos versiones.
+- `pruebas\minimos` tiene casos cortos de compatibilidad, uno por función.
+
 ## Cambios en librerías ajenas
 
 En `vendor\` hay dieciocho librerías con cambios. En el código están señalados como «Cambio local de Oxido», el nombre anterior del navegador:
 
 - `mozangle`: presenta la imagen con el modo «flip» de DirectX. Sin él, la ventana sale en blanco en algunos equipos.
-- `servo-script` y `servo-script-bindings`: añaden lo que usan las webs y faltaba: vídeo por fragmentos (`MediaSource`), animaciones desde JavaScript, `requestIdleCallback`, `document.all`, desplazamiento suave, cuadros de diálogo, marcos con nombre entre webs distintas, tiempos de carga, captura del ratón, mandos y pantalla completa desde marcos de otra web (`dom/document/fullscreen_frames.rs`). Corrigen listas desplegables, campos de formulario y WebGL, y preparan los SVG con los estilos de la página (`dom/svg/serializador.rs`).
+- `servo-wakelock`: en Windows mantiene de verdad la pantalla encendida; el original no hacía nada. La piden los vídeos que se están viendo (no la música ni los adornos mudos) y `navigator.wakeLock`, y se suelta al ocultar, cerrar o fallar la página.
+- `servo-script` y `servo-script-bindings`: añaden lo que usan las webs y faltaba: vídeo por fragmentos (`MediaSource`), animaciones desde JavaScript (también las de CSS, con `getAnimations()`), `requestIdleCallback`, tareas con prioridad (`scheduler`), `document.all`, desplazamiento suave y encajado (`scroll-snap`), cuadros de diálogo, marcos con nombre entre webs distintas, tiempos de carga, captura del ratón, mandos y pantalla completa desde marcos de otra web (`dom/document/fullscreen_frames.rs`), imágenes y marcos que esperan a estar cerca de la pantalla (`loading=lazy`), aviso a la página cuando deja de verse (`visibilitychange`) y el portapapeles, solo para copiar y tras una pulsación. Corrigen listas desplegables, campos de formulario y WebGL, y preparan los SVG con los estilos de la página (`dom/svg/serializador.rs`). La memoria compartida de WebAssembly ya no tumba la página: se copia solo el trozo que hace falta (`buffer_source.rs`).
 - `servo-constellation`: al pedir otra dirección, cancela la que aún está cargando. Si una página se cae, se recarga sola y no arrastra a las demás.
 - `servo-layout` y `servo-layout-api`: estilo dentro de `<svg>`, máscaras y recortes, columnas, listas y contadores, puntos suspensivos, `contain`, `:has()`, medidas de flex, tablas y campos de texto. Un fallo al maquetar ya no deja la página en blanco.
-- `stylo` y `stylo_atoms`: reglas `@container`, `@counter-style` y otras propiedades de CSS.
+- `stylo` y `stylo_atoms`: reglas `@container`, `@counter-style`, `scroll-snap`, `scroll-padding`, `scroll-margin` y otras propiedades de CSS, y el control de las animaciones CSS desde la página.
 - `servo-fonts`: parte las palabras largas y reconoce los nombres y las medidas de las fuentes de Windows.
-- `servo-canvas` y `servo-canvas-traits`: sombras, degradados cónicos, patrones, imágenes suavizadas y grosor de las letras en los lienzos 2D.
+- `servo-canvas` y `servo-canvas-traits`: sombras, filtros (`filter`), degradados cónicos, patrones, imágenes suavizadas y grosor de las letras en los lienzos 2D.
 - `servo-webgl`: texturas 3D y otras funciones de WebGL 2.
 - `servo-media-audio`: compresor de sonido, y un bloque en silencio ya no tumba el audio.
-- `servo-net` y `servo-net-traits`: dibujan los SVG sin parpadeo, también los animados, y respetan sus proporciones. Un archivo que se pide dos veces mientras baja ya no llega vacío la segunda (`http_loader.rs`).
-- `servo-storage` y `servo-storage-traits`: índices en las bases de datos de las páginas. Cancelar una a medio crear ya no la bloquea.
+- `servo-net` y `servo-net-traits`: dibujan los SVG sin parpadeo, también los animados, y respetan sus proporciones. Un archivo que se pide dos veces mientras baja ya no llega vacío la segunda, y uno que se corta a medias es un error de red y no se queda en la caché (`http_loader.rs`).
+- `servo-storage` y `servo-storage-traits`: índices en las bases de datos de las páginas. Cancelar una a medio crear ya no la bloquea, y un índice único se comprueba al crearlo.
 - `servo-default-resources`: páginas de error en español.
 
 Al actualizar Servo hay que volver a aplicarlos o quitarlos de `[patch.crates-io]` en `Cargo.toml`.
@@ -82,7 +101,7 @@ El navegador se identifica ante las webs como Firefox. Con el nombre propio o el
 
 - No reproduce contenido con protección DRM: Netflix, Spotify y algunos vídeos de Vimeo.
 - No tiene extensiones, impresión, gestor de contraseñas ni geolocalización.
-- Algunas webs complejas se ven o funcionan peor que en Chrome o Firefox, o gastan más procesador. Del motor faltan, entre otras cosas, `subgrid`, el texto vertical, `scroll-snap`, la división de palabras con guion, el estilo de las barras de desplazamiento y WebGL en segundo plano.
+- Algunas webs complejas se ven o funcionan peor que en Chrome o Firefox, o gastan más procesador. Del motor faltan, entre otras cosas, `subgrid`, el texto vertical, la división de palabras con guion, el estilo de las barras de desplazamiento y WebGL en segundo plano.
 - Hay juegos que aún no funcionan o no se han probado. Los más pesados pueden ocupar varios GB de memoria.
 - Algunas webs piden demostrar que no eres un robot más a menudo que con un navegador conocido.
 - En Windows, Servo no aísla las páginas en una caja de arena. Para banca y cuentas delicadas usa un navegador que lo haga.

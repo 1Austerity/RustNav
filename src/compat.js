@@ -180,7 +180,6 @@
   add(proto('Document'), {
     get pictureInPictureEnabled() { return false; },
     get pictureInPictureElement() { return null; },
-    get pointerLockElement() { return null; },
     get webkitHidden() { return this.hidden; },
     get webkitVisibilityState() { return this.visibilityState; },
     get prerendering() { return false; },
@@ -204,25 +203,10 @@
   });
 
   // ---------------------------------------------------------------- eventos
-  add(proto('WheelEvent'), {
-    get wheelDeltaX() { return -Math.round(this.deltaX * (this.deltaMode ? 40 : 1.2)); },
-    get wheelDeltaY() { return -Math.round(this.deltaY * (this.deltaMode ? 40 : 1.2)); },
-    get wheelDelta() { return this.wheelDeltaY || this.wheelDeltaX; },
-  });
-  if (proto('MouseEvent') && !('movementX' in MouseEvent.prototype)) {
-    // Lo que se ha movido el ratón desde el evento anterior.
-    const moved = new WeakMap();
-    let last = null;
-    const track = (e) => {
-      if (!e.isTrusted) return;
-      moved.set(e, last ? [e.screenX - last[0], e.screenY - last[1]] : [0, 0]);
-      if (e.type === 'mousemove') last = [e.screenX, e.screenY];
-    };
-    W.addEventListener('pointermove', track, { capture: true, passive: true });
-    W.addEventListener('mousemove', track, { capture: true, passive: true });
+  if (proto('MouseEvent')) {
     add(MouseEvent.prototype, {
-      get movementX() { return (moved.get(this) || [0, 0])[0]; },
-      get movementY() { return (moved.get(this) || [0, 0])[1]; },
+      get webkitMovementX() { return this.movementX; },
+      get webkitMovementY() { return this.movementY; },
       get layerX() { return this.offsetX; },
       get layerY() { return this.offsetY; },
       get fromElement() { return this.type === 'mouseover' || this.type === 'mouseenter' ? this.relatedTarget : this.target; },
@@ -275,25 +259,6 @@
     webkitCancelAnimationFrame: (id) => W.cancelAnimationFrame(id),
     WebKitMutationObserver: W.MutationObserver,
   });
-  const controllers = proto('TaskSignal');
-  if (!controllers && !('scheduler' in W)) {
-    const wait = (delay) => new Promise((done) => setTimeout(done, delay));
-    const scheduler = {
-      postTask(callback, { delay = 0, signal } = {}) {
-        return new Promise((resolve, reject) => {
-          if (signal && signal.aborted) return reject(signal.reason);
-          const id = setTimeout(() => {
-            try { resolve(callback()); } catch (error) { reject(error); }
-          }, delay);
-          if (signal) signal.addEventListener('abort', () => { clearTimeout(id); reject(signal.reason); }, { once: true });
-          return undefined;
-        });
-      },
-      yield: () => wait(0),
-    };
-    add(W, { scheduler });
-  }
-
   // Turnos con nombre. Se reparten dentro de cada documento, no entre pestañas.
   if (W.isSecureContext && !('locks' in navigator)) {
     const held = [];
@@ -448,6 +413,112 @@
     get sinkId() { return ''; },
     get mediaKeys() { return null; },
   });
+
+  // Sonido que genera la propia página, trozo a trozo: emuladores y juegos antiguos. Cada trozo se
+  // pide un poco antes de que haga falta y se encadena con el anterior sin dejar hueco.
+  if (proto('BaseAudioContext') && !('createScriptProcessor' in BaseAudioContext.prototype)) {
+    class AudioProcessingEvent extends Event {
+      #init;
+      constructor(type, init) { super(type, init); this.#init = init; }
+      get playbackTime() { return this.#init.playbackTime; }
+      get inputBuffer() { return this.#init.inputBuffer; }
+      get outputBuffer() { return this.#init.outputBuffer; }
+    }
+    const processors = new WeakSet();
+    class ScriptProcessorNode extends AudioNode {
+      static [Symbol.hasInstance](value) { return processors.has(value); }
+    }
+    expose('AudioProcessingEvent', AudioProcessingEvent);
+    expose('ScriptProcessorNode', ScriptProcessorNode);
+    const { connect, disconnect } = AudioNode.prototype;
+    add(BaseAudioContext.prototype, {
+      createScriptProcessor(bufferSize = 0, inputs = 2, outputs = 2) {
+        const size = bufferSize || 2048;
+        if (![256, 512, 1024, 2048, 4096, 8192, 16384].includes(size) || (!inputs && !outputs)) {
+          throw new DOMException('Invalid buffer size or channel count', 'IndexSizeError');
+        }
+        const context = this;
+        const rate = context.sampleRate;
+        // Lo que se conecta a este nodo entra por `input`; lo que genera la página sale por `output`.
+        const input = context.createGain();
+        const output = context.createGain();
+        let analysers = null;
+        const listen = () => {
+          const splitter = context.createChannelSplitter(inputs);
+          const silence = context.createGain();
+          silence.gain.value = 0;
+          connect.call(input, splitter);
+          analysers = Array.from({ length: inputs }, (_, channel) => {
+            const analyser = context.createAnalyser();
+            analyser.fftSize = size;
+            splitter.connect(analyser, channel);
+            analyser.connect(silence);
+            return analyser;
+          });
+          silence.connect(output);
+        };
+        let handler = null;
+        let frame = 0;
+        let timer = 0;
+        const fill = () => {
+          const inputBuffer = context.createBuffer(inputs || 1, size, rate);
+          if (analysers) analysers.forEach((a, i) => a.getFloatTimeDomainData(inputBuffer.getChannelData(i)));
+          const outputBuffer = context.createBuffer(outputs || 1, size, rate);
+          const playbackTime = frame / rate;
+          input.dispatchEvent(new AudioProcessingEvent('audioprocess', { playbackTime, inputBuffer, outputBuffer }));
+          if (outputs) {
+            const source = context.createBufferSource();
+            source.buffer = outputBuffer;
+            source.connect(output);
+            source.start(playbackTime);
+          }
+          frame += size;
+        };
+        const ahead = Math.max(2 * size, Math.round(rate * 0.07));
+        const step = () => {
+          if (context.state === 'closed') { stop(); return; }
+          if (context.state !== 'running') return;
+          const now = Math.ceil(context.currentTime * rate);
+          // Se quedó atrás (pestaña dormida, página atascada): se sigue desde ahora.
+          if (frame < now) frame = now + Math.round(rate * 0.01);
+          for (let i = 0; i < 8 && frame < now + ahead; i++) fill();
+        };
+        const start = () => {
+          if (!timer && !(W.OfflineAudioContext && context instanceof OfflineAudioContext)) {
+            timer = setInterval(step, Math.max(5, Math.min(20, size / rate * 500)));
+          }
+        };
+        const stop = () => { clearInterval(timer); timer = 0; };
+        Object.defineProperties(input, {
+          bufferSize: { value: size, enumerable: true },
+          onaudioprocess: {
+            get: () => handler,
+            set(value) {
+              if (handler) input.removeEventListener('audioprocess', handler);
+              handler = typeof value === 'function' ? value : null;
+              if (handler) input.addEventListener('audioprocess', handler);
+            },
+            enumerable: true,
+          },
+          connect: {
+            value(...target) {
+              if (inputs && !analysers) listen();
+              start();
+              return connect.apply(output, target);
+            },
+          },
+          disconnect: {
+            value(...target) {
+              if (!target.length) stop();
+              return disconnect.apply(output, target);
+            },
+          },
+        });
+        processors.add(input);
+        return input;
+      },
+    });
+  }
 
   // ---------------------------------------------------------------- lienzo
   for (const name of ['CanvasRenderingContext2D', 'OffscreenCanvasRenderingContext2D']) {

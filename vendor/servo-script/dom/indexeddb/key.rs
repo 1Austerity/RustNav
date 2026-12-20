@@ -10,19 +10,21 @@ use js::context::JSContext;
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::jsapi::{
     ClippedTime, IsArrayBufferObject, IsDetachedArrayBufferObject, JS_GetArrayBufferViewBuffer,
-    JS_GetStringLength, JS_IsArrayBufferViewObject, JSPROP_ENUMERATE, NewArrayObject1, PropertyKey,
+    JS_GetStringLength, JSPROP_ENUMERATE, NewArrayObject1, PropertyKey,
 };
 use js::jsval::{DoubleValue, ObjectValue, UndefinedValue};
 use js::rust::wrappers2::{
-    GetArrayLength, IsArrayObject, JS_DefinePropertyById2, JS_HasOwnPropertyById, JS_IndexToId,
+    GetArrayLength, IsArrayObject, JS_ClearPendingException, JS_DefinePropertyById2, JS_HasOwnPropertyById, JS_IndexToId,
     JS_IsIdentifier, JS_StringToId, NewDateObject, ObjectIsDate, SameValue,
 };
 use js::rust::{HandleId, HandleObject, HandleValue, MutableHandleId, MutableHandleValue};
-use js::typedarray::{ArrayBuffer, ArrayBufferU8, ArrayBufferView};
+use js::typedarray::ArrayBufferU8;
 use script_bindings::js::{JS_GetPropertyById, JS_NewObject};
 use storage_traits::indexeddb::{BackendError, IndexedDBKeyRange, IndexedDBKeyType};
 
-use crate::dom::bindings::buffer_source::create_buffer_source;
+use crate::dom::bindings::buffer_source::{
+    MaybeSharedArrayBuffer, MaybeSharedArrayBufferView, create_buffer_source,
+};
 use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
 use crate::dom::bindings::codegen::Bindings::FileBinding::FileMethods;
 use crate::dom::bindings::codegen::UnionTypes::StringOrStringSequence as StrOrStringSequence;
@@ -282,11 +284,13 @@ pub fn convert_value_to_key(
             }
 
             // If input is a buffer source type:
-            if IsArrayBufferObject(*object) || JS_IsArrayBufferViewObject(*object) {
-                let is_detached = if IsArrayBufferObject(*object) {
-                    IsDetachedArrayBufferObject(*object)
+            // Cambio local de Oxido: también si es memoria compartida.
+            let buffer = MaybeSharedArrayBuffer::from(*object).ok();
+            let view = MaybeSharedArrayBufferView::from(*object).ok();
+            if buffer.is_some() || view.is_some() {
+                let is_detached = if buffer.is_some() {
+                    IsArrayBufferObject(*object) && IsDetachedArrayBufferObject(*object)
                 } else {
-                    // Shared ArrayBuffers are not supported here, so this stays false.
                     let mut is_shared = false;
                     rooted!(
                         in (cx.raw_cx()) let view_buffer =
@@ -304,15 +308,11 @@ pub fn convert_value_to_key(
                 }
                 // 3.2. Let bytes be the result of getting a copy of the bytes held
                 // by the buffer source input.
-                let bytes = if IsArrayBufferObject(*object) {
-                    let array_buffer = ArrayBuffer::from(*object).map_err(|()| Error::JSFailed)?;
-                    array_buffer.to_vec()
-                } else {
-                    let array_buffer_view =
-                        ArrayBufferView::from(*object).map_err(|()| Error::JSFailed)?;
-                    array_buffer_view.to_vec()
-                }
-                .expect("Already checked for detached buffers");
+                let bytes = match (buffer, view) {
+                    (Some(buffer), _) => buffer.first(usize::MAX),
+                    (None, Some(view)) => view.first(usize::MAX),
+                    (None, None) => unreachable!(),
+                };
                 // 3.3. Return a new key with type binary and value bytes.
                 return Ok(ConversionResult::Valid(IndexedDBKeyType::Binary(bytes)));
             }
@@ -423,6 +423,7 @@ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
             quota: None,
             requested: None,
         },
+        BackendError::Constraint => Error::Constraint(None),
         BackendError::DbErr(details) => {
             Error::Operation(Some(format!("IndexedDB open failed: {details}")))
         },
@@ -820,6 +821,79 @@ pub(crate) fn inject_key_into_value(
     // The JS_DefineProperty success check above enforces this assertion.
     // "NOTE: Assertions can be made in the above steps because this algorithm is only applied to values that are the output of StructuredDeserialize, and the steps to check that a key could be injected into a value have been run."
     Ok(true)
+}
+
+/// Cambio local de Oxido: las claves con las que un índice encuentra un valor. Si no se le puede sacar
+/// ninguna, el índice simplemente no lo incluye.
+///
+/// <https://www.w3.org/TR/IndexedDB-3/#store-a-record-into-an-object-store>
+#[expect(unsafe_code)]
+pub(crate) fn index_keys(
+    cx: &mut JSContext,
+    value: HandleValue,
+    key_path: &KeyPath,
+    multi_entry: bool,
+) -> Vec<IndexedDBKeyType> {
+    index_keys_or_error(cx, value, key_path, multi_entry).unwrap_or_else(|_| {
+        unsafe { JS_ClearPendingException(cx) };
+        vec![]
+    })
+}
+
+#[expect(unsafe_code)]
+fn index_keys_or_error(
+    cx: &mut JSContext,
+    value: HandleValue,
+    key_path: &KeyPath,
+    multi_entry: bool,
+) -> Result<Vec<IndexedDBKeyType>, Error> {
+    rooted!(&in(cx) let mut found = UndefinedValue());
+    if let EvaluationResult::Failure =
+        evaluate_key_path_on_value(cx, value, key_path, found.handle_mut())?
+    {
+        return Ok(vec![]);
+    }
+
+    let mut is_array = false;
+    if multi_entry &&
+        found.is_object() &&
+        !unsafe { IsArrayObject(cx, found.handle(), &mut is_array) }
+    {
+        return Err(Error::JSFailed);
+    }
+    if !is_array {
+        return Ok(match convert_value_to_key(cx, found.handle(), None)? {
+            ConversionResult::Valid(key) => vec![key],
+            ConversionResult::Invalid => vec![],
+        });
+    }
+
+    // <https://www.w3.org/TR/IndexedDB-3/#convert-a-value-to-a-multientry-key>
+    rooted!(&in(cx) let array = found.to_object());
+    let mut length = 0;
+    if !unsafe { GetArrayLength(cx, array.handle(), &mut length) } {
+        return Err(Error::JSFailed);
+    }
+    let mut keys = vec![];
+    for position in 0..length {
+        rooted!(&in(cx) let mut id: PropertyKey);
+        rooted!(&in(cx) let mut entry = UndefinedValue());
+        if !unsafe { JS_IndexToId(cx, position, id.handle_mut()) } ||
+            !JS_GetPropertyById(cx, array.handle(), id.handle(), entry.handle_mut())
+        {
+            return Err(Error::JSFailed);
+        }
+        match convert_value_to_key(cx, entry.handle(), None) {
+            Ok(ConversionResult::Valid(key)) => {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            },
+            Ok(ConversionResult::Invalid) => {},
+            Err(_) => unsafe { JS_ClearPendingException(cx) },
+        }
+    }
+    Ok(keys)
 }
 
 /// <https://www.w3.org/TR/IndexedDB-3/#extract-a-key-from-a-value-using-a-key-path>

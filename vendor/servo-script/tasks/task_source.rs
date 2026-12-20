@@ -39,6 +39,8 @@ pub(crate) enum TaskSourceName {
     Networking,
     PerformanceTimeline,
     PortMessage,
+    /// Cambio local de Oxido: <https://wicg.github.io/scheduling-apis/#posted-task-task-source>
+    PostedTask,
     UserInteraction,
     RemoteEvent,
     /// <https://html.spec.whatwg.org/multipage/#rendering-task-source>
@@ -79,6 +81,7 @@ impl From<TaskSourceName> for ScriptThreadEventCategory {
                 ScriptThreadEventCategory::PerformanceTimelineTask
             },
             TaskSourceName::PortMessage => ScriptThreadEventCategory::PortMessage,
+            TaskSourceName::PostedTask => ScriptThreadEventCategory::ScriptEvent,
             TaskSourceName::UserInteraction => ScriptThreadEventCategory::InputEvent,
             TaskSourceName::RemoteEvent => ScriptThreadEventCategory::NetworkEvent,
             TaskSourceName::Rendering => ScriptThreadEventCategory::Rendering,

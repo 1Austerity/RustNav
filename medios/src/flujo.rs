@@ -329,6 +329,15 @@ impl Datos {
         inicio
     }
 
+    /// El archivo completo, si ya ha llegado todo.
+    pub fn entero(&self) -> Option<Vec<u8>> {
+        let estado = self.bloquear();
+        let total = estado.total.filter(|total| estado.hasta(0) >= *total)?;
+        let mut datos = vec![0; total as usize];
+        estado.copiar(0, &mut datos);
+        Some(datos)
+    }
+
     /// Parte del archivo descargada, como fracciones de 0 a 1.
     pub fn descargado(&self) -> Vec<(f64, f64)> {
         let estado = self.bloquear();

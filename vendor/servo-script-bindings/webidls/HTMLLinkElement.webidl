@@ -23,7 +23,8 @@ interface HTMLLinkElement : HTMLElement {
            attribute DOMString hreflang;
   [CEReactions]
            attribute DOMString type;
-  // [SameObject, PutForwards=value] readonly attribute DOMTokenList sizes;
+  // Cambio local de Oxido.
+  [SameObject, PutForwards=value] readonly attribute DOMTokenList sizes;
   [CEReactions] attribute USVString imageSrcset;
   [CEReactions] attribute DOMString imageSizes;
   [CEReactions]

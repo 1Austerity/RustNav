@@ -347,6 +347,8 @@ impl PlatformFontMethods for PlatformFont {
             Point2D::new(left_side_bearing, y_offset),
             Size2D::new(width, height),
         )
+        // Cambio local de Oxido: DirectWrite mide en unidades del archivo de letra, no en píxeles.
+        .scale(self.scaled_du_to_px, self.scaled_du_to_px)
     }
 
     fn variations(&self) -> &[FontVariation] {

@@ -30,6 +30,7 @@ use servo_url::ServoUrl;
 use servo_url::origin::MutableOrigin;
 use style::Atom;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_unsigned_integer};
+use webrender_api::units::DeviceIntSize;
 
 use crate::dom::activation::Activatable;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
@@ -133,6 +134,11 @@ pub(crate) struct HTMLImageElement {
     line_number: u64,
     image_request: Cell<ImageRequestPhase>,
     generation: Cell<u32>,
+    /// Cambio local de Oxido: con `loading=lazy`, lo que se descargará cuando la imagen se acerque
+    /// a la pantalla.
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+    #[no_trace]
+    lazy_load_url: DomRefCell<Option<ServoUrl>>,
 }
 
 impl HTMLImageElement {
@@ -163,11 +169,25 @@ impl HTMLImageElement {
 
     /// Gets the copy of the raster image data.
     pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
-        let Some(raster_image) = self.image_data()?.as_raster_image() else {
-            warn!("Vector image is not supported as raster image source");
-            return None;
+        self.get_scaled_image_data(1)
+    }
+
+    /// Cambio local de Oxido: los píxeles de la imagen. Un dibujo vectorial se pinta `scale` veces
+    /// más grande que su tamaño natural; las demás imágenes no cambian de tamaño.
+    pub(crate) fn get_scaled_image_data(&self, scale: u32) -> Option<Snapshot> {
+        let vector_image = match self.image_data()? {
+            Image::Raster(image) => return Some(image.as_snapshot()),
+            Image::Vector(image) => image,
         };
-        Some(raster_image.as_snapshot())
+        let size = DeviceIntSize::new(
+            vector_image.metadata.width.checked_mul(scale)?.to_i32()?,
+            vector_image.metadata.height.checked_mul(scale)?.to_i32()?,
+        );
+        let image = self
+            .owner_window()
+            .image_cache()
+            .vector_image_pixels(vector_image.id, size)?;
+        Some(image.as_snapshot())
     }
 }
 
@@ -572,7 +592,45 @@ impl HTMLImageElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#abort-the-image-request>
+    /// <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
+    fn will_lazy_load(&self) -> bool {
+        self.owner_document().scripting_enabled() && self.Loading() == "lazy"
+    }
+
+    /// Step 25 of <https://html.spec.whatwg.org/multipage/#update-the-image-data>.
+    fn wait_to_lazy_load(&self, cx: &mut JSContext, image_url: &ServoUrl) {
+        // > ... and is lazily loaded, it does not delay the load event.
+        LoadBlocker::terminate(cx, &self.current_request.borrow().blocker);
+        if let Some(pending_request) = &*self.pending_request.borrow() {
+            LoadBlocker::terminate(cx, &pending_request.blocker);
+        }
+        *self.lazy_load_url.safe_borrow_mut(cx.no_gc()) = Some(image_url.clone());
+        // Una imagen suelta no se puede ver; se observa al entrar en el documento.
+        if self.upcast::<Node>().is_connected() {
+            self.observe_lazy_load(cx);
+        }
+    }
+
+    fn observe_lazy_load(&self, cx: &mut JSContext) {
+        self.owner_document()
+            .start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
+    }
+
+    fn take_lazy_load_url(&self, no_gc: &NoGC) -> Option<ServoUrl> {
+        let url = self.lazy_load_url.safe_borrow_mut(no_gc).take()?;
+        self.owner_document()
+            .stop_intersection_observing_a_lazy_loading_element(no_gc, self.upcast());
+        Some(url)
+    }
+
+    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
+        if let Some(url) = self.take_lazy_load_url(cx.no_gc()) {
+            self.fetch_image(cx, &url);
+        }
+    }
+
     fn abort_request(&self, cx: &mut JSContext, state: State, request: ImageRequestPhase) {
+        self.take_lazy_load_url(cx.no_gc());
         match request {
             ImageRequestPhase::Current => {
                 LoadBlocker::terminate(cx, &self.current_request.borrow().blocker);
@@ -750,6 +808,11 @@ impl HTMLImageElement {
             },
         }
 
+        if self.will_lazy_load() {
+            self.wait_to_lazy_load(cx, image_url);
+            return;
+        }
+        self.take_lazy_load_url(cx.no_gc());
         self.fetch_image(cx, image_url);
     }
 
@@ -1006,6 +1069,13 @@ impl HTMLImageElement {
         // active, it has image data whose resource type is multipart/x-mixed-replace, or its
         // pending request is not null, then return.
         if !document.is_fully_active() || !self.uses_srcset_or_picture() || has_pending_request {
+            return;
+        }
+
+        // Cambio local de Oxido: todavía no se ha pedido ninguna; se vuelve a elegir y sigue a la
+        // espera.
+        if self.lazy_load_url.borrow().is_some() {
+            self.update_the_image_data(cx);
             return;
         }
 
@@ -1296,6 +1366,7 @@ impl HTMLImageElement {
             pending_request: DomRefCell::new(None),
             form_owner: Default::default(),
             generation: Default::default(),
+            lazy_load_url: Default::default(),
             source_set: DomRefCell::new(SourceSet::new()),
             dimension_attribute_source: Default::default(),
             last_selected_source: DomRefCell::new(None),
@@ -1795,6 +1866,18 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     // <https://html.spec.whatwg.org/multipage/#dom-img-referrerpolicy>
     make_setter!(SetReferrerPolicy, "referrerpolicy");
 
+    // <https://html.spec.whatwg.org/multipage/#attr-img-loading>
+    make_enumerated_getter!(
+        Loading,
+        "loading",
+        "lazy" | "eager",
+        missing => "eager",
+        invalid => "eager"
+    );
+
+    // <https://html.spec.whatwg.org/multipage/#attr-img-loading>
+    make_setter!(SetLoading, "loading");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-img-decode>
     fn Decode(&self, cx: &mut JSContext) -> RootedPromise {
         // Step 1. Let promise be a new promise.
@@ -1919,6 +2002,14 @@ impl VirtualMethods for HTMLImageElement {
                     self.update_the_image_data(cx);
                 }
             },
+            // <https://html.spec.whatwg.org/multipage/#attr-img-loading>
+            // > When the loading attribute's state is changed to the Eager state, the user agent
+            // > must run these steps ...
+            &local_name!("loading") => {
+                if mutation.is_removal() || !self.will_lazy_load() {
+                    self.resume_lazy_load(cx);
+                }
+            },
             _ => {},
         }
     }
@@ -1995,6 +2086,9 @@ impl VirtualMethods for HTMLImageElement {
         let document = self.owner_document();
         if context.tree_connected {
             document.register_responsive_image(self);
+            if self.lazy_load_url.borrow().is_some() {
+                self.observe_lazy_load(cx);
+            }
         }
 
         let parent = self.upcast::<Node>().GetParentNode().unwrap();
@@ -2011,6 +2105,9 @@ impl VirtualMethods for HTMLImageElement {
         self.super_type().unwrap().unbind_from_tree(cx, context);
         let document = self.owner_document();
         document.unregister_responsive_image(self);
+        if context.tree_connected && self.lazy_load_url.borrow().is_some() {
+            document.stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), self.upcast());
+        }
 
         // Step 1. If oldParent is a picture element, then, count this as a relevant mutation for
         // removedNode.

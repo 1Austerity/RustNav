@@ -1264,7 +1264,9 @@ impl XMLHttpRequest {
                 self.send_flag.set(false);
                 *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
                 self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
-                // XXXManishearth set response to NetworkError
+                // Cambio local de Oxido: la respuesta pasa a ser un error de red, sin cuerpo.
+                // <https://xhr.spec.whatwg.org/#request-error-steps>
+                self.response.safe_borrow_mut(cx.no_gc()).clear();
                 self.change_ready_state(cx, XMLHttpRequestState::Done);
                 return_if_fetch_was_terminated!();
 

@@ -93,6 +93,9 @@ impl AudioScheduledSourceNodeMethods<crate::DomTypeHolder> for AudioScheduledSou
                 AudioScheduledSourceNodeMessage::RegisterOnEndedCallback(callback),
             ));
 
+        // Cambio local de Oxido.
+        self.node().context().resume_if_waiting_for_user();
+
         self.has_start.set(true);
         self.node
             .message(AudioNodeMessage::AudioScheduledSourceNode(

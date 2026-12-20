@@ -412,7 +412,7 @@ impl Hilo {
         if self.abierto {
             return;
         }
-        let Some(datos) = self.interno.datos.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        let Some(mut datos) = self.interno.datos.lock().unwrap_or_else(PoisonError::into_inner).clone()
         else {
             return;
         };
@@ -420,8 +420,29 @@ impl Hilo {
         if inicio.len() < 12 {
             return;
         }
+        let mut extension = extension(&inicio);
+        if extension == Some("ogg") {
+            // Windows no abre archivos Ogg: se espera a tenerlo entero, que son sonidos
+            // cortos, y se le da como WebM.
+            let Some(entero) = datos.entero() else {
+                datos.con_partes(false);
+                datos.empezar();
+                return;
+            };
+            extension = None;
+            if let Some(webm) = crate::ogg::a_webm(&entero) {
+                let cambiado = Datos::nuevos(Box::new(|_| {}));
+                cambiado.tamano(webm.datos.len() as u64);
+                cambiado.llegar(webm.datos);
+                cambiado.terminar();
+                datos = cambiado.clone();
+                *self.interno.datos.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(cambiado);
+                extension = Some("webm");
+            }
+        }
         self.abierto = true;
-        let Some(extension) = extension(&inicio) else {
+        let Some(extension) = extension else {
             self.interno.oyente.fallo("formato no reconocido".into());
             return;
         };

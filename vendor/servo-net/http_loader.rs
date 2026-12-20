@@ -1615,6 +1615,7 @@ async fn http_network_or_cache_fetch(
     }
 
     // TODO(#33616) Step 8.22 If there’s a proxy-authentication entry, use it as appropriate.
+    let mut wait_for_stored_body = false;
     let should_wait = {
         // Enter critical section on cache entry.
         let mut cache_guard = block_for_cache_ready(
@@ -1683,6 +1684,10 @@ async fn http_network_or_cache_fetch(
                         return Response::network_error(NetworkError::CacheError);
                     },
                 }
+                // Cambio local de Oxido: lo guardado puede estar aún bajando (por ejemplo, si lo
+                // pidió el adelanto de scripts). Hay que esperarlo: por su canal solo llega el
+                // final, y seguir con él entregaba un cuerpo vacío.
+                wait_for_stored_body = true;
             }
 
             // Step 10.5 If response is null, then:
@@ -1698,7 +1703,7 @@ async fn http_network_or_cache_fetch(
                     cache_guard.insert(http_request, forward_response);
                 }
             }
-            false
+            wait_for_stored_body
         } else {
             true
         }
@@ -1709,7 +1714,18 @@ async fn http_network_or_cache_fetch(
         // we must wait for it to finish in case it is still receiving from the network.
         // Note: this means only the fetch from which the original network response originated
         // will be able to stream it; all others receive a cached response in one chunk.
-        wait_for_inflight_requests(done_chan, &mut response).await;
+        let completed = wait_for_inflight_requests(done_chan, &mut response).await;
+        if !completed {
+            // Cambio local de Oxido: quien lo estaba bajando lo ha dejado a medias. Se pide
+            // entero, sin las condiciones que harían responder «no ha cambiado».
+            if revalidating_flag {
+                let headers = &mut http_fetch_params.request.headers;
+                headers.remove(header::IF_MODIFIED_SINCE);
+                headers.remove(header::IF_NONE_MATCH);
+            }
+            response =
+                Some(http_network_fetch(http_fetch_params, include_credentials, done_chan, context).await);
+        }
     }
 
     let http_request = &mut http_fetch_params.request;
@@ -2006,7 +2022,13 @@ fn spawn_stale_while_revalidate(
 
 /// Wait for a cached response from channel.
 /// Happens when a fetch gets a cache hit, and the resource is pending completion from the network.
-async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut Option<Response>) {
+///
+/// Devuelve `false` si la descarga de la que dependía se canceló.
+async fn wait_for_inflight_requests(
+    done_chan: &mut DoneChannel,
+    response: &mut Option<Response>,
+) -> bool {
+    let mut completed = true;
     if let Some(ref mut ch) = *done_chan {
         // The cache constructed a response with a body of ResponseBody::Receiving.
         // We wait for the response in the cache to "finish",
@@ -2019,6 +2041,7 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                 Some(Data::Cancelled) => {
                     // The response was cancelled while the fetch was ongoing.
+                    completed = false;
                     break;
                 },
                 None => panic!("HTTP cache should always send Done or Cancelled"),
@@ -2027,6 +2050,7 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
     }
     // Set done_chan back to None, it's cache-related usefulness ends here.
     *done_chan = None;
+    completed
 }
 
 /// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check>
@@ -2414,12 +2438,16 @@ async fn http_network_fetch(
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
+    let aborted = response.aborted.clone();
+    let aborted2 = aborted.clone();
 
     spawn_task(
         response_stream
             .into_body()
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
+                    // Antes que el cuerpo, para que nadie tome de la caché uno vacío.
+                    aborted.store(true, Ordering::Release);
                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Cancelled);
                     return future::ready(Err(std::io::Error::new(
@@ -2470,12 +2498,18 @@ async fn http_network_fetch(
                 future::ready(Ok(()))
             })
             .map_err(move |error| {
+                // Cambio local de Oxido: un cuerpo a medias es un error de red, no una respuesta
+                // más corta, y no puede quedarse en la caché. Se marca antes de dar el cuerpo por
+                // terminado. <https://fetch.spec.whatwg.org/#http-network-fetch>
+                let cancelled = aborted2.swap(true, Ordering::AcqRel);
                 if let std::io::ErrorKind::InvalidData = error.kind() {
                     debug!("Content decompression error for {:?}", url2);
+                    *response_body2.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
-                    let mut body = response_body2.lock();
-
-                    *body = ResponseBody::Done(vec![]);
+                } else if !cancelled {
+                    debug!("Incomplete body for {:?}: {error}", url2);
+                    *response_body2.lock() = ResponseBody::Done(vec![]);
+                    let _ = done_sender3.send(Data::Error(NetworkError::IncompleteBody));
                 }
                 debug!("finished response for {:?}", url2);
                 let mut body = response_body2.lock();

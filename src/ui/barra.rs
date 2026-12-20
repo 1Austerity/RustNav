@@ -261,7 +261,7 @@ pub fn icono_de_pestana(ui: &Ui, p: &Paleta, pestana: &Pestana, zona: Rect) {
         Contenido::Descargas => Icono::Descarga,
         Contenido::Ajustes => Icono::Ajustes,
         Contenido::Codigo(_) => Icono::Codigo,
-        Contenido::Fallo(_) => Icono::Aviso,
+        Contenido::Fallo(_) | Contenido::SinCifrar(_) => Icono::Aviso,
         _ => Icono::Mundo,
     };
     iconos::pintar(ui.painter(), zona.center(), icono, 14.0, p.tenue);
@@ -520,7 +520,10 @@ fn navegacion(ui: &mut Ui, c: &mut Contexto, p: &Paleta, verticales: bool) {
     }
     let pestana = c.pestana();
     let (volver, avanzar) = (pestana.puede_volver(), pestana.puede_avanzar());
-    let recargable = matches!(pestana.contenido, Contenido::Web | Contenido::Fallo(_));
+    let recargable = matches!(
+        pestana.contenido,
+        Contenido::Web | Contenido::Fallo(_) | Contenido::SinCifrar(_)
+    );
     if iconos::boton(ui, p, Icono::Atras, "Atrás (Alt+←)", volver).clicked() {
         c.acciones.push(Accion::Atras);
     }

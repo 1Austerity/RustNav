@@ -186,6 +186,10 @@ impl Navigator {
         self.xr.get()
     }
 
+    pub(crate) fn maybe_wake_lock(&self) -> Option<DomRoot<WakeLock>> {
+        self.wake_lock.get()
+    }
+
     /// The `Geolocation` object, if `navigator.geolocation` was ever accessed.
     pub(crate) fn maybe_geolocation(&self) -> Option<DomRoot<Geolocation>> {
         self.geolocation.get()
@@ -194,6 +198,17 @@ impl Navigator {
     #[cfg(feature = "gamepad")]
     pub(crate) fn get_gamepad(&self, index: usize) -> Option<DomRoot<Gamepad>> {
         self.gamepads.borrow().get(index).and_then(|g| g.get())
+    }
+
+    /// Cambio local de Oxido: guarda el mando justo en ese sitio de la lista.
+    #[cfg(feature = "gamepad")]
+    pub(crate) fn insert_gamepad(&self, index: usize, gamepad: &Gamepad) {
+        if self.gamepads.borrow().len() <= index {
+            self.gamepads
+                .borrow_mut()
+                .resize_with(index + 1, Default::default);
+        }
+        self.set_gamepad(index, Some(gamepad));
     }
 
     #[cfg(feature = "gamepad")]

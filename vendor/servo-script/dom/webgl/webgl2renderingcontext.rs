@@ -14,7 +14,7 @@ use js::conversions::ToJSValConvertible;
 use js::jsapi::{JSObject, Type};
 use js::jsval::{BooleanValue, DoubleValue, Int32Value, NullValue, ObjectValue, UInt32Value};
 use js::rust::{CustomAutoRooterGuard, HandleObject, MutableHandleObject, MutableHandleValue};
-use js::typedarray::{ArrayBufferView, Float32, Int32, Uint32};
+use js::typedarray::{Float32, Int32, Uint32};
 use pixels::{Alpha, Snapshot};
 use script_bindings::interfaces::WebGL2RenderingContextHelpers;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -34,6 +34,7 @@ use crate::canvas_context::CanvasContext;
 #[cfg(feature = "webxr")]
 use crate::dom::RootedPromise;
 use crate::dom::bindings::buffer_source::create_buffer_source;
+use crate::dom::bindings::buffer_source::{BufferData, MaybeSharedArrayBufferView};
 use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::{
     WebGL2RenderingContextConstants as constants, WebGL2RenderingContextMethods,
 };
@@ -41,9 +42,9 @@ use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::{
     TexImageSource, WebGLContextAttributes, WebGLRenderingContextMethods,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
-    ArrayBufferViewOrArrayBuffer, Float32ArrayOrUnrestrictedFloatSequence,
+    MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer, MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas,
-    Int32ArrayOrLongSequence, Uint32ArrayOrUnsignedLongSequence,
+    MaybeSharedInt32ArrayOrLongSequence, MaybeSharedUint32ArrayOrUnsignedLongSequence,
 };
 use crate::dom::bindings::error::{ErrorResult, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -55,6 +56,7 @@ use crate::dom::promise::Promise;
 use crate::dom::webgl::validations::WebGLValidator;
 use crate::dom::webgl::validations::tex_image_2d::{
     TexImage2DValidator, TexImage2DValidatorResult, TexStorageValidator, TexStorageValidatorResult,
+    bound_texture,
 };
 use crate::dom::webgl::validations::tex_image_3d::{
     TexImage3DValidator, TexImage3DValidatorResult,
@@ -76,7 +78,7 @@ use crate::dom::webgl::webglsampler::{WebGLSampler, WebGLSamplerValue};
 use crate::dom::webgl::webglshader::WebGLShader;
 use crate::dom::webgl::webglshaderprecisionformat::WebGLShaderPrecisionFormat;
 use crate::dom::webgl::webglsync::WebGLSync;
-use crate::dom::webgl::webgltexture::WebGLTexture;
+use crate::dom::webgl::webgltexture::{ImageInfo, WebGLTexture};
 use crate::dom::webgl::webgltransformfeedback::WebGLTransformFeedback;
 use crate::dom::webgl::webgluniformlocation::WebGLUniformLocation;
 use crate::dom::webgl::webglvertexarrayobject::WebGLVertexArrayObject;
@@ -227,39 +229,24 @@ impl WebGL2RenderingContext {
             Some(program) => program,
             None => return,
         };
-        for uniform_block in program.active_uniform_blocks().iter() {
-            let data_size = uniform_block.size as usize;
-            for block in program.active_uniforms().iter() {
-                let index = match block.bind_index {
-                    Some(index) => index,
-                    None => continue,
-                };
-                let indexed = &self.indexed_uniform_buffer_bindings[index as usize];
-                let buffer = match indexed.buffer.get() {
-                    Some(buffer) => buffer,
-                    None => {
-                        self.base.webgl_error(InvalidOperation);
-                        return;
-                    },
-                };
-                if indexed.size.get() == 0 {
-                    if data_size > buffer.capacity() {
-                        self.base.webgl_error(InvalidOperation);
-                        return;
-                    }
-                } else {
-                    let start = indexed.start.get() as usize;
-                    let mut size = indexed.size.get() as usize;
-                    if start >= size {
-                        self.base.webgl_error(InvalidOperation);
-                        return;
-                    }
-                    size -= start;
-                    if data_size > size {
-                        self.base.webgl_error(InvalidOperation);
-                        return;
-                    }
-                }
+        // Cambio local de Oxido: se comparaba cada bloque con los búferes de todos los demás, y el
+        // tamaño del trozo enlazado se tomaba por su final.
+        for (position, uniform_block) in program.active_uniform_blocks().iter().enumerate() {
+            let binding = program.uniform_block_binding(position);
+            let indexed = &self.indexed_uniform_buffer_bindings[binding as usize];
+            let Some(buffer) = indexed.buffer.get() else {
+                return self.base.webgl_error(InvalidOperation);
+            };
+            let available = match indexed.size.get() as usize {
+                0 => buffer.capacity(),
+                size => size.min(
+                    buffer
+                        .capacity()
+                        .saturating_sub(indexed.start.get() as usize),
+                ),
+            };
+            if uniform_block.size as usize > available {
+                return self.base.webgl_error(InvalidOperation);
             }
         }
     }
@@ -318,9 +305,23 @@ impl WebGL2RenderingContext {
                 constants::FLOAT
             };
 
+            // Cambio local de Oxido: una matriz son varias columnas de decimales. Así se colocan los
+            // objetos repetidos de una escena 3D.
+            let tipo = match prog_attrib.type_ {
+                constants::FLOAT_MAT2 |
+                constants::FLOAT_MAT3 |
+                constants::FLOAT_MAT4 |
+                constants::FLOAT_MAT2x3 |
+                constants::FLOAT_MAT2x4 |
+                constants::FLOAT_MAT3x2 |
+                constants::FLOAT_MAT3x4 |
+                constants::FLOAT_MAT4x2 |
+                constants::FLOAT_MAT4x3 => constants::FLOAT,
+                otro => otro,
+            };
             let contains = groups
                 .iter()
-                .find(|g| g.contains(&attrib_data_base_type) && g.contains(&prog_attrib.type_));
+                .find(|g| g.contains(&attrib_data_base_type) && g.contains(&tipo));
             if contains.is_none() {
                 self.base.webgl_error(InvalidOperation);
                 return;
@@ -522,7 +523,7 @@ impl WebGL2RenderingContext {
         height: i32,
         format: u32,
         pixel_type: u32,
-        dst: &mut ArrayBufferView,
+        dst: &mut MaybeSharedArrayBufferView,
         dst_elem_offset: u32,
     ) {
         if let Err(error) = self.base.validate_read_framebuffer() {
@@ -539,8 +540,7 @@ impl WebGL2RenderingContext {
         };
 
         let dst_byte_offset = {
-            let dst_elem_size = dst.get_array_type().byte_size().unwrap();
-            dst_elem_offset as usize * dst_elem_size
+            dst_elem_offset as usize * dst.element_size()
         };
         if dst_byte_offset > dst.len() {
             return self.base.webgl_error(InvalidValue);
@@ -561,7 +561,7 @@ impl WebGL2RenderingContext {
             return self.base.webgl_error(InvalidOperation);
         }
 
-        let bytes_per_pixel = dst_array_type.byte_size().unwrap() * elements_per_pixel;
+        let bytes_per_pixel = dst.element_size() * elements_per_pixel;
         let ReadPixelsSizes {
             row_stride,
             skipped_bytes,
@@ -571,8 +571,7 @@ impl WebGL2RenderingContext {
             Err(error) => return self.base.webgl_error(error),
         };
         let dst_end = dst_byte_offset + skipped_bytes + size;
-        let dst_pixels = dst.as_mut_slice_safe(no_gc).unwrap_or(&mut []);
-        if dst_pixels.len() < dst_end {
+        if dst.len() < dst_end {
             return self.base.webgl_error(InvalidOperation);
         }
 
@@ -609,25 +608,27 @@ impl WebGL2RenderingContext {
         for i in 0..src_rect.size.height as usize {
             let src_start = i * src_row_bytes as usize;
             let dst_start = dst_byte_offset + i * row_stride;
-            dst_pixels[dst_start..dst_start + src_row_bytes as usize]
-                .copy_from_slice(&src[src_start..src_start + src_row_bytes as usize]);
+            dst.write(
+                no_gc,
+                dst_start,
+                &src[src_start..src_start + src_row_bytes as usize],
+            )
+            .expect("cabe: se ha comprobado antes");
         }
     }
 
     fn uniform_vec_section_uint(
         &self,
         no_gc: &NoGC,
-        vec: Uint32ArrayOrUnsignedLongSequence,
+        vec: MaybeSharedUint32ArrayOrUnsignedLongSequence,
         offset: u32,
         length: u32,
         uniform_size: usize,
         uniform_location: &WebGLUniformLocation,
     ) -> WebGLResult<Vec<u32>> {
-        let vec = match vec {
-            Uint32ArrayOrUnsignedLongSequence::Uint32Array(v) => {
-                Cow::Borrowed(v.as_slice_safe(no_gc).unwrap_or(&[]))
-            },
-            Uint32ArrayOrUnsignedLongSequence::UnsignedLongSequence(v) => Cow::Owned(v),
+        let vec = match &vec {
+            MaybeSharedUint32ArrayOrUnsignedLongSequence::Uint32Array(v) => v.data(no_gc),
+            MaybeSharedUint32ArrayOrUnsignedLongSequence::UnsignedLongSequence(v) => BufferData::from(&v[..]),
         };
         self.base
             .uniform_vec_section::<u32>(vec, offset, length, uniform_size, uniform_location)
@@ -831,7 +832,7 @@ impl WebGL2RenderingContext {
         draw_buffer: i32,
         valid_buffers: &[u32],
         src_offset: u32,
-        array: Vec<T>,
+        array: BufferData<'_, T>,
         msg: fn(u32, i32, Vec<T>) -> WebGLCommand,
     ) {
         if !valid_buffers.contains(&buffer) {
@@ -844,10 +845,10 @@ impl WebGL2RenderingContext {
         };
         let src_offset = src_offset as usize;
 
-        if array.len() < src_offset + array_size {
+        let Some(array) = array.get(src_offset..src_offset + array_size) else {
             return self.base.webgl_error(InvalidValue);
-        }
-        let array = array[src_offset..src_offset + array_size].to_vec();
+        };
+        let array = array.read().into_owned();
 
         if buffer == constants::COLOR &&
             self.color_buffer_component_type(draw_buffer)
@@ -1023,6 +1024,384 @@ impl WebGL2RenderingContext {
             fb.invalidate_texture(texture);
         }
     }
+
+    /// Cambio local de Oxido: era el cuerpo de `TexImage3D`.
+    #[expect(clippy::too_many_arguments)]
+    fn tex_image_3d_from_view(
+        &self,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        border: i32,
+        format: u32,
+        type_: u32,
+        src_view: Option<&MaybeSharedArrayBufferView>,
+        data: Option<BufferData<'_, u8>>,
+    ) {
+        // If a WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target,
+        // generates an INVALID_OPERATION error.
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return;
+        }
+
+        // If type is specified as FLOAT_32_UNSIGNED_INT_24_8_REV, srcData must be null;
+        // otherwise, generates an INVALID_OPERATION error.
+        if type_ == constants::FLOAT_32_UNSIGNED_INT_24_8_REV && data.is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return;
+        }
+
+        if border != 0 {
+            self.base.webgl_error(InvalidValue);
+            return;
+        }
+
+        let Ok(TexImage3DValidatorResult {
+            width,
+            height,
+            depth,
+            level,
+            border,
+            texture,
+            target,
+            internal_format,
+            format,
+            data_type,
+        }) = TexImage3DValidator::new(
+            &self.base,
+            target,
+            level,
+            internal_format as u32,
+            width,
+            height,
+            depth,
+            border,
+            format,
+            type_,
+            src_view,
+        )
+        .validate()
+        else {
+            return;
+        };
+
+        let unpacking_alignment = self.base.texture_unpacking_alignment();
+        let element_size = data_type.element_size();
+        let components_per_element = data_type.components_per_element();
+        let components = format.components();
+        // NOTE: width, height and depth are positive or zero due to validate()
+        let expected_byte_len = if height == 0 {
+            0
+        } else {
+            // We need to be careful here to not count unpack
+            // alignment at the end of the image, otherwise (for
+            // example) passing a single byte for uploading a 1x1x1
+            // GL_ALPHA/GL_UNSIGNED_BYTE texture would throw an error.
+            let cpp = element_size * components / components_per_element;
+            let mut padding_bytes = (cpp * width) % unpacking_alignment;
+            if padding_bytes > 0 {
+                padding_bytes = unpacking_alignment - padding_bytes;
+            }
+            let bytes_per_row = cpp * width + padding_bytes;
+            let bytes_last_row = cpp * width;
+            let bytes_per_image = bytes_per_row * height;
+            let bytes_last_image = bytes_per_row * (height - 1) + bytes_last_row;
+            bytes_per_image * (depth - 1) + bytes_last_image
+        };
+
+        // If srcData is null, a buffer of sufficient size initialized to 0 is passed.
+        let buff = match data {
+            Some(data) => {
+                let block = match self.base.unpack_block(
+                    data,
+                    width,
+                    height,
+                    Some(depth),
+                    bytes_per_pixel(format, data_type),
+                ) {
+                    Ok(block) => block,
+                    Err(()) => return,
+                };
+                GenericSharedMemory::from_bytes(&block)
+            },
+            None => GenericSharedMemory::from_byte(0, expected_byte_len as usize),
+        };
+        if buff.len() < expected_byte_len as usize {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        let (alpha_treatment, y_axis_treatment) =
+            self.base.get_current_unpack_state(Alpha::NotPremultiplied);
+        // If UNPACK_FLIP_Y_WEBGL or UNPACK_PREMULTIPLY_ALPHA_WEBGL is set to true, texImage3D and texSubImage3D
+        // generate an INVALID_OPERATION error if they upload data from a PIXEL_UNPACK_BUFFER or a non-null client
+        // side ArrayBufferView.
+        if let (Some(AlphaTreatment::Premultiply), YAxisTreatment::Flipped) =
+            (alpha_treatment, y_axis_treatment) &&
+            data.is_some()
+        {
+            self.base.webgl_error(InvalidOperation);
+            return;
+        }
+        let tex_source = TexPixels::from_array(
+            buff,
+            Size2D::new(width, height),
+            alpha_treatment,
+            y_axis_treatment,
+        );
+
+        self.tex_image_3d(
+            &texture,
+            target,
+            data_type,
+            internal_format,
+            format,
+            level,
+            width,
+            height,
+            depth,
+            border,
+            unpacking_alignment,
+            tex_source,
+        );
+    }
+
+    /// Cambio local de Oxido.
+    fn send_sub_image_3d(
+        &self,
+        image: &SubImageTarget,
+        offset: [i32; 3],
+        format: TexFormat,
+        data_type: TexDataType,
+        unpacking_alignment: u32,
+        pixels: TexPixels,
+    ) {
+        self.base.send_command(WebGLCommand::TexSubImage3D {
+            target: image.target,
+            level: image.level,
+            offset,
+            size: image.size,
+            depth: image.depth,
+            format,
+            data_type,
+            effective_data_type: self
+                .base
+                .extension_manager()
+                .effective_type(data_type.as_gl_constant()),
+            unpacking_alignment,
+            alpha_treatment: pixels.alpha_treatment(),
+            y_axis_treatment: pixels.y_axis_treatment(),
+            pixel_format: pixels.pixel_format(),
+            data: pixels.into_shared_memory().into(),
+        });
+    }
+
+    /// Cambio local de Oxido: comprueba y prepara una subida a una parte de una textura.
+    /// `size` y `offset` llevan la profundidad; en dos dimensiones, 1 y 0.
+    fn sub_image_target(
+        &self,
+        dimensions: u8,
+        target: u32,
+        level: i32,
+        offset: [i32; 3],
+        size: [i32; 3],
+    ) -> Option<SubImageTarget> {
+        let error = |error| {
+            self.base.webgl_error(error);
+            None
+        };
+        let image_target = match TexImageTarget::from_gl_constant(target) {
+            Some(target) if target.dimensions() == dimensions => target,
+            _ => return error(InvalidEnum),
+        };
+        let texture = bound_texture(&self.base, image_target).ok()?;
+        if level < 0 ||
+            level as u32 > self.base.limits().max_tex_size.ilog2() ||
+            offset.iter().chain(&size).any(|value| *value < 0)
+        {
+            return error(InvalidValue);
+        }
+        let Some(info) = texture.image_info_for_target(&image_target, level as u32) else {
+            return error(InvalidOperation);
+        };
+        let available = [info.width(), info.height(), info.depth()];
+        let fits = (0..3)
+            .all(|axis| offset[axis] as u64 + size[axis] as u64 <= u64::from(available[axis]));
+        if !fits {
+            return error(InvalidValue);
+        }
+        Some(SubImageTarget {
+            target: image_target.as_gl_constant(),
+            level: level as u32,
+            info,
+            size: Size2D::new(size[0] as u32, size[1] as u32),
+            depth: size[2] as u32,
+        })
+    }
+
+    /// Cambio local de Oxido.
+    fn sub_image_format(
+        &self,
+        image: &SubImageTarget,
+        format: u32,
+        type_: u32,
+    ) -> Option<(TexFormat, TexDataType)> {
+        let data_type = TexDataType::from_webgl_constant(type_, self.base.webgl_version());
+        let (Some(format), Some(data_type)) = (TexFormat::from_gl_constant(format), data_type)
+        else {
+            self.base.webgl_error(InvalidEnum);
+            return None;
+        };
+        let internal_format = image.info.internal_format();
+        if format != internal_format.to_unsized() ||
+            !internal_format.compatible_data_types().contains(&data_type)
+        {
+            self.base.webgl_error(InvalidOperation);
+            return None;
+        }
+        Some((format, data_type))
+    }
+
+    /// Cambio local de Oxido: subida desde el búfer enlazado a `PIXEL_UNPACK_BUFFER`.
+    #[expect(clippy::too_many_arguments)]
+    fn tex_sub_image_pbo(
+        &self,
+        dimensions: u8,
+        target: u32,
+        level: i32,
+        offset: [i32; 3],
+        size: [i32; 3],
+        format: u32,
+        type_: u32,
+        pbo_offset: i64,
+    ) {
+        let Some(buffer) = self.bound_pixel_unpack_buffer.get() else {
+            return self.base.webgl_error(InvalidOperation);
+        };
+        if self
+            .bound_transform_feedback_buffer
+            .get()
+            .is_some_and(|other| other == buffer)
+        {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        if pbo_offset < 0 ||
+            pbo_offset > i64::from(u32::MAX) ||
+            pbo_offset as usize > buffer.capacity()
+        {
+            return self.base.webgl_error(InvalidValue);
+        }
+        let Some(image) = self.sub_image_target(dimensions, target, level, offset, size) else {
+            return;
+        };
+        let Some((format, data_type)) = self.sub_image_format(&image, format, type_) else {
+            return;
+        };
+        let layout = self.base.texture_unpack_layout();
+        let solid = dimensions == 3;
+        // El controlador gráfico comprueba que todo cabe en el búfer.
+        self.base.send_command(WebGLCommand::TexSubImagePBO {
+            target: image.target,
+            level: image.level,
+            offset,
+            size: image.size,
+            depth: solid.then_some(image.depth),
+            format: format.as_gl_constant(),
+            effective_data_type: self
+                .base
+                .extension_manager()
+                .effective_type(data_type.as_gl_constant()),
+            unpacking_alignment: self.base.texture_unpacking_alignment(),
+            layout: [
+                layout.row_length,
+                if solid { layout.image_height } else { 0 },
+                layout.skip_pixels,
+                layout.skip_rows,
+                if solid { layout.skip_images } else { 0 },
+            ],
+            buffer_offset: pbo_offset as u32,
+        });
+    }
+
+    /// Cambio local de Oxido: los bytes de `data` a partir de un elemento dado.
+    fn view_from<'a>(
+        &self,
+        no_gc: &'a NoGC,
+        data: &MaybeSharedArrayBufferView,
+        src_offset: u32,
+    ) -> Option<BufferData<'a, u8>> {
+        let bytes = data
+            .data(no_gc)
+            .get_from(src_offset as usize * data.element_size());
+        if bytes.is_none() {
+            self.base.webgl_error(InvalidOperation);
+        }
+        bytes
+    }
+
+    /// Cambio local de Oxido: la parte de `data` con la imagen comprimida.
+    fn compressed_view<'a>(
+        &self,
+        no_gc: &'a NoGC,
+        data: &MaybeSharedArrayBufferView,
+        src_offset: u32,
+        src_length_override: u32,
+    ) -> Option<Cow<'a, [u8]>> {
+        let element_size = data.element_size();
+        let bytes = data
+            .data(no_gc)
+            .get_from(src_offset as usize * element_size);
+        let bytes = match src_length_override as usize * element_size {
+            0 => bytes,
+            length => bytes.and_then(|bytes| bytes.get(0..length)),
+        };
+        if bytes.is_none() {
+            self.base.webgl_error(InvalidValue);
+        }
+        bytes.map(BufferData::read)
+    }
+
+    /// Cambio local de Oxido.
+    fn validate_compressed_3d(
+        &self,
+        format: u32,
+        size: [i32; 3],
+        data: &[u8],
+    ) -> Option<TexFormat> {
+        let Some(compression) = self
+            .base
+            .extension_manager()
+            .get_tex_compression_format(format)
+        else {
+            self.base.webgl_error(InvalidEnum);
+            return None;
+        };
+        if size.iter().any(|value| *value < 0) {
+            self.base.webgl_error(InvalidValue);
+            return None;
+        }
+        let bytes = (size[0] as u64)
+            .div_ceil(u64::from(compression.block_width))
+            .saturating_mul((size[1] as u64).div_ceil(u64::from(compression.block_height)))
+            .saturating_mul(size[2] as u64)
+            .saturating_mul(u64::from(compression.bytes_per_block));
+        if bytes != data.len() as u64 {
+            self.base.webgl_error(InvalidValue);
+            return None;
+        }
+        Some(compression.format)
+    }
+}
+
+/// Cambio local de Oxido: la parte de una textura a la que se sube una imagen.
+struct SubImageTarget {
+    target: u32,
+    level: u32,
+    info: ImageInfo,
+    size: Size2D<u32>,
+    depth: u32,
 }
 
 impl CanvasContext for WebGL2RenderingContext {
@@ -1535,7 +1914,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         cx: &mut JSContext,
         target: u32,
-        data: Option<ArrayBufferViewOrArrayBuffer>,
+        data: Option<MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer>,
         usage: u32,
     ) {
         let usage = match self.buffer_usage(usage) {
@@ -1568,7 +1947,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         cx: &mut JSContext,
         target: u32,
-        data: CustomAutoRooterGuard<ArrayBufferView>,
+        data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
         usage: u32,
         elem_offset: u32,
         length: u32,
@@ -1585,7 +1964,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             return self.base.webgl_error(InvalidOperation);
         };
 
-        let elem_size = data.get_array_type().byte_size().unwrap();
+        let elem_size = data.element_size();
         let elem_count = data.len() / elem_size;
         let elem_offset = elem_offset as usize;
         let byte_offset = elem_offset * elem_size;
@@ -1609,9 +1988,10 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         }
 
         let data_end = byte_offset + copy_bytes;
-        let data = data.as_slice_safe(cx.no_gc()).unwrap_or(&[]);
-        let data = &data[byte_offset..data_end];
-        if let Err(error) = bound_buffer.buffer_data(target, data, usage) {
+        let Some(data) = data.data(cx.no_gc()).get(byte_offset..data_end) else {
+            return self.base.webgl_error(InvalidValue);
+        };
+        if let Err(error) = bound_buffer.buffer_data(target, &data.read(), usage) {
             self.base.webgl_error(error);
         }
     }
@@ -1622,7 +2002,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         cx: &mut JSContext,
         target: u32,
         offset: i64,
-        data: ArrayBufferViewOrArrayBuffer,
+        data: MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer,
     ) {
         let bound_buffer = match self.bound_buffer(cx, target) {
             Ok(bound_buffer) => bound_buffer,
@@ -1638,7 +2018,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         cx: &mut JSContext,
         target: u32,
         dst_byte_offset: i64,
-        src_data: CustomAutoRooterGuard<ArrayBufferView>,
+        src_data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
         src_elem_offset: u32,
         length: u32,
     ) {
@@ -1650,7 +2030,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             return self.base.webgl_error(InvalidOperation);
         };
 
-        let src_elem_size = src_data.get_array_type().byte_size().unwrap();
+        let src_elem_size = src_data.element_size();
         let src_elem_count = src_data.len() / src_elem_size;
         let src_elem_offset = src_elem_offset as usize;
         let src_byte_offset = src_elem_offset * src_elem_size;
@@ -1676,16 +2056,17 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             return self.base.webgl_error(InvalidValue);
         }
 
+        let src_end = src_byte_offset + copy_bytes;
+        let Some(data) = src_data.data(cx.no_gc()).get(src_byte_offset..src_end) else {
+            return self.base.webgl_error(InvalidValue);
+        };
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.base.send_command(WebGLCommand::BufferSubData(
             target,
             dst_byte_offset as isize,
             receiver,
         ));
-        let src_end = src_byte_offset + copy_bytes;
-        let data = src_data.as_slice_safe(cx.no_gc()).unwrap_or(&[]);
-        let data = &data[src_byte_offset..src_end];
-        let buffer = GenericSharedMemory::from_bytes(data);
+        let buffer = GenericSharedMemory::from_bytes(&data.read());
         sender.send(buffer).unwrap();
     }
 
@@ -1758,7 +2139,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         cx: &mut JSContext,
         target: u32,
         src_byte_offset: i64,
-        mut dst_buffer: CustomAutoRooterGuard<ArrayBufferView>,
+        dst_buffer: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
         dst_elem_offset: u32,
         length: u32,
     ) {
@@ -1770,7 +2151,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             return self.base.webgl_error(InvalidOperation);
         };
 
-        let dst_elem_size = dst_buffer.get_array_type().byte_size().unwrap();
+        let dst_elem_size = dst_buffer.element_size();
         let dst_elem_count = dst_buffer.len() / dst_elem_size;
         let dst_elem_offset = dst_elem_offset as usize;
         let dst_byte_offset = dst_elem_offset * dst_elem_size;
@@ -1806,9 +2187,9 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             sender,
         ));
         let data = receiver.recv().unwrap();
-        let dst_end = dst_byte_offset + copy_bytes;
-        let dst_buffer = dst_buffer.as_mut_slice_safe(cx.no_gc()).unwrap_or(&mut []);
-        dst_buffer[dst_byte_offset..dst_end].copy_from_slice(&data);
+        dst_buffer
+            .write(cx.no_gc(), dst_byte_offset, &data)
+            .expect("cabe: se ha comprobado antes");
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
@@ -1821,20 +2202,14 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         width: i32,
         height: i32,
         border: i32,
-        pixels: CustomAutoRooterGuard<ArrayBufferView>,
+        pixels: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
         src_offset: u32,
         src_length_override: u32,
     ) {
-        let mut data = pixels.as_slice_safe(no_gc).unwrap_or(&[]);
-        let start = src_offset as usize;
-        let end = (src_offset + src_length_override) as usize;
-        if start > data.len() || end > data.len() {
-            self.base.webgl_error(InvalidValue);
+        let Some(data) = self.compressed_view(no_gc, &pixels, src_offset, src_length_override)
+        else {
             return;
-        }
-        if src_length_override != 0 {
-            data = &data[start..end];
-        }
+        };
         self.base.compressed_tex_image_2d(
             target,
             level,
@@ -1842,7 +2217,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
             width,
             height,
             border,
-            data,
+            &data,
         )
     }
 
@@ -1857,22 +2232,16 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         width: i32,
         height: i32,
         format: u32,
-        pixels: CustomAutoRooterGuard<ArrayBufferView>,
+        pixels: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
         src_offset: u32,
         src_length_override: u32,
     ) {
-        let mut data = pixels.as_slice_safe(no_gc).unwrap_or(&[]);
-        let start = src_offset as usize;
-        let end = (src_offset + src_length_override) as usize;
-        if start > data.len() || end > data.len() {
-            self.base.webgl_error(InvalidValue);
+        let Some(data) = self.compressed_view(no_gc, &pixels, src_offset, src_length_override)
+        else {
             return;
-        }
-        if src_length_override != 0 {
-            data = &data[start..end];
-        }
+        };
         self.base.compressed_tex_sub_image_2d(
-            target, level, xoffset, yoffset, width, height, format, data,
+            target, level, xoffset, yoffset, width, height, format, &data,
         )
     }
 
@@ -2376,7 +2745,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         height: i32,
         format: u32,
         pixel_type: u32,
-        mut pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        mut pixels: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
     ) {
         let Some(pixels) = pixels.as_mut() else {
             return self.base.webgl_error(InvalidValue);
@@ -2493,7 +2862,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         height: i32,
         format: u32,
         pixel_type: u32,
-        mut dst: CustomAutoRooterGuard<ArrayBufferView>,
+        mut dst: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
         dst_elem_offset: u32,
     ) {
         self.read_pixels_into(
@@ -2579,7 +2948,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Int32ArrayOrLongSequence,
+        v: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2605,7 +2974,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Uint32ArrayOrUnsignedLongSequence,
+        val: MaybeSharedUint32ArrayOrUnsignedLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2647,7 +3016,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2665,7 +3034,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2683,7 +3052,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Int32ArrayOrLongSequence,
+        v: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2709,7 +3078,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Uint32ArrayOrUnsignedLongSequence,
+        val: MaybeSharedUint32ArrayOrUnsignedLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2736,7 +3105,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2754,7 +3123,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Int32ArrayOrLongSequence,
+        v: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2780,7 +3149,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Uint32ArrayOrUnsignedLongSequence,
+        val: MaybeSharedUint32ArrayOrUnsignedLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2807,7 +3176,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Int32ArrayOrLongSequence,
+        v: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2833,7 +3202,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        val: Uint32ArrayOrUnsignedLongSequence,
+        val: MaybeSharedUint32ArrayOrUnsignedLongSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2860,7 +3229,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2874,7 +3243,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2888,7 +3257,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2902,7 +3271,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2916,7 +3285,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2946,7 +3315,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -2976,7 +3345,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -3006,7 +3375,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -3036,7 +3405,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -3066,7 +3435,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         no_gc: &NoGC,
         location: Option<&WebGLUniformLocation>,
         transpose: bool,
-        val: Float32ArrayOrUnrestrictedFloatSequence,
+        val: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
         src_length: u32,
     ) {
@@ -3182,7 +3551,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.base.VertexAttrib1fv(cx, indx, v)
     }
@@ -3197,7 +3566,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.base.VertexAttrib2fv(cx, indx, v)
     }
@@ -3212,7 +3581,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.base.VertexAttrib3fv(cx, indx, v)
     }
@@ -3227,7 +3596,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         cx: &mut JSContext,
         indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
+        v: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
     ) {
         self.base.VertexAttrib4fv(cx, indx, v)
     }
@@ -3238,10 +3607,10 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.8>
-    fn VertexAttribI4iv(&self, _cx: &mut JSContext, index: u32, v: Int32ArrayOrLongSequence) {
+    fn VertexAttribI4iv(&self, _cx: &mut JSContext, index: u32, v: MaybeSharedInt32ArrayOrLongSequence) {
         let values = match v {
-            Int32ArrayOrLongSequence::Int32Array(v) => v.to_vec().unwrap_or_default(),
-            Int32ArrayOrLongSequence::LongSequence(v) => v,
+            MaybeSharedInt32ArrayOrLongSequence::Int32Array(v) => v.first(4),
+            MaybeSharedInt32ArrayOrLongSequence::LongSequence(v) => v,
         };
         if values.len() < 4 {
             return self.base.webgl_error(InvalidValue);
@@ -3259,11 +3628,11 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         &self,
         _cx: &mut JSContext,
         index: u32,
-        v: Uint32ArrayOrUnsignedLongSequence,
+        v: MaybeSharedUint32ArrayOrUnsignedLongSequence,
     ) {
         let values = match v {
-            Uint32ArrayOrUnsignedLongSequence::Uint32Array(v) => v.to_vec().unwrap_or_default(),
-            Uint32ArrayOrUnsignedLongSequence::UnsignedLongSequence(v) => v,
+            MaybeSharedUint32ArrayOrUnsignedLongSequence::Uint32Array(v) => v.first(4),
+            MaybeSharedUint32ArrayOrUnsignedLongSequence::UnsignedLongSequence(v) => v,
         };
         if values.len() < 4 {
             return self.base.webgl_error(InvalidValue);
@@ -3339,135 +3708,20 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         border: i32,
         format: u32,
         type_: u32,
-        src_data: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        src_data: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
     ) -> Fallible<()> {
-        // If a WebGLBuffer is bound to the PIXEL_UNPACK_BUFFER target,
-        // generates an INVALID_OPERATION error.
-        if self.bound_pixel_unpack_buffer.get().is_some() {
-            self.base.webgl_error(InvalidOperation);
-            return Ok(());
-        }
-
-        // If type is specified as FLOAT_32_UNSIGNED_INT_24_8_REV, srcData must be null;
-        // otherwise, generates an INVALID_OPERATION error.
-        if type_ == constants::FLOAT_32_UNSIGNED_INT_24_8_REV && src_data.is_some() {
-            self.base.webgl_error(InvalidOperation);
-            return Ok(());
-        }
-
-        if border != 0 {
-            self.base.webgl_error(InvalidValue);
-            return Ok(());
-        }
-
-        let Ok(TexImage3DValidatorResult {
-            width,
-            height,
-            depth,
-            level,
-            border,
-            texture,
+        self.tex_image_3d_from_view(
             target,
+            level,
             internal_format,
-            format,
-            data_type,
-        }) = TexImage3DValidator::new(
-            &self.base,
-            target,
-            level,
-            internal_format as u32,
             width,
             height,
             depth,
             border,
             format,
             type_,
-            &src_data,
-        )
-        .validate()
-        else {
-            return Ok(());
-        };
-
-        let unpacking_alignment = self.base.texture_unpacking_alignment();
-        let element_size = data_type.element_size();
-        let components_per_element = data_type.components_per_element();
-        let components = format.components();
-        // NOTE: width, height and depth are positive or zero due to validate()
-        let expected_byte_len = if height == 0 {
-            0
-        } else {
-            // We need to be careful here to not count unpack
-            // alignment at the end of the image, otherwise (for
-            // example) passing a single byte for uploading a 1x1x1
-            // GL_ALPHA/GL_UNSIGNED_BYTE texture would throw an error.
-            let cpp = element_size * components / components_per_element;
-            let mut padding_bytes = (cpp * width) % unpacking_alignment;
-            if padding_bytes > 0 {
-                padding_bytes = unpacking_alignment - padding_bytes;
-            }
-            let bytes_per_row = cpp * width + padding_bytes;
-            let bytes_last_row = cpp * width;
-            let bytes_per_image = bytes_per_row * height;
-            let bytes_last_image = bytes_per_row * (height - 1) + bytes_last_row;
-            bytes_per_image * (depth - 1) + bytes_last_image
-        };
-
-        // If srcData is null, a buffer of sufficient size initialized to 0 is passed.
-        let buff = match *src_data {
-            Some(ref data) => {
-                let block = match self.base.unpack_block(
-                    data.as_slice_safe(no_gc).unwrap_or(&[]),
-                    width,
-                    height,
-                    Some(depth),
-                    bytes_per_pixel(format, data_type),
-                ) {
-                    Ok(block) => block,
-                    Err(()) => return Ok(()),
-                };
-                GenericSharedMemory::from_bytes(&block)
-            },
-            None => GenericSharedMemory::from_byte(0, expected_byte_len as usize),
-        };
-        if buff.len() < expected_byte_len as usize {
-            return {
-                self.base.webgl_error(InvalidOperation);
-                Ok(())
-            };
-        }
-        let (alpha_treatment, y_axis_treatment) =
-            self.base.get_current_unpack_state(Alpha::NotPremultiplied);
-        // If UNPACK_FLIP_Y_WEBGL or UNPACK_PREMULTIPLY_ALPHA_WEBGL is set to true, texImage3D and texSubImage3D
-        // generate an INVALID_OPERATION error if they upload data from a PIXEL_UNPACK_BUFFER or a non-null client
-        // side ArrayBufferView.
-        if let (Some(AlphaTreatment::Premultiply), YAxisTreatment::Flipped) =
-            (alpha_treatment, y_axis_treatment) &&
-            src_data.is_some()
-        {
-            self.base.webgl_error(InvalidOperation);
-            return Ok(());
-        }
-        let tex_source = TexPixels::from_array(
-            buff,
-            Size2D::new(width, height),
-            alpha_treatment,
-            y_axis_treatment,
-        );
-
-        self.tex_image_3d(
-            &texture,
-            target,
-            data_type,
-            internal_format,
-            format,
-            level,
-            width,
-            height,
-            depth,
-            border,
-            unpacking_alignment,
-            tex_source,
+            src_data.as_ref(),
+            src_data.as_ref().map(|data| data.data(no_gc)),
         );
         Ok(())
     }
@@ -3484,7 +3738,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         border: i32,
         format: u32,
         data_type: u32,
-        pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        pixels: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
     ) -> Fallible<()> {
         self.base.TexImage2D(
             no_gc,
@@ -3697,7 +3951,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         border: i32,
         format: u32,
         type_: u32,
-        src_data: CustomAutoRooterGuard<ArrayBufferView>,
+        src_data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
         src_offset: u32,
     ) -> Fallible<()> {
         if self.bound_pixel_unpack_buffer.get().is_some() {
@@ -3739,17 +3993,17 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
 
         let unpacking_alignment = self.base.texture_unpacking_alignment();
 
-        let src_elem_size = src_data.get_array_type().byte_size().unwrap();
+        let src_elem_size = src_data.element_size();
         let src_byte_offset = src_offset as usize * src_elem_size;
 
-        if src_data.len() <= src_byte_offset {
+        let pixels = src_data.data(no_gc).get_from(src_byte_offset);
+        let Some(pixels) = pixels.filter(|pixels| !pixels.is_empty()) else {
             self.base.webgl_error(InvalidOperation);
             return Ok(());
-        }
+        };
 
-        let src_data_slice = src_data.as_slice_safe(no_gc).unwrap_or(&[]);
         let block = match self.base.unpack_block(
-            &src_data_slice[src_byte_offset..],
+            pixels,
             width,
             height,
             None,
@@ -3815,7 +4069,7 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         height: i32,
         format: u32,
         data_type: u32,
-        pixels: CustomAutoRooterGuard<Option<ArrayBufferView>>,
+        pixels: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
     ) -> Fallible<()> {
         self.base.TexSubImage2D(
             no_gc, target, level, xoffset, yoffset, width, height, format, data_type, pixels,
@@ -3837,6 +4091,432 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
         self.base.TexSubImage2D_(
             no_gc, target, level, xoffset, yoffset, format, data_type, source,
         )
+    }
+
+    // Cambio local de Oxido, hasta `CompressedTexSubImage3D`.
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn TexSubImage2D__(
+        &self,
+        _no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        type_: u32,
+        pbo_offset: i64,
+    ) -> ErrorResult {
+        self.tex_sub_image_pbo(
+            2,
+            target,
+            level,
+            [xoffset, yoffset, 0],
+            [width, height, 1],
+            format,
+            type_,
+            pbo_offset,
+        );
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn TexSubImage2D___(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        type_: u32,
+        source: TexImageSource,
+    ) -> ErrorResult {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+        let validator = TexImage2DValidator::new_sub_image(
+            &self.base, target, level, width, height, format, type_,
+        );
+        let Ok(image) = validator.validate() else {
+            return Ok(());
+        };
+        let Some(pixels) = self.base.get_image_pixels(no_gc, source)? else {
+            return Ok(());
+        };
+        let layout = self.base.texture_unpack_layout();
+        let origin = Point2D::new(layout.skip_pixels, layout.skip_rows);
+        let Some(pixels) = pixels.sub_rect(origin, Size2D::new(image.width, image.height)) else {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        };
+        self.base.tex_sub_image_2d(
+            image.texture,
+            image.target,
+            image.level,
+            xoffset,
+            yoffset,
+            image.format,
+            image.data_type,
+            1,
+            pixels,
+        );
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn TexSubImage2D____(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        type_: u32,
+        src_data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
+        src_offset: u32,
+    ) -> ErrorResult {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+        let Some(data) = self.view_from(no_gc, &src_data, src_offset) else {
+            return Ok(());
+        };
+        self.base.tex_sub_image_2d_from_view(
+            target,
+            level,
+            xoffset,
+            yoffset,
+            width,
+            height,
+            format,
+            type_,
+            Some(&*src_data),
+            Some(data),
+        );
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn TexSubImage3D(
+        &self,
+        _no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        type_: u32,
+        pbo_offset: i64,
+    ) -> ErrorResult {
+        self.tex_sub_image_pbo(
+            3,
+            target,
+            level,
+            [xoffset, yoffset, zoffset],
+            [width, height, depth],
+            format,
+            type_,
+            pbo_offset,
+        );
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn TexSubImage3D_(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        type_: u32,
+        source: TexImageSource,
+    ) -> ErrorResult {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+        let offset = [xoffset, yoffset, zoffset];
+        let size = [width, height, depth];
+        let Some(image) = self.sub_image_target(3, target, level, offset, size) else {
+            return Ok(());
+        };
+        let Some((format, data_type)) = self.sub_image_format(&image, format, type_) else {
+            return Ok(());
+        };
+        let Some(pixels) = self.base.get_image_pixels(no_gc, source)? else {
+            return Ok(());
+        };
+        // TODO: las capas apiladas en una sola imagen (depth > 1).
+        let layout = self.base.texture_unpack_layout();
+        let origin = Point2D::new(layout.skip_pixels, layout.skip_rows);
+        let pixels = (image.depth == 1)
+            .then(|| pixels.sub_rect(origin, image.size))
+            .flatten();
+        let Some(pixels) = pixels else {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        };
+        self.send_sub_image_3d(&image, offset, format, data_type, 1, pixels);
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn TexSubImage3D__(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        type_: u32,
+        src_data: CustomAutoRooterGuard<Option<MaybeSharedArrayBufferView>>,
+        src_offset: u32,
+    ) -> ErrorResult {
+        if self.bound_pixel_unpack_buffer.get().is_some() {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        }
+        let Some(ref src_data) = *src_data else {
+            self.base.webgl_error(InvalidValue);
+            return Ok(());
+        };
+        let offset = [xoffset, yoffset, zoffset];
+        let size = [width, height, depth];
+        let Some(image) = self.sub_image_target(3, target, level, offset, size) else {
+            return Ok(());
+        };
+        let Some((format, data_type)) = self.sub_image_format(&image, format, type_) else {
+            return Ok(());
+        };
+        let Some(data) = self.view_from(no_gc, src_data, src_offset) else {
+            return Ok(());
+        };
+        if image.size.is_empty() || image.depth == 0 {
+            return Ok(());
+        }
+        let cpp = bytes_per_pixel(format, data_type);
+        let Ok(block) = self.base.unpack_block(
+            data,
+            image.size.width,
+            image.size.height,
+            Some(image.depth),
+            cpp,
+        ) else {
+            return Ok(());
+        };
+        let alignment = self.base.texture_unpacking_alignment();
+        let row = image.size.width as usize * cpp as usize;
+        let stride = row.next_multiple_of(alignment as usize);
+        let rows = image.size.height as usize * image.depth as usize;
+        let Some(block) = block.get(..stride * (rows - 1) + row) else {
+            self.base.webgl_error(InvalidOperation);
+            return Ok(());
+        };
+        let pixels = TexPixels::from_array(
+            GenericSharedMemory::from_bytes(block),
+            image.size,
+            None,
+            YAxisTreatment::AsIs,
+        );
+        self.send_sub_image_3d(&image, offset, format, data_type, alignment, pixels);
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn TexImage3D_(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        border: i32,
+        format: u32,
+        type_: u32,
+        src_data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
+        src_offset: u32,
+    ) -> ErrorResult {
+        let Some(data) = self.view_from(no_gc, &src_data, src_offset) else {
+            return Ok(());
+        };
+        self.tex_image_3d_from_view(
+            target,
+            level,
+            internal_format,
+            width,
+            height,
+            depth,
+            border,
+            format,
+            type_,
+            Some(&*src_data),
+            Some(data),
+        );
+        Ok(())
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn CopyTexSubImage3D(
+        &self,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        let offset = [xoffset, yoffset, zoffset];
+        let Some(image) = self.sub_image_target(3, target, level, offset, [width, height, 1])
+        else {
+            return;
+        };
+        self.base.send_command(WebGLCommand::CopyTexSubImage3D {
+            target: image.target,
+            level: image.level,
+            offset,
+            source: [x, y],
+            size: image.size,
+        });
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn CompressedTexImage3D(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        internal_format: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        border: i32,
+        src_data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
+        src_offset: u32,
+        src_length_override: u32,
+    ) {
+        let Some(data) = self.compressed_view(no_gc, &src_data, src_offset, src_length_override)
+        else {
+            return;
+        };
+        let size = [width, height, depth];
+        let Some(format) = self.validate_compressed_3d(internal_format, size, &data) else {
+            return;
+        };
+        // Solo hay formatos comprimidos para las capas de imágenes, no para volúmenes.
+        let Some(image_target @ TexImageTarget::Texture2DArray) =
+            TexImageTarget::from_gl_constant(target)
+        else {
+            return self.base.webgl_error(InvalidOperation);
+        };
+        let limits = self.base.limits();
+        if border != 0 ||
+            !(0..=limits.max_tex_size.ilog2() as i32).contains(&level) ||
+            width.max(height) as u32 > limits.max_tex_size ||
+            depth as u32 > limits.max_array_texture_layers
+        {
+            return self.base.webgl_error(InvalidValue);
+        }
+        let Ok(texture) = bound_texture(&self.base, image_target) else {
+            return;
+        };
+        if texture.is_immutable() {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        if let Err(error) = texture.initialize(
+            image_target,
+            width as u32,
+            height as u32,
+            depth as u32,
+            format,
+            level as u32,
+            Some(TexDataType::UnsignedByte),
+        ) {
+            self.base.webgl_error(error);
+        }
+        self.base.send_command(WebGLCommand::CompressedTexImage3D {
+            target,
+            level: level as u32,
+            internal_format,
+            size: Size2D::new(width as u32, height as u32),
+            depth: depth as u32,
+            data: GenericSharedMemory::from_bytes(&data).into(),
+        });
+        if let Some(fb) = self.base.bound_draw_framebuffer() {
+            fb.invalidate_texture(&texture);
+        }
+    }
+
+    /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.6>
+    fn CompressedTexSubImage3D(
+        &self,
+        no_gc: &NoGC,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        src_data: CustomAutoRooterGuard<MaybeSharedArrayBufferView>,
+        src_offset: u32,
+        src_length_override: u32,
+    ) {
+        let Some(data) = self.compressed_view(no_gc, &src_data, src_offset, src_length_override)
+        else {
+            return;
+        };
+        let offset = [xoffset, yoffset, zoffset];
+        let size = [width, height, depth];
+        let Some(tex_format) = self.validate_compressed_3d(format, size, &data) else {
+            return;
+        };
+        let Some(image) = self.sub_image_target(3, target, level, offset, size) else {
+            return;
+        };
+        if image.info.internal_format() != tex_format {
+            return self.base.webgl_error(InvalidOperation);
+        }
+        self.base
+            .send_command(WebGLCommand::CompressedTexSubImage3D {
+                target: image.target,
+                level: image.level,
+                offset,
+                size: image.size,
+                depth: image.depth,
+                format,
+                data: GenericSharedMemory::from_bytes(&data).into(),
+            });
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
@@ -5057,16 +5737,15 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.11>
     fn ClearBufferfv(
         &self,
+        no_gc: &NoGC,
         buffer: u32,
         draw_buffer: i32,
-        values: Float32ArrayOrUnrestrictedFloatSequence,
+        values: MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence,
         src_offset: u32,
     ) {
-        let array = match values {
-            Float32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => {
-                v.to_vec().unwrap_or_default()
-            },
-            Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => v,
+        let array = match &values {
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::Float32Array(v) => v.data(no_gc),
+            MaybeSharedFloat32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(v) => BufferData::from(&v[..]),
         };
         self.clear_buffer::<f32>(
             buffer,
@@ -5081,14 +5760,15 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.11>
     fn ClearBufferiv(
         &self,
+        no_gc: &NoGC,
         buffer: u32,
         draw_buffer: i32,
-        values: Int32ArrayOrLongSequence,
+        values: MaybeSharedInt32ArrayOrLongSequence,
         src_offset: u32,
     ) {
-        let array = match values {
-            Int32ArrayOrLongSequence::Int32Array(v) => v.to_vec().unwrap_or_default(),
-            Int32ArrayOrLongSequence::LongSequence(v) => v,
+        let array = match &values {
+            MaybeSharedInt32ArrayOrLongSequence::Int32Array(v) => v.data(no_gc),
+            MaybeSharedInt32ArrayOrLongSequence::LongSequence(v) => BufferData::from(&v[..]),
         };
         self.clear_buffer::<i32>(
             buffer,
@@ -5103,14 +5783,15 @@ impl WebGL2RenderingContextMethods<crate::DomTypeHolder> for WebGL2RenderingCont
     /// <https://www.khronos.org/registry/webgl/specs/latest/2.0/#4.7.11>
     fn ClearBufferuiv(
         &self,
+        no_gc: &NoGC,
         buffer: u32,
         draw_buffer: i32,
-        values: Uint32ArrayOrUnsignedLongSequence,
+        values: MaybeSharedUint32ArrayOrUnsignedLongSequence,
         src_offset: u32,
     ) {
-        let array = match values {
-            Uint32ArrayOrUnsignedLongSequence::Uint32Array(v) => v.to_vec().unwrap_or_default(),
-            Uint32ArrayOrUnsignedLongSequence::UnsignedLongSequence(v) => v,
+        let array = match &values {
+            MaybeSharedUint32ArrayOrUnsignedLongSequence::Uint32Array(v) => v.data(no_gc),
+            MaybeSharedUint32ArrayOrUnsignedLongSequence::UnsignedLongSequence(v) => BufferData::from(&v[..]),
         };
         self.clear_buffer::<u32>(
             buffer,
@@ -5369,7 +6050,7 @@ fn blit_integer_type(format: u32) -> Option<TexComponentType> {
 }
 
 /// A value type of `clearBuffer*`.
-trait ClearBufferValue: Clone {
+trait ClearBufferValue: Copy {
     /// The color buffer component types that values of this type can clear.
     const COLOR_TYPES: &'static [TexComponentType];
 }

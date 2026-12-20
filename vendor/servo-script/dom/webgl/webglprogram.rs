@@ -187,6 +187,8 @@ pub(crate) struct WebGLProgram {
     active_uniforms: DomRefCell<Box<[ActiveUniformInfo]>>,
     #[no_trace]
     active_uniform_blocks: DomRefCell<Box<[ActiveUniformBlockInfo]>>,
+    /// Cambio local de Oxido: el punto de enlace de cada bloque.
+    uniform_block_bindings: DomRefCell<Vec<u32>>,
     transform_feedback_varyings_length: Cell<i32>,
     transform_feedback_mode: Cell<i32>,
     droppable: RefCell<DroppableWebGLProgram>,
@@ -204,6 +206,7 @@ impl WebGLProgram {
             active_attribs: DomRefCell::new(vec![].into()),
             active_uniforms: DomRefCell::new(vec![].into()),
             active_uniform_blocks: DomRefCell::new(vec![].into()),
+            uniform_block_bindings: Default::default(),
             transform_feedback_varyings_length: Default::default(),
             transform_feedback_mode: Default::default(),
             droppable: RefCell::new(DroppableWebGLProgram::new(id, context)),
@@ -300,6 +303,7 @@ impl WebGLProgram {
         *self.active_attribs.borrow_mut() = Box::new([]);
         *self.active_uniforms.borrow_mut() = Box::new([]);
         *self.active_uniform_blocks.borrow_mut() = Box::new([]);
+        self.uniform_block_bindings.borrow_mut().clear();
 
         match self.fragment_shader.get() {
             Some(ref shader) if shader.successfully_compiled() => {},
@@ -730,10 +734,11 @@ impl WebGLProgram {
             return Err(WebGLError::InvalidValue);
         }
 
-        let mut active_uniforms = self.active_uniforms.borrow_mut();
-        if active_uniforms.len() > block_binding as usize {
-            active_uniforms[block_binding as usize].bind_index = Some(block_binding);
+        let mut bindings = self.uniform_block_bindings.borrow_mut();
+        if bindings.len() <= block_index as usize {
+            bindings.resize(block_index as usize + 1, 0);
         }
+        bindings[block_index as usize] = block_binding;
 
         self.upcast()
             .send_command(WebGLCommand::UniformBlockBinding(
@@ -765,7 +770,8 @@ impl WebGLProgram {
     }
 
     pub(crate) fn attached_shaders(&self) -> WebGLResult<Vec<DomRoot<WebGLShader>>> {
-        if self.is_marked_for_deletion() {
+        // Cambio local de Oxido: borrado pero en uso, el programa sigue vivo.
+        if self.is_deleted() {
             return Err(WebGLError::InvalidValue);
         }
         Ok(
@@ -777,6 +783,14 @@ impl WebGLProgram {
                 (None, None) => vec![],
             },
         )
+    }
+
+    pub(crate) fn uniform_block_binding(&self, block: usize) -> u32 {
+        self.uniform_block_bindings
+            .borrow()
+            .get(block)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(crate) fn link_generation(&self) -> u64 {

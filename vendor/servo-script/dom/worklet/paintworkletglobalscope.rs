@@ -15,6 +15,7 @@ use euclid::{Scale, Size2D};
 use js::context::JSContext;
 use js::jsapi::{HandleValueArray, Heap, IsCallable, IsConstructor, JSObject, Value};
 use js::jsval::{JSVal, ObjectValue, UndefinedValue};
+use js::panic::maybe_resume_unwind;
 use js::realm::AutoRealm;
 use js::rust::wrappers2::{Call, Construct1, JS_ClearPendingException, NewArrayObject};
 use js::rust::{HandleValue, MutableHandle};
@@ -218,6 +219,8 @@ impl PaintWorkletGlobalScope {
         unsafe {
             Construct1(cx, class_constructor, &args, result.handle_mut());
         }
+        // Cambio local de Oxido: un fallo del motor dentro de esta llamada tiene que seguir su camino.
+        maybe_resume_unwind();
         paint_instance.set(ObjectValue(result.get()));
         if JS_IsExceptionPending(cx) {
             debug!("Paint constructor threw an exception {}.", name);
@@ -343,6 +346,8 @@ impl PaintWorkletGlobalScope {
                 result.handle_mut(),
             );
         }
+        // Cambio local de Oxido: un fallo del motor dentro de esta llamada tiene que seguir su camino.
+        maybe_resume_unwind();
         let missing_image_urls = rendering_context.take_missing_image_urls();
 
         // Step 13.

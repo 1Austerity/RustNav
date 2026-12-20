@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use embedder_traits::UntrustedNodeAddress;
@@ -46,6 +47,9 @@ pub(crate) struct LayoutContext<'a> {
     /// A collection of `<iframe>` sizes to send back to script.
     pub iframe_sizes: Mutex<IFrameSizes>,
 
+    /// Cambio local de Oxido: se activa al ver una caja con `scroll-snap-type`.
+    pub has_snap_containers: Arc<AtomicBool>,
+
     /// An [`ImageResolver`] used for resolving images during box and fragment
     /// tree construction. Later passed to display list construction.
     pub image_resolver: Arc<ImageResolver>,
@@ -73,6 +77,16 @@ pub(crate) struct LayoutContext<'a> {
 }
 
 impl LayoutContext<'_> {
+    /// Cambio local de Oxido: así no se busca qué encajar en las páginas que no lo usan.
+    pub(crate) fn note_snap_container(&self, style: &style::properties::ComputedValues) {
+        if style.get_box().scroll_snap_type.strictness !=
+            style::values::computed::ScrollSnapStrictness::None
+        {
+            self.has_snap_containers
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Cambio local de Oxido: los contadores que ve un pseudoelemento.
     pub(crate) fn counters_for(&self, info: &NodeAndStyleInfo<'_>) -> CounterSnapshot {
         self.counters

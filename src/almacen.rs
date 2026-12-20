@@ -12,7 +12,7 @@ pub const NOMBRE_APP: &str = "RustNav";
 const MAX_HISTORIAL: usize = 5000;
 
 /// Títulos de las páginas de error de `vendor/servo-default-resources/resources`.
-const TITULOS_DE_ERROR: [&str; 3] = [
+pub const TITULOS_DE_ERROR: [&str; 3] = [
     "No se pudo cargar la página",
     "Conexión no segura",
     "La página ha fallado",

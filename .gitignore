@@ -4,3 +4,5 @@
 /.cargo/config.toml
 .cargo-ok
 .cargo_vcs_info.json
+# Mapa del código (Graphify): se rehace en segundos y pesa mucho
+/graphify-out

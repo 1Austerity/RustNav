@@ -1,0 +1,10 @@
+# Qué queda fuera del mapa de Graphify: piezas enormes del motor que casi no se
+# tocan, código generado y pruebas ajenas. Así el mapa es pequeño y barato de consultar.
+/target/
+/RustNav/
+/vendor/mozangle/
+/vendor/stylo/
+/vendor/stylo_atoms/
+/vendor/servo-default-resources/
+/vendor/servo-script-bindings/
+/vendor/*/tests/

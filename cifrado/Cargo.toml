@@ -1,0 +1,11 @@
+[package]
+name = "cifrado"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Excepciones a la norma de navegar siempre cifrado en RustNav"
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

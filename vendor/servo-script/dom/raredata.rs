@@ -9,7 +9,7 @@ use html5ever::LocalName;
 use rustc_hash::FxBuildHasher;
 use script_bindings::cell::DomRefCell;
 use servo_arc::Arc as ServoArc;
-use style::properties::PropertyDeclarationBlock;
+use style::properties::{OwnedPropertyDeclarationId, PropertyDeclarationBlock};
 use style::selector_parser::PseudoElement;
 use style::shared_lock::Locked;
 use style_traits::CSSPixel;
@@ -112,6 +112,10 @@ pub(crate) struct ElementRareData {
     #[no_trace]
     #[ignore_malloc_size_of = "Arc"]
     pub(crate) script_animation_rule: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// Las propiedades que esas animaciones han soltado desde el último cambio de estilo.
+    #[no_trace]
+    #[ignore_malloc_size_of = "pequeño"]
+    pub(crate) released_script_properties: Vec<OwnedPropertyDeclarationId>,
 
     /// Cambio local de Oxido: el tamaño del contenido la última vez que se maquetó, si es un
     /// contenedor (`container-type`).

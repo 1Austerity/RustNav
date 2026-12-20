@@ -8,14 +8,20 @@
 //! - `motor`: un reproductor (`<video>` o `<audio>`).
 //! - `flujo`: los datos que descarga la página, tal como los pide Windows.
 //! - `fuente`: reproducción por fragmentos (`MediaSource`), la que usa YouTube.
+//! - `mandos`: los mandos de juego.
+//! - `sonido`: los altavoces y los archivos de sonido para lo que fabrica la página.
 
 mod flujo;
 mod fuente;
 mod grafica;
+pub mod mandos;
 mod motor;
+mod ogg;
+mod sonido;
 
 pub use fuente::{Estado, Fragmentos, Fuente, OyenteFragmentos, OyenteFuente};
 pub use motor::{Fotograma, LADO_MAYOR, Motor, Oyente, Pista};
+pub use sonido::{Salida, descodificar};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};

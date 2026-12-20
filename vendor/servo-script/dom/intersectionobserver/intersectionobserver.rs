@@ -40,6 +40,7 @@ use crate::dom::document::{Document, RenderingUpdateReason};
 use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
@@ -463,7 +464,10 @@ impl IntersectionObserver {
                         continue;
                     }
                     let target = entry.Target();
-                    // Servo only lazy loads iframes so far.
+                    if let Some(image) = target.downcast::<HTMLImageElement>() {
+                        image.resume_lazy_load(cx);
+                        continue;
+                    }
                     let Some(iframe) = target.downcast::<HTMLIFrameElement>() else {
                         continue;
                     };
@@ -570,8 +574,24 @@ impl IntersectionObserver {
                 .owner_doc
                 .window()
                 .top_level_document_if_local()
+                .or_else(|| self.outermost_reachable_document())
                 .map(ElementOrDocument::Document),
         }
+    }
+
+    /// Cambio local de Oxido: dentro de un marco de otro sitio, el documento principal está en otro
+    /// `ScriptThread` y no se puede medir. Sin esto nada llegaba a verse nunca, y las imágenes con
+    /// `loading=lazy` no se descargaban; se usa el documento más exterior al que se llega.
+    fn outermost_reachable_document(&self) -> Option<DomRoot<Document>> {
+        let mut document = self.owner_doc.as_rooted();
+        while let Some(parent) = document
+            .browsing_context()?
+            .frame_element()
+            .map(|frame| frame.owner_document())
+        {
+            document = parent;
+        }
+        Some(document)
     }
 
     /// Step 2.2.4-2.2.21 of <https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo>

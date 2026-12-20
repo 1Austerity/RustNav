@@ -216,10 +216,20 @@ impl HstsList {
     }
 
     /// Step 10 of <https://fetch.spec.whatwg.org/#concept-main-fetch>.
-    pub fn apply_hsts_rules(&self, url: &mut ServoUrl) {
+    ///
+    /// Cambio local de Oxido: `exempt` dice qué sitios ha aceptado el usuario sin cifrar. Devuelve si
+    /// se ha cambiado la dirección solo por el ajuste, y no porque el sitio lo exija.
+    pub fn apply_hsts_rules(
+        &self,
+        url: &mut ServoUrl,
+        exempt: impl FnOnce(&str) -> bool,
+    ) -> bool {
         if url.scheme() != "http" && url.scheme() != "ws" {
-            return;
+            return false;
         }
+        let is_secure = url
+            .domain()
+            .is_some_and(|domain| self.is_host_secure(domain));
 
         let upgrade_scheme = if pref!(network_enforce_tls_enabled) {
             if (!pref!(network_enforce_tls_localhost) &&
@@ -238,7 +248,7 @@ impl HstsList {
                 url.domain()
                     .is_some_and(|domain| self.is_host_secure(domain))
             } else {
-                true
+                is_secure || !url.host_str().is_some_and(exempt)
             }
         } else {
             url.domain()
@@ -252,6 +262,7 @@ impl HstsList {
             };
             url.as_mut_url().set_scheme(upgraded_scheme).unwrap();
         }
+        upgrade_scheme && !is_secure
     }
 
     pub fn update_hsts_list_from_response(&mut self, url: &ServoUrl, headers: &HeaderMap) {

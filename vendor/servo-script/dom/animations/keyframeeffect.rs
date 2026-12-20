@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::sync::LazyLock;
 
-use cssparser::Parser;
+use cssparser::{Parser, ToCss as _};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::{
@@ -47,7 +47,8 @@ use script_bindings::str::DOMString;
 use servo_arc::Arc as ServoArc;
 use style::parser::ParserContext;
 use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
-use style::properties::{ComputedValues, OwnedPropertyDeclarationId};
+use style::properties::{ComputedValues, OwnedPropertyDeclarationId, PropertyDeclarationId};
+use style::selector_parser::PseudoElement;
 use style::shared_lock::StylesheetGuards;
 use style::values::animated::{Animate, Procedure};
 use style::values::computed::TimingFunction;
@@ -104,6 +105,13 @@ pub(crate) struct KeyframeEffect {
     resolved: DomRefCell<Option<Vec<AnimatedProperty>>>,
 }
 
+/// Un fotograma clave de una animación CSS.
+pub(crate) struct CssKeyframe {
+    pub(crate) offset: f64,
+    pub(crate) easing: String,
+    pub(crate) declarations: Vec<PropertyDeclaration>,
+}
+
 /// Una propiedad animada y sus valores a lo largo de la animación.
 struct AnimatedProperty {
     id: OwnedPropertyDeclarationId,
@@ -141,6 +149,43 @@ impl KeyframeEffect {
         reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited(window)), window, proto)
     }
 
+
+    /// El efecto de una animación CSS: los fotogramas clave vienen ya calculados del estilo.
+    pub(crate) fn new_for_css(
+        cx: &mut JSContext,
+        window: &Window,
+        target: &Element,
+        pseudo_element: Option<PseudoElement>,
+        keyframes: Vec<CssKeyframe>,
+    ) -> DomRoot<Self> {
+        let effect = Self::new_with_proto(cx, window, None);
+        effect.target_element.set(Some(target));
+        *effect.pseudo_element.borrow_mut() =
+            pseudo_element.map(|pseudo| DOMString::from(pseudo.to_css_string()).traced());
+        *effect.keyframes.borrow_mut() = keyframes
+            .into_iter()
+            .map(|keyframe| Keyframe {
+                offset: Finite::new(keyframe.offset),
+                computed_offset: keyframe.offset,
+                easing_function: DOMString::from(keyframe.easing),
+                composite: CompositeOperationOrAuto::Auto,
+                declarations: keyframe
+                    .declarations
+                    .into_iter()
+                    .map(|declaration| {
+                        let property_id = match declaration.id() {
+                            PropertyDeclarationId::Longhand(id) => PropertyId::NonCustom(id.into()),
+                            PropertyDeclarationId::Custom(name) => PropertyId::Custom(name.clone()),
+                        };
+                        let mut block = PropertyDeclarationBlock::new();
+                        block.push(declaration, Importance::Normal);
+                        KeyframePropertyDeclaration { property_id, block }
+                    })
+                    .collect(),
+            })
+            .collect();
+        effect
+    }
 
     /// El elemento que se anima. Los pseudoelementos (`::before`…) aún no se admiten.
     pub(crate) fn target(&self) -> Option<DomRoot<Element>> {
@@ -457,6 +502,16 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         self.composite.get()
     }
 
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+    fn SetComposite(&self, cx: &mut JSContext, composite: CompositeOperation) {
+        self.composite.set(composite);
+        *self.resolved.borrow_mut() = None;
+        if let Some(animation) = self.upcast::<AnimationEffect>().animation() {
+            animation.take_effect_from_style(cx);
+            animation.changed(cx, false);
+        }
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes>
     fn GetKeyframes(
         &self,
@@ -567,6 +622,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
         *self.resolved.borrow_mut() = None;
         if let Some(animation) = self.upcast::<AnimationEffect>().animation() {
+            animation.take_effect_from_style(cx);
             animation.changed(cx, false);
         }
         Ok(())
@@ -630,13 +686,14 @@ fn process_a_keyframes_argument(
     }
 
     // Step 8. For each frame in processed keyframes, parse its easing.
-    if keyframes
-        .iter()
-        .any(|keyframe| parse_easing(document, &keyframe.easing_function.str()).is_none())
-    {
-        return Err(Error::Type(
-            c"\"easing\" is not a valid timing function".to_owned(),
-        ));
+    for keyframe in &mut keyframes {
+        let Some(easing) = parse_easing(document, &keyframe.easing_function.str()) else {
+            return Err(Error::Type(
+                c"\"easing\" is not a valid timing function".to_owned(),
+            ));
+        };
+        keyframe.easing_function =
+            DOMString::from(easing.to_computed_value_without_context().to_css_string());
     }
 
     compute_missing_keyframe_offsets(&mut keyframes);
@@ -733,7 +790,7 @@ fn process_property_indexed_keyframes(
                 );
             }
             if let Some(declaration) =
-                parse_single_property_declaration(property, &value.str(), &mut parser_context)
+                parse_single_property_declaration(&property, &value.str(), &mut parser_context)
             {
                 keyframes[position].declarations.push(declaration);
             }
@@ -766,7 +823,7 @@ fn process_property_indexed_keyframes(
 
 /// Lo que puede llevar un fotograma clave.
 enum Property {
-    Css(NonCustomPropertyId),
+    Css(PropertyId),
     Offset,
     Easing,
     Composite,
@@ -891,7 +948,7 @@ fn process_a_keyframe_like_object(
             let Property::Css(property) = property else {
                 return None;
             };
-            parse_single_property_declaration(property, &values.first()?.str(), &mut parser_context)
+            parse_single_property_declaration(&property, &values.first()?.str(), &mut parser_context)
         })
         .collect();
 
@@ -978,7 +1035,7 @@ fn get_property_declarations(
 
 /// Parses `input` as a value for `property`, returning `None` on failure.
 fn parse_single_property_declaration(
-    property: NonCustomPropertyId,
+    property: &PropertyId,
     input: &str,
     parser_context: &mut ParserContext<'_>,
 ) -> Option<KeyframePropertyDeclaration> {
@@ -990,7 +1047,7 @@ fn parse_single_property_declaration(
         .parse_entirely(|parser| {
             PropertyDeclaration::parse_into(
                 &mut declaration,
-                PropertyId::NonCustom(property),
+                property.clone(),
                 parser_context,
                 parser,
             )
@@ -1001,18 +1058,21 @@ fn parse_single_property_declaration(
     block.extend(declaration.drain(), Importance::Normal);
 
     Some(KeyframePropertyDeclaration {
-        property_id: PropertyId::NonCustom(property),
+        property_id: property.clone(),
         block,
     })
 }
 
 /// This is the inverse of <https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name>.
-fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<NonCustomPropertyId> {
-    // TODO: Step 1. If property follows the <custom-property-name> production, return property.
+fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<PropertyId> {
+    // Step 1. If property follows the <custom-property-name> production, return property.
+    if attribute_name.starts_with("--") {
+        return PropertyId::parse_enabled_for_all_content(attribute_name).ok();
+    }
 
     // Step 2. If property refers to the CSS float property, return the string "cssFloat".
     if attribute_name == "cssFloat" {
-        return Some(LonghandId::Float.into());
+        return Some(PropertyId::NonCustom(LonghandId::Float.into()));
     }
 
     // Step 3. If property refers to the CSS offset property, return the string "cssOffset".
@@ -1041,7 +1101,7 @@ fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<Non
     });
     IDL_ATTRIBUTE_TO_ANIMATED_PROPERTY_LOOKUP_TABLE
         .get(attribute_name)
-        .copied()
+        .map(|property| PropertyId::NonCustom(*property))
 }
 
 /// <https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name>
@@ -1050,6 +1110,13 @@ fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<Non
 /// Panics when the property name is empty or consists only of `-` characters.
 /// In general it is assumed that `property_name` is a CSS property.
 fn animation_property_name_to_idl_attribute_name(property_name: &str) -> String {
+    match property_name {
+        "float" => return "cssFloat".to_owned(),
+        "offset" => return "cssOffset".to_owned(),
+        name if name.starts_with("--") => return name.to_owned(),
+        _ => {},
+    }
+
     let mut idl_attribute_name = String::with_capacity(property_name.len());
 
     let mut chunks = property_name.split('-');

@@ -117,6 +117,7 @@ use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{
     IdleRequestCallback, IdleRequestOptions,
 };
 use crate::dom::window::idledeadline::{IDLE_DELAY, IdleCallback};
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentVisibilityState;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
 };
@@ -167,6 +168,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::fetchlaterresult::FetchLaterResult;
 use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::scheduler::Scheduler;
 use crate::dom::history::History;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
@@ -476,6 +478,12 @@ pub(crate) struct Window {
     /// no longer active or when the `WebView` that contains them is hidden.
     throttled: Cell<bool>,
 
+    /// Cambio local de Oxido: para `scroll-snap`. El próximo desplazamiento va en una dirección, no
+    /// a un sitio concreto.
+    next_scroll_has_direction: Cell<bool>,
+    /// La maquetación ha cambiado desde la última vez que se ajustaron los encajes.
+    layout_changed: Cell<bool>,
+
     /// A shared marker for the validity of any cached layout values. A value of true
     /// indicates that any such values remain valid; any new layout that invalidates
     /// those values will cause the marker to be set to false.
@@ -609,6 +617,12 @@ impl Window {
     fn stop_geolocation_watches(&self) {
         if let Some(geolocation) = self.maybe_geolocation() {
             geolocation.stop_all_watches();
+        }
+    }
+
+    pub(crate) fn release_wake_locks(&self, cx: &mut JSContext) {
+        if let Some(wake_lock) = self.navigator.get().and_then(|navigator| navigator.maybe_wake_lock()) {
+            wake_lock.release_all(cx);
         }
     }
 
@@ -1647,6 +1661,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.upcast::<GlobalScope>().ensure_indexeddb_factory(cx)
     }
 
+    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
+    fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<Scheduler> {
+        self.upcast::<GlobalScope>().ensure_scheduler(cx)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-customelements>
     fn CustomElements(&self, cx: &mut JSContext) -> DomRoot<CustomElementRegistry> {
         // Step 1: Assert: this's associated Document's custom element registry is
@@ -1839,10 +1858,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     fn QueueMicrotask(&self, cx: &JSContext, callback: RootedCallback<VoidFunction>) {
         ScriptThread::enqueue_microtask(
             cx,
-            Box::new(UserMicrotask {
-                callback: callback.to_traced(),
-                global: Dom::from_ref(&self.globalscope),
-            }),
+            Box::new(UserMicrotask::new(&callback, &self.globalscope)),
         );
     }
 
@@ -1986,13 +2002,16 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     fn RequestIdleCallback(
         &self,
         callback: RootedCallback<IdleRequestCallback>,
-        _options: &IdleRequestOptions,
+        options: &IdleRequestOptions,
     ) -> u32 {
+        let requested_at = self.with_timers(|timers| timers.now_for_runsteps());
         self.as_global_scope()
             .schedule_callback(
-                OneshotTimerCallback::Idle(IdleCallback {
-                    callback: callback.to_traced(),
-                }),
+                OneshotTimerCallback::Idle(IdleCallback::new(
+                    callback.to_traced(),
+                    requested_at,
+                    options.timeout,
+                )),
                 IDLE_DELAY,
             )
             .to_raw()
@@ -2267,7 +2286,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         options.top.replace(y + self.ScrollY(cx) as f64);
 
         // Step 5: Act as if the scroll() method was invoked with options as the only argument.
-        self.Scroll(cx, &options)
+        self.scroll_in_a_direction(|| self.Scroll(cx, &options));
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
@@ -2716,6 +2735,26 @@ impl Window {
         );
     }
 
+    pub(super) fn take_next_scroll_has_direction(&self) -> bool {
+        self.next_scroll_has_direction.take()
+    }
+
+    pub(super) fn take_layout_changed(&self) -> bool {
+        self.layout_changed.take()
+    }
+
+    pub(super) fn layout_has_snap_containers(&self) -> bool {
+        self.layout.borrow().has_snap_containers()
+    }
+
+    /// For the scrolls with an intended direction:
+    /// <https://drafts.csswg.org/css-scroll-snap-1/#scroll-types>
+    pub(crate) fn scroll_in_a_direction(&self, scroll: impl FnOnce()) {
+        self.next_scroll_has_direction.set(true);
+        scroll();
+        self.next_scroll_has_direction.set(false);
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#perform-a-scroll>
     pub(crate) fn perform_a_scroll(
         &self,
@@ -2728,7 +2767,28 @@ impl Window {
     ) {
         // Step 1. Abort any ongoing smooth scroll for box.
         let document = self.Document();
+        let was_scrolling = document.has_smooth_scroll(scroll_id);
         document.abort_smooth_scroll(scroll_id);
+
+        // Cambio local de Oxido: <https://drafts.csswg.org/css-scroll-snap-1/#choosing>
+        let (x, y) = self.snap_scroll_destination(cx, element, x, y);
+        self.scroll_to_snapped_position(cx, x, y, scroll_id, behavior, element);
+        if was_scrolling && !document.has_smooth_scroll(scroll_id) {
+            document.queue_scrollend(element);
+        }
+    }
+
+    /// The rest of <https://drafts.csswg.org/cssom-view/#perform-a-scroll>
+    pub(super) fn scroll_to_snapped_position(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+        scroll_id: ExternalScrollId,
+        behavior: ScrollBehavior,
+        element: Option<&Element>,
+    ) {
+        let document = self.Document();
 
         // Step 2. Resolve all pending scroll Promises whose scroll container is box with
         // an interrupted scroll result.
@@ -2795,6 +2855,7 @@ impl Window {
         let scroll_id = scroll.scroll_id;
         let current = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
         if (current.x - scroll.last.0).abs() > 1.5 || (current.y - scroll.last.1).abs() > 1.5 {
+            self.layout_changed.set(true);
             return None;
         }
         let progress = if self.throttled() {
@@ -2812,6 +2873,9 @@ impl Window {
             element.as_deref(),
         );
         if progress >= 1. {
+            // Lo que se haya movido entretanto se vuelve a encajar.
+            self.layout_changed.set(true);
+            self.Document().queue_scrollend(element.as_deref());
             return None;
         }
         let current = self.scroll_offset_query_with_external_scroll_id_no_reflow(scroll_id);
@@ -3061,6 +3125,13 @@ impl Window {
 
         document.update_animations_post_reflow();
 
+        if reflow_result
+            .reflow_phases_run
+            .intersects(ReflowPhasesRun::RanLayout | ReflowPhasesRun::BuiltStackingContextTree)
+        {
+            self.layout_changed.set(true);
+        }
+
         (
             reflow_result.reflow_phases_run,
             reflow_result.reflow_statistics,
@@ -3229,6 +3300,7 @@ impl Window {
     /// Trigger a reflow that is required by certain queries.
     pub(crate) fn layout_reflow(&self, cx: &mut JSContext, query_msg: QueryMsg) {
         self.reflow(cx, ReflowGoal::LayoutQuery(query_msg));
+        self.snap_after_layout(cx);
     }
 
     /// Trigger a reflow that is required by a certain queries.
@@ -3397,7 +3469,7 @@ impl Window {
         self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
     }
 
-    fn scroll_offset_query_with_external_scroll_id_no_reflow(
+    pub(super) fn scroll_offset_query_with_external_scroll_id_no_reflow(
         &self,
         external_scroll_id: ExternalScrollId,
     ) -> Vector2D<f32, LayoutPixel> {
@@ -3983,6 +4055,15 @@ impl Window {
         self.throttled.get()
     }
 
+    /// A [`Window`] is throttled while its tab is not the one shown.
+    pub(crate) fn system_visibility_state(&self) -> DocumentVisibilityState {
+        if self.throttled.get() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        }
+    }
+
     pub(crate) fn unminified_css_dir(&self) -> Option<String> {
         self.unminified_css_dir.borrow().clone()
     }
@@ -4065,7 +4146,8 @@ impl Window {
         if !changed_web_fonts.added_font_faces.is_empty() {
             fonts.switch_to_loading(cx);
 
-            for new_web_font in changed_web_fonts.added_font_faces {
+            // Llegan de mayor a menor prioridad; `document.fonts` va en el orden de la hoja.
+            for new_web_font in changed_web_fonts.added_font_faces.into_iter().rev() {
                 if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font)
                 {
                     fonts.add(cx, font_face);
@@ -4480,6 +4562,8 @@ impl Window {
             user_scripts,
             player_context,
             throttled: Cell::new(false),
+            next_scroll_has_direction: Default::default(),
+            layout_changed: Default::default(),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
             current_event: MutNullableDom::new(None),
             trusted_types: Default::default(),

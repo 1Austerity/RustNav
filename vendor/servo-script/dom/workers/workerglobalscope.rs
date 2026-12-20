@@ -82,6 +82,7 @@ use crate::dom::css::fontfaceset::FontFaceSet;
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::scheduler::Scheduler;
 use crate::dom::htmlscriptelement::{SCRIPT_JS_MIMES, Script};
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::performance::performance::Performance;
@@ -810,6 +811,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         self.upcast::<GlobalScope>().ensure_indexeddb_factory(cx)
     }
 
+    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
+    fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<Scheduler> {
+        self.upcast::<GlobalScope>().ensure_scheduler(cx)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-workerglobalscope-location>
     fn Location(&self, cx: &mut JSContext) -> DomRoot<WorkerLocation> {
         self.location
@@ -1071,10 +1077,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
     fn QueueMicrotask(&self, cx: &mut JSContext, callback: RootedCallback<VoidFunction>) {
         self.enqueue_microtask(
             cx,
-            Box::new(UserMicrotask {
-                callback: callback.to_traced(),
-                global: Dom::from_ref(&self.globalscope),
-            }),
+            Box::new(UserMicrotask::new(&callback, &self.globalscope)),
         );
     }
 

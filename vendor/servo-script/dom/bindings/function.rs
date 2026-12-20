@@ -41,7 +41,8 @@ macro_rules! native_raw_obj_fn {
                 )
             };
             let call_args = unsafe { CallArgs::from_vp(vp, argc) };
-            $call(&mut cx, call_args)
+            // Cambio local de Oxido: un fallo no puede atravesar el motor de JavaScript.
+            $crate::dom::bindings::panic::park_panics(false, || $call(&mut cx, call_args))
         }
         #[expect(unsafe_code)]
         #[allow(clippy::macro_metavars_in_unsafe)]

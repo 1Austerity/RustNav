@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cssparser::ToCss;
+use style_traits::ToCss as _;
 use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
 use js::context::NoGC;
 use layout_api::AnimatingImages;
@@ -27,17 +28,22 @@ use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
-    KeyframesIterationState, Transition,
+    KeyframesIterationState, ScriptControl, Transition, ZERO_DURATION,
 };
+use style::properties::animated_properties::AnimationValue;
+use style::properties::longhands::animation_direction::computed_value::single_value::T as AnimationDirection;
+use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
 use stylo_atoms::Atom;
 use timers::TimerId;
 
 use crate::dom::NodeFlags;
-use crate::dom::animation::Animation as ScriptAnimation;
+use crate::dom::animation::{Animation as ScriptAnimation, CssSource, CssState};
+use crate::dom::animationeffect::CssTiming;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::{FillMode, PlaybackDirection};
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
 use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::TransitionEventInit;
 use crate::dom::bindings::inheritance::Castable;
@@ -47,6 +53,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
 use crate::dom::element::Element;
 use crate::dom::event::Event;
+use crate::dom::keyframeeffect::CssKeyframe;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::window::Window;
@@ -90,6 +97,62 @@ pub(crate) struct AnimationManager {
 
     /// Cambio local de Oxido: las animaciones hechas con `animate()` que están en marcha.
     script_animations: DomRefCell<Vec<Dom<ScriptAnimation>>>,
+
+    /// Cambio local de Oxido: los objetos que la página ha pedido de sus animaciones CSS, mientras
+    /// el motor de estilos las conserve.
+    css_animations: DomRefCell<Vec<Dom<ScriptAnimation>>>,
+
+    /// Cambio local de Oxido: los elementos que apuntan qué propiedades han dejado de animar.
+    releasing_elements: DomRefCell<Vec<Dom<Element>>>,
+}
+
+/// Qué animaciones de un elemento interesan.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AnimationTarget {
+    /// Solo las del elemento, o solo las de un pseudoelemento suyo.
+    Only(Option<PseudoElement>),
+    /// Las del elemento y las de todos sus pseudoelementos.
+    All,
+}
+
+/// Una animación CSS que aún no ha terminado, para dársela a la página.
+struct CssAnimationEntry {
+    source: CssSource,
+    generation: u64,
+    name: String,
+    easing: String,
+    /// Vacío si la página ya tiene su objeto.
+    keyframes: Vec<CssKeyframe>,
+}
+
+fn css_direction(direction: AnimationDirection) -> PlaybackDirection {
+    match direction {
+        AnimationDirection::Normal => PlaybackDirection::Normal,
+        AnimationDirection::Reverse => PlaybackDirection::Reverse,
+        AnimationDirection::Alternate => PlaybackDirection::Alternate,
+        AnimationDirection::AlternateReverse => PlaybackDirection::Alternate_reverse,
+    }
+}
+
+fn css_fill(fill: AnimationFillMode) -> FillMode {
+    match fill {
+        AnimationFillMode::None => FillMode::None,
+        AnimationFillMode::Forwards => FillMode::Forwards,
+        AnimationFillMode::Backwards => FillMode::Backwards,
+        AnimationFillMode::Both => FillMode::Both,
+    }
+}
+
+fn css_keyframe<'a>(
+    offset: f64,
+    easing: String,
+    values: impl IntoIterator<Item = &'a AnimationValue>,
+) -> CssKeyframe {
+    CssKeyframe {
+        offset,
+        easing,
+        declarations: values.into_iter().map(AnimationValue::uncompute).collect(),
+    }
 }
 
 impl AnimationManager {
@@ -104,7 +167,321 @@ impl AnimationManager {
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
             script_animations: Default::default(),
+            css_animations: Default::default(),
+            releasing_elements: Default::default(),
         }
+    }
+
+    /// El elemento ha apuntado propiedades que `animate()` ya no anima. Se olvidan en cuanto se
+    /// calcule el estilo.
+    pub(crate) fn note_released_properties(&self, no_gc: &NoGC, element: &Element) {
+        self.releasing_elements
+            .safe_borrow_mut(no_gc)
+            .push(Dom::from_ref(element));
+    }
+
+    /// Las animaciones de `elements` (`getAnimations()`), por orden de composición: transiciones,
+    /// animaciones CSS y las de `animate()`.
+    pub(crate) fn animations_of(
+        &self,
+        cx: &mut js::context::JSContext,
+        elements: &[DomRoot<Element>],
+        target: AnimationTarget,
+        now: f64,
+    ) -> Vec<DomRoot<ScriptAnimation>> {
+        let pseudo_elements: &[Option<PseudoElement>] = match &target {
+            AnimationTarget::Only(pseudo_element) => std::slice::from_ref(pseudo_element),
+            AnimationTarget::All => &[
+                None,
+                Some(PseudoElement::Marker),
+                Some(PseudoElement::Before),
+                Some(PseudoElement::After),
+            ],
+        };
+        let (mut transitions, mut animations, mut scripted) = (Vec::new(), Vec::new(), Vec::new());
+        for element in elements {
+            if pseudo_elements[0].is_none() {
+                scripted.extend(
+                    element
+                        .script_animations()
+                        .into_iter()
+                        .filter(|animation| animation.is_relevant()),
+                );
+            }
+            if !element.upcast::<Node>().get_flag(NodeFlags::HAS_EVER_ANIMATED) {
+                continue;
+            }
+            for pseudo_element in pseudo_elements {
+                for entry in self.css_entries(element, *pseudo_element, now) {
+                    let list = if entry.source.is_transition {
+                        &mut transitions
+                    } else {
+                        &mut animations
+                    };
+                    list.push(self.css_animation_object(cx, element, entry));
+                }
+            }
+        }
+        scripted.sort_by_key(|animation| animation.sequence());
+        transitions.extend(animations);
+        transitions.extend(scripted);
+        transitions
+    }
+
+    fn css_entries(
+        &self,
+        element: &Element,
+        pseudo_element: Option<PseudoElement>,
+        now: f64,
+    ) -> Vec<CssAnimationEntry> {
+        let node = element.upcast::<Node>().to_opaque();
+        let sets = self.sets.sets.read();
+        let Some(set) = sets.get(&AnimationSetKey::new(node, pseudo_element)) else {
+            return Vec::new();
+        };
+        let source = |id, is_transition| CssSource {
+            node,
+            pseudo_element,
+            id,
+            is_transition,
+            has_own_effect: false,
+        };
+
+        let mut entries: Vec<_> = set
+            .transitions
+            .iter()
+            .filter(|transition| {
+                !matches!(
+                    transition.state,
+                    AnimationState::Canceled | AnimationState::Finished
+                ) && transition.script != ScriptControl::Detached &&
+                    !transition.has_ended(now)
+            })
+            .map(|transition| {
+                let property = &transition.property_animation;
+                let keyframes = if self.known_css_animation(transition.id).is_some() {
+                    Vec::new()
+                } else {
+                    let (from, to) = property.values();
+                    vec![
+                        css_keyframe(0., "linear".to_owned(), [from]),
+                        css_keyframe(1., "linear".to_owned(), [to]),
+                    ]
+                };
+                CssAnimationEntry {
+                    source: source(transition.id, true),
+                    generation: transition.generation,
+                    name: property.property_id().name().into_owned(),
+                    easing: property.timing_function().to_css_string(),
+                    keyframes,
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| (a.generation, &a.name).cmp(&(b.generation, &b.name)));
+
+        entries.extend(
+            set.animations
+                .iter()
+                .filter(|animation| {
+                    let fills_forwards = matches!(
+                        animation.fill_mode,
+                        AnimationFillMode::Forwards | AnimationFillMode::Both
+                    );
+                    animation.state != AnimationState::Canceled &&
+                        animation.script != ScriptControl::Detached &&
+                        (fills_forwards || !animation.has_ended(now))
+                })
+                .map(|animation| {
+                    let keyframes = if self.known_css_animation(animation.id).is_some() {
+                        Vec::new()
+                    } else {
+                        animation
+                            .keyframes()
+                            .map(|(offset, easing, values)| {
+                                css_keyframe(offset, easing.to_css_string(), values)
+                            })
+                            .collect()
+                    };
+                    CssAnimationEntry {
+                        source: source(animation.id, false),
+                        generation: 0,
+                        name: animation.name.to_string(),
+                        easing: "linear".to_owned(),
+                        keyframes,
+                    }
+                }),
+        );
+        entries
+    }
+
+    /// El objeto que la página ya tiene de una animación CSS.
+    fn known_css_animation(&self, id: u64) -> Option<DomRoot<ScriptAnimation>> {
+        self.css_animations
+            .borrow()
+            .iter()
+            .find(|animation| {
+                animation
+                    .css_source()
+                    .is_some_and(|source| source.id == id)
+            })
+            .map(|animation| animation.as_rooted())
+    }
+
+    fn css_animation_object(
+        &self,
+        cx: &mut js::context::JSContext,
+        element: &Element,
+        entry: CssAnimationEntry,
+    ) -> DomRoot<ScriptAnimation> {
+        let animation = match self.known_css_animation(entry.source.id) {
+            Some(animation) => animation,
+            None => {
+                let animation = ScriptAnimation::new_for_css(
+                    cx,
+                    element,
+                    entry.source,
+                    DOMString::from(entry.name),
+                    &entry.easing,
+                    entry.keyframes,
+                );
+                self.css_animations
+                    .safe_borrow_mut(cx.no_gc())
+                    .push(Dom::from_ref(&*animation));
+                animation
+            },
+        };
+        animation.sync_with_style(cx);
+        animation
+    }
+
+    /// Cómo va una animación CSS. `None` si el motor de estilos ya no la tiene.
+    pub(crate) fn css_state(&self, source: &CssSource, now: f64) -> Option<CssState> {
+        let sets = self.sets.sets.read();
+        let set = sets.get(&AnimationSetKey::new(source.node, source.pseudo_element))?;
+        if source.is_transition {
+            let transition = set.transitions.iter().find(|transition| {
+                transition.id == source.id && transition.state != AnimationState::Canceled
+            })?;
+            return Some(CssState {
+                control: transition.script,
+                local_time: transition.local_time(now) * 1000.,
+                is_paused: false,
+                is_pending: !transition.ticked,
+                timing: CssTiming {
+                    delay: transition.delay * 1000.,
+                    duration: transition.property_animation.duration * 1000.,
+                    iterations: 1.,
+                    direction: PlaybackDirection::Normal,
+                    fill: FillMode::Backwards,
+                },
+            });
+        }
+        let animation = set.animations.iter().find(|animation| {
+            animation.id == source.id && animation.state != AnimationState::Canceled
+        })?;
+        Some(CssState {
+            control: animation.script,
+            local_time: animation.local_time(now) * 1000.,
+            is_paused: matches!(animation.state, AnimationState::Paused(_)),
+            is_pending: !animation.ticked,
+            timing: CssTiming {
+                delay: animation.delay * 1000.,
+                duration: if animation.duration <= ZERO_DURATION {
+                    0.
+                } else {
+                    animation.duration * 1000.
+                },
+                iterations: match animation.iteration_state {
+                    KeyframesIterationState::Finite(_, max) => max,
+                    KeyframesIterationState::Infinite(_) => f64::INFINITY,
+                },
+                direction: css_direction(animation.direction),
+                fill: css_fill(animation.fill_mode),
+            },
+        })
+    }
+
+    /// La página cambia los tiempos de una animación CSS, la cancela o se queda con su efecto.
+    pub(crate) fn control_css_animation(
+        &self,
+        no_gc: &NoGC,
+        window: &Window,
+        node: &Node,
+        source: &CssSource,
+        control: ScriptControl,
+        now: f64,
+    ) {
+        let key = AnimationSetKey::new(source.node, source.pseudo_element);
+        let pipeline_id = window.pipeline_id();
+        {
+            let mut sets = self.sets.sets.write();
+            let Some(set) = sets.get_mut(&key) else {
+                return;
+            };
+            let is_cancelled = |state: &AnimationState| {
+                control == ScriptControl::Detached && *state != AnimationState::Finished
+            };
+            if source.is_transition {
+                let Some(transition) = set
+                    .transitions
+                    .iter_mut()
+                    .find(|transition| transition.id == source.id)
+                else {
+                    return;
+                };
+                if is_cancelled(&transition.state) {
+                    self.add_transition_event(
+                        &key,
+                        transition,
+                        TransitionOrAnimationEventType::TransitionCancel,
+                        now,
+                        pipeline_id,
+                    );
+                }
+                transition.set_script_control(control, now);
+            } else {
+                let Some(animation) = set
+                    .animations
+                    .iter_mut()
+                    .find(|animation| animation.id == source.id)
+                else {
+                    return;
+                };
+                if is_cancelled(&animation.state) {
+                    self.add_animation_event(
+                        &key,
+                        animation,
+                        TransitionOrAnimationEventType::AnimationCancel,
+                        now,
+                        pipeline_id,
+                    );
+                }
+                animation.set_script_control(control, now);
+            }
+        }
+        node.dirty(no_gc, NodeDamage::Style);
+        // Al menos un fotograma más, para avisar de lo que haya cambiado.
+        self.has_running_animations.set(true);
+        self.handle_animation_presence_or_pending_events_change(window);
+    }
+
+    /// Pone al día los objetos de las animaciones CSS y avisa de las que acaban.
+    fn tick_css_animations(&self, cx: &mut js::context::JSContext) {
+        if self.css_animations.borrow().is_empty() {
+            return;
+        }
+        let animations: Vec<_> = self
+            .css_animations
+            .borrow()
+            .iter()
+            .map(|animation| animation.as_rooted())
+            .collect();
+        for animation in &animations {
+            animation.tick_css(cx);
+        }
+        self.css_animations
+            .safe_borrow_mut(cx.no_gc())
+            .retain(|animation| animation.css_source().is_some());
     }
 
     pub(crate) fn animating_images(&self) -> Arc<RwLock<AnimatingImages>> {
@@ -122,6 +499,8 @@ impl AnimationManager {
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
         self.script_animations.borrow_mut().clear();
+        self.css_animations.borrow_mut().clear();
+        self.releasing_elements.borrow_mut().clear();
     }
 
     /// Sigue una animación de script mientras esté en marcha.
@@ -148,7 +527,7 @@ impl AnimationManager {
     }
 
     /// Las animaciones de script que están en marcha.
-    pub(crate) fn script_animations(&self) -> Vec<DomRoot<ScriptAnimation>> {
+    fn script_animations(&self) -> Vec<DomRoot<ScriptAnimation>> {
         self.script_animations
             .borrow()
             .iter()
@@ -159,6 +538,7 @@ impl AnimationManager {
     /// Avanza un fotograma las animaciones de script y avisa de las que acaban, antes de
     /// que se pinte nada: así la página puede dejar puesto el estilo final sin parpadeos.
     pub(crate) fn tick_script_animations(&self, window: &Window, cx: &mut js::context::JSContext) {
+        self.tick_css_animations(cx);
         let animations = self.script_animations();
         if animations.is_empty() {
             return;
@@ -204,13 +584,17 @@ impl AnimationManager {
         self.timeline_value_at_last_dirty
             .set(current_timeline_value);
 
-        let sets = self.sets.sets.read();
+        let mut sets = self.sets.sets.write();
         let rooted_nodes = self.rooted_animation_nodes.borrow();
-        for node in sets
-            .keys()
-            .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
-        {
-            node.dirty(no_gc, NodeDamage::Style);
+        for (key, set) in sets.iter_mut() {
+            // Cambio local de Oxido: las que ya han terminado o están paradas no cambian nada.
+            let needs_restyle = std::mem::take(&mut set.needs_restyle);
+            if !needs_restyle && !set.needs_animation_ticks() {
+                continue;
+            }
+            if let Some(node) = rooted_nodes.get(&NoTrace(key.node)) {
+                node.dirty(no_gc, NodeDamage::Style);
+            }
         }
 
         true
@@ -221,6 +605,22 @@ impl AnimationManager {
         let mut sets = self.sets.sets.write();
 
         for (key, set) in sets.iter_mut() {
+            // Cambio local de Oxido: primero, las que llevan el tiempo que ha puesto la página.
+            for transition in &mut set.transitions {
+                transition.tick(now);
+            }
+            for animation in &mut set.animations {
+                if animation.tick(now) {
+                    self.add_animation_event(
+                        key,
+                        animation,
+                        TransitionOrAnimationEventType::AnimationIteration,
+                        now,
+                        pipeline_id,
+                    );
+                }
+            }
+
             self.start_pending_animations(key, set, now, pipeline_id);
 
             // When necessary, iterate our running animations to the next iteration.
@@ -277,6 +677,9 @@ impl AnimationManager {
     ///  - Root any nodes with newly animating images
     ///  - Schedule an image update for newly animating images
     pub(crate) fn do_post_reflow_update(&self, window: &Window, now: f64) {
+        for element in self.releasing_elements.borrow_mut().drain(..) {
+            element.clear_released_script_properties();
+        }
         let mut sets = self.sets.sets.write();
         {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
@@ -483,6 +886,7 @@ impl AnimationManager {
         for animation in set.animations.iter_mut() {
             if animation.state == AnimationState::Running && animation.has_ended(now) {
                 animation.state = AnimationState::Finished;
+                set.needs_restyle = true;
                 self.add_animation_event(
                     key,
                     animation,
@@ -496,6 +900,7 @@ impl AnimationManager {
         for transition in set.transitions.iter_mut() {
             if transition.state == AnimationState::Running && transition.has_ended(now) {
                 transition.state = AnimationState::Finished;
+                set.needs_restyle = true;
                 self.add_transition_event(
                     key,
                     transition,
@@ -518,7 +923,9 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         for transition in &set.transitions {
-            if transition.state == AnimationState::Canceled {
+            if transition.state == AnimationState::Canceled &&
+                transition.script != ScriptControl::Detached
+            {
                 self.add_transition_event(
                     key,
                     transition,
@@ -530,7 +937,9 @@ impl AnimationManager {
         }
 
         for animation in &set.animations {
-            if animation.state == AnimationState::Canceled {
+            if animation.state == AnimationState::Canceled &&
+                animation.script != ScriptControl::Detached
+            {
                 self.add_animation_event(
                     key,
                     animation,
@@ -677,6 +1086,11 @@ impl AnimationManager {
             _ => unreachable!(),
         }
         .abs();
+        let elapsed_time = if animation.duration <= ZERO_DURATION {
+            0.
+        } else {
+            elapsed_time
+        };
 
         self.pending_events
             .borrow_mut()

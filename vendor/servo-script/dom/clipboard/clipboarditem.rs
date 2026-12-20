@@ -135,6 +135,17 @@ impl ClipboardItem {
     }
 }
 
+impl ClipboardItem {
+    /// Cambio local de Oxido: lo que haya con este tipo, para `Clipboard.write()`.
+    pub(super) fn data(&self, cx: &mut JSContext, main: &str, sub: &str) -> Option<RootedPromise> {
+        self.representations
+            .borrow()
+            .iter()
+            .find(|found| !found.is_custom && found.mime_type.matches(main, sub))
+            .map(|found| found.data.root(cx))
+    }
+}
+
 impl ClipboardItemMethods<crate::DomTypeHolder> for ClipboardItem {
     /// <https://w3c.github.io/clipboard-apis/#dom-clipboarditem-clipboarditem>
     fn Constructor(

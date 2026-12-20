@@ -164,6 +164,32 @@ impl FontFaceSet {
         }
     }
 
+    /// Cambio local de Oxido: ver `ScriptThread::anunciar_letras_cargadas`.
+    pub(crate) fn css_fonts_finished(
+        &self,
+        cx: &mut JSContext,
+        finished: Vec<(ServoArc<FontFaceRuleInfo>, bool)>,
+    ) {
+        for (rule, loaded) in finished {
+            let face = self
+                .set_entries
+                .borrow()
+                .iter()
+                .find(|entry| entry.is_connected_to_font_face_rule(&rule))
+                .map(|entry| entry.as_rooted());
+            let Some(face) = face else {
+                continue;
+            };
+            let list = if loaded {
+                &self.loaded_fonts
+            } else {
+                &self.failed_fonts
+            };
+            list.safe_borrow_mut(cx.no_gc()).push(Dom::from_ref(&*face));
+            face.css_load_finished(cx, loaded);
+        }
+    }
+
     /// Removes a face from the [[LoadingFonts]] list, returning true if it was in the list.
     fn remove_from_loading_fonts(&self, cx: &mut JSContext, target: &FontFace) -> bool {
         let mut loading_fonts = self.loading_fonts.safe_borrow_mut(cx.no_gc());
@@ -364,7 +390,11 @@ impl FontFaceSet {
         for font in self.set_entries.borrow().iter() {
             let font_face_rule = font.css_font_face_rule();
             let Some(font_face_rule) = font_face_rule.as_ref() else {
-                // FIXME: Don't ignore font faces that are not css-connected here.
+                // Cambio local de Oxido: también cuentan las que la página creó con `new FontFace`.
+                let family = font.Family().to_string();
+                if family.trim_matches(['"', '\'']).eq_ignore_ascii_case(&target_family.name) {
+                    matching_fonts.push(font.as_rooted());
+                }
                 continue;
             };
 
@@ -565,6 +595,18 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
                     .iter()
                     .map(|font_face| font_face.as_rooted())
                     .collect();
+                // Cambio local de Oxido: si no se pudo cargar ninguna, la promesa falla.
+                if !font_face_objects.is_empty() &&
+                    font_face_objects
+                        .iter()
+                        .all(|font_face| font_face.Status() == FontFaceLoadStatus::Error)
+                {
+                    self.load_promise.reject_error(
+                        cx,
+                        Error::Network(Some("Failed to load font data".into())),
+                    );
+                    return;
+                }
                 self.load_promise.resolve_native(cx, &font_face_objects);
             }
         }
@@ -592,6 +634,11 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
 
                 // Step 4.1. For all of the font faces in the font face list, call their load()
                 // method.
+                for font_face in &font_face_objects {
+                    if font_face.Status() == FontFaceLoadStatus::Unloaded {
+                        font_face.Load(cx);
+                    }
+                }
                 // Step 4.2. Resolve promise with the result of waiting for all of the
                 // [[FontStatusPromise]]s of each font face in the font face list, in order.
                 //

@@ -379,7 +379,8 @@ impl FetchResponseListener for StylesheetContext {
         network_listener::submit_timing(cx, global, &self, &status, &timing);
 
         let document = self.document.root();
-        let Some(metadata) = self.metadata.as_ref() else {
+        // Cambio local de Oxido: una hoja a medias tampoco vale.
+        let Some(metadata) = self.metadata.as_ref().filter(|_| status.is_ok()) else {
             let empty_stylesheet = self.empty_stylesheet(&document);
             self.do_post_parse_tasks(false, empty_stylesheet, cx);
             return;

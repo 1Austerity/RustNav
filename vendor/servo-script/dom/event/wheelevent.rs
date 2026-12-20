@@ -38,6 +38,16 @@ pub(crate) struct WheelEvent {
 }
 
 impl WheelEvent {
+    /// Cambio local de Oxido: en las unidades antiguas una muesca de la rueda son 120, y
+    /// al revés. La ventana manda 76 píxeles por muesca.
+    fn legacy_delta(&self, delta: f64) -> i32 {
+        let notches = match self.delta_mode.get() {
+            0 => delta / 76.,
+            _ => delta / 3.,
+        };
+        (-notches * 120.).round() as i32
+    }
+
     fn new_inherited() -> WheelEvent {
         WheelEvent {
             mouseevent: MouseEvent::new_inherited(),
@@ -258,6 +268,24 @@ impl WheelEventMethods<crate::DomTypeHolder> for WheelEvent {
     /// <https://w3c.github.io/uievents/#widl-WheelEvent-deltaMode>
     fn DeltaMode(&self) -> u32 {
         self.delta_mode.get()
+    }
+
+    /// Cambio local de Oxido.
+    fn WheelDelta(&self) -> i32 {
+        match self.WheelDeltaY() {
+            0 => self.WheelDeltaX(),
+            vertical => vertical,
+        }
+    }
+
+    /// Cambio local de Oxido.
+    fn WheelDeltaX(&self) -> i32 {
+        self.legacy_delta(*self.delta_x.get())
+    }
+
+    /// Cambio local de Oxido.
+    fn WheelDeltaY(&self) -> i32 {
+        self.legacy_delta(*self.delta_y.get())
     }
 
     /// <https://w3c.github.io/uievents/#widl-WheelEvent-initWheelEvent>

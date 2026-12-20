@@ -53,12 +53,14 @@ use crate::dom::audio::channelsplitternode::ChannelSplitterNode;
 use crate::dom::audio::constantsourcenode::ConstantSourceNode;
 use crate::dom::audio::convolvernode::ConvolverNode;
 use crate::dom::audio::delaynode::DelayNode;
+use crate::dom::audio::dynamicscompressornode::DynamicsCompressorNode;
 use crate::dom::audio::gainnode::GainNode;
 use crate::dom::audio::iirfilternode::IIRFilterNode;
 use crate::dom::audio::oscillatornode::OscillatorNode;
 use crate::dom::audio::pannernode::PannerNode;
 use crate::dom::audio::periodicwave::PeriodicWave;
 use crate::dom::audio::stereopannernode::StereoPannerNode;
+use crate::dom::audio::waveshapernode::WaveShaperNode;
 use crate::dom::bindings::buffer_source::HeapBufferSource;
 use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnalyserNodeBinding::AnalyserOptions;
@@ -73,6 +75,12 @@ use crate::dom::bindings::codegen::Bindings::BiquadFilterNodeBinding::BiquadFilt
 use crate::dom::bindings::codegen::Bindings::ChannelMergerNodeBinding::ChannelMergerOptions;
 use crate::dom::bindings::codegen::Bindings::ChannelSplitterNodeBinding::ChannelSplitterOptions;
 use crate::dom::bindings::codegen::Bindings::ConstantSourceNodeBinding::ConstantSourceOptions;
+use crate::dom::bindings::codegen::Bindings::DynamicsCompressorNodeBinding::{
+    DynamicsCompressorNodeMethods, DynamicsCompressorOptions,
+};
+use crate::dom::bindings::codegen::Bindings::WaveShaperNodeBinding::{
+    WaveShaperNodeMethods, WaveShaperOptions,
+};
 use crate::dom::bindings::codegen::Bindings::GainNodeBinding::GainOptions;
 use crate::dom::bindings::codegen::Bindings::IIRFilterNodeBinding::IIRFilterOptions;
 use crate::dom::bindings::codegen::Bindings::OscillatorNodeBinding::OscillatorOptions;
@@ -132,6 +140,8 @@ pub(crate) struct BaseAudioContext {
     /// been "closed()".
     state: Cell<AudioContextState>,
     channel_count: u32,
+    /// Cambio local de Oxido: se pondrá en marcha cuando el usuario toque la página.
+    waiting_for_user: Cell<bool>,
 }
 
 impl BaseAudioContext {
@@ -163,7 +173,27 @@ impl BaseAudioContext {
             sample_rate,
             state: Cell::new(AudioContextState::Suspended),
             channel_count: channel_count.into(),
+            waiting_for_user: Cell::new(false),
         })
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn wait_for_user(&self) {
+        self.waiting_for_user.set(true);
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn stop_waiting_for_user(&self) {
+        self.waiting_for_user.set(false);
+    }
+
+    /// Cambio local de Oxido: muchos juegos crean el contexto al cargar y no vuelven a
+    /// ocuparse de él.
+    pub(crate) fn resume_if_waiting_for_user(&self) {
+        if self.waiting_for_user.get() && self.global().as_window().has_sticky_activation() {
+            self.waiting_for_user.set(false);
+            self.resume();
+        }
     }
 
     /// Tells whether this is an OfflineAudioContext or not.
@@ -419,6 +449,33 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         let mut options = DelayOptions::empty();
         options.maxDelayTime = max_delay_time;
         DelayNode::Constructor(cx, self.global().as_window(), None, self, &options)
+    }
+
+    /// Cambio local de Oxido.
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createdynamicscompressor>
+    fn CreateDynamicsCompressor(
+        &self,
+        cx: &mut JSContext,
+    ) -> Fallible<DomRoot<DynamicsCompressorNode>> {
+        DynamicsCompressorNode::Constructor(
+            cx,
+            self.global().as_window(),
+            None,
+            self,
+            &DynamicsCompressorOptions::empty(),
+        )
+    }
+
+    /// Cambio local de Oxido.
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createwaveshaper>
+    fn CreateWaveShaper(&self, cx: &mut JSContext) -> Fallible<DomRoot<WaveShaperNode>> {
+        WaveShaperNode::Constructor(
+            cx,
+            self.global().as_window(),
+            None,
+            self,
+            &WaveShaperOptions::empty(),
+        )
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createpanner>

@@ -14,28 +14,42 @@ use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{
     IdleDeadlineMethods, IdleRequestCallback,
 };
+use crate::dom::bindings::codegen::Bindings::SchedulerBinding::TaskPriority;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::schedulingstate::SchedulingState;
 
 /// Lo que se espera antes de dar por ocioso el hilo. Lo que ya estuviera en la cola pasa antes.
 pub(crate) const IDLE_DELAY: Duration = Duration::from_millis(4);
 /// El tiempo que se ofrece a cada llamada, algo menos que un fotograma.
 const IDLE_PERIOD: Duration = Duration::from_millis(12);
+/// Con más retraso que este (lo que dan de sí los temporizadores del sistema), el hilo no estaba
+/// ocioso: tenía otras cosas que hacer.
+const BUSY_DELAY: Duration = Duration::from_millis(25);
+/// Lo más que se espera a que el hilo esté ocioso, aunque la página no haya puesto límite.
+const MAX_WAIT: Duration = Duration::from_secs(1);
 
 #[dom_struct]
 pub(crate) struct IdleDeadline {
     reflector_: Reflector,
     deadline: Instant,
+    did_timeout: bool,
 }
 
 impl IdleDeadline {
-    fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<IdleDeadline> {
+    fn new(cx: &mut JSContext, global: &GlobalScope, did_timeout: bool) -> DomRoot<IdleDeadline> {
+        let period = if did_timeout {
+            Duration::ZERO
+        } else {
+            IDLE_PERIOD
+        };
         reflect_dom_object(
             cx,
             Box::new(IdleDeadline {
                 reflector_: Reflector::new(),
-                deadline: Instant::now() + IDLE_PERIOD,
+                deadline: Instant::now() + period,
+                did_timeout,
             }),
             global,
         )
@@ -51,19 +65,56 @@ impl IdleDeadlineMethods<crate::DomTypeHolder> for IdleDeadline {
 
     /// <https://w3c.github.io/requestidlecallback/#the-didtimeout-attribute>
     fn DidTimeout(&self) -> bool {
-        false
+        self.did_timeout
     }
 }
 
 /// Una llamada pendiente de `requestIdleCallback`.
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct IdleCallback {
-    pub(crate) callback: TracedCallback<IdleRequestCallback>,
+    callback: TracedCallback<IdleRequestCallback>,
+    requested_at: Instant,
+    /// Lo que la página está dispuesta a esperar.
+    timeout: Option<Duration>,
+    did_timeout: bool,
 }
 
 impl IdleCallback {
+    pub(crate) fn new(
+        callback: TracedCallback<IdleRequestCallback>,
+        requested_at: Instant,
+        timeout: Option<u32>,
+    ) -> Self {
+        Self {
+            callback,
+            requested_at,
+            timeout: timeout
+                .filter(|timeout| *timeout > 0)
+                .map(|timeout| Duration::from_millis(timeout.into())),
+            did_timeout: false,
+        }
+    }
+
+    pub(crate) fn did_timeout(&self) -> bool {
+        self.did_timeout
+    }
+
+    /// Le toca, con `delay` de retraso. Dice si tiene que esperar a que el hilo esté ocioso.
+    pub(crate) fn must_wait(&mut self, now: Instant, delay: Duration) -> bool {
+        if delay < BUSY_DELAY {
+            return false;
+        }
+        let waited = now.saturating_duration_since(self.requested_at);
+        self.did_timeout = self.timeout.is_some_and(|timeout| waited >= timeout);
+        !self.did_timeout && waited < MAX_WAIT
+    }
+
     pub(crate) fn invoke(self, cx: &mut JSContext, global: &GlobalScope) {
-        let deadline = IdleDeadline::new(cx, global);
+        let deadline = IdleDeadline::new(cx, global, self.did_timeout);
+        // <https://wicg.github.io/scheduling-apis/#sec-patches-invoke-idle-callbacks>
+        let scheduler = global.ensure_scheduler(cx);
+        let state = SchedulingState::new(cx, &scheduler, None, TaskPriority::Background, None);
+        let _scope = SchedulingState::enter(Some(&state));
         let _ = self
             .callback
             .Call__(cx, &deadline, ExceptionHandling::Report);

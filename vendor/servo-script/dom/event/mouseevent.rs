@@ -83,6 +83,10 @@ pub(crate) struct MouseEvent {
 
     #[no_trace]
     point_in_target: Cell<Option<Point2D<f32, CSSPixel>>>,
+
+    /// Cambio local de Oxido: cuánto se ha movido el ratón.
+    #[no_trace]
+    movement: Cell<Point2D<i32, CSSPixel>>,
 }
 
 impl MouseEvent {
@@ -96,6 +100,7 @@ impl MouseEvent {
             button: Cell::new(MouseButton::Primary),
             buttons: Cell::new(MouseButtons::empty()),
             point_in_target: Cell::new(None),
+            movement: Cell::new(Default::default()),
         }
     }
 
@@ -384,6 +389,9 @@ impl MouseEvent {
         );
 
         pointer_event.upcast::<Event>().set_composed(composed);
+        pointer_event
+            .upcast::<MouseEvent>()
+            .set_movement(self.movement.get());
 
         pointer_event
     }
@@ -456,6 +464,11 @@ impl MouseEvent {
         pointer_event
     }
 
+    /// Cambio local de Oxido.
+    pub(crate) fn set_movement(&self, movement: Point2D<i32, CSSPixel>) {
+        self.movement.set(movement);
+    }
+
     pub(crate) fn button(&self) -> MouseButton {
         self.button.get()
     }
@@ -506,7 +519,18 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         event
             .upcast::<Event>()
             .set_composed(init.parent.parent.parent.composed);
+        event.set_movement(Point2D::new(init.movementX, init.movementY));
         Ok(event)
+    }
+
+    /// <https://w3c.github.io/pointerlock/#dom-mouseevent-movementx>
+    fn MovementX(&self) -> i32 {
+        self.movement.get().x
+    }
+
+    /// <https://w3c.github.io/pointerlock/#dom-mouseevent-movementy>
+    fn MovementY(&self) -> i32 {
+        self.movement.get().y
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-screenx>

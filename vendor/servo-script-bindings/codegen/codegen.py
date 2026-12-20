@@ -1098,32 +1098,46 @@ def getJSToNativeConversionInfo(
         else:
             unwrapFailureCode = failureCode
 
-        typeName = type.unroll().name  # unroll because it may be nullable
-
         # For safety, we want to return types that are already rooted so callers
         # don't have to think about it.
         require_heap_root = isMember == "Union" or sourceDescription == "return value"
 
-        if require_heap_root:
-            typeName = f"Heap{typeName}"
-            map_call = ".map(RootedTraceableBox::new)"
+        # Cambio local de Oxido: sin [AllowShared], la memoria compartida es siempre un TypeError, también
+        # en las uniones (https://webidl.spec.whatwg.org/#es-buffer-source-types).
+        typeName = typed_array_native_type(type.unroll(), require_heap_root)
+        map_call = ".map(RootedTraceableBox::new)" if require_heap_root else ""
+        if type.unroll().hasAllowShared():
+            rejectShared = ""
         else:
-            map_call = ""
+            rejectShared = fill(
+                """
+                if crate::buffer_source::is_shared_buffer_source($${val}.get().to_object()) {
+                    throw_type_error(cx, c"${source} may not be backed by shared memory.");
+                    $*{exceptionCode}
+                }
+                """,
+                source="value" if isMember == "Union" else sourceDescription,
+                exceptionCode=f"{exceptionCode}\n",
+            )
 
         templateBody = fill(
             f"""
-            match typedarray::${{ty}}::from($${{val}}.get().to_object()){map_call} {{
-                Ok(val) => val,
-                Err(()) => {{
-                    $*{{failureCode}}
+            {{
+                $*{{rejectShared}}
+                match ${{ty}}::from($${{val}}.get().to_object()){map_call} {{
+                    Ok(val) => val,
+                    Err(()) => {{
+                        $*{{failureCode}}
+                    }}
                 }}
             }}
             """,
             ty=typeName,
+            rejectShared=rejectShared,
             failureCode=f"{unwrapFailureCode}\n",
         )
 
-        declType = CGGeneric(f"typedarray::{typeName}")
+        declType = CGGeneric(typeName)
         if require_heap_root:
             declType = CGWrapper(declType, pre="RootedTraceableBox<", post=">")
 
@@ -4864,7 +4878,8 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
             let cx = &mut cx;
             return exception_to_promise(cx, (*args).rval());
             """,
-                methodName=self.method.identifier.name,
+                # Cambio local de Oxido: `yield` es una palabra reservada en Rust.
+                methodName=CGDictionary.makeMemberName(self.method.identifier.name),
                 args=", ".join(arg.name for arg in self.args),
             )
         )
@@ -6091,7 +6106,7 @@ def getUnionTypeTemplateVars(type: IDLType, descriptorProvider: DescriptorProvid
         typeName = "Heap<*mut JSObject>"
     elif is_typed_array(type):
         name = type.name
-        typeName = f"typedarray::Heap{name}"
+        typeName = typed_array_native_type(type, heap=True)
     elif type.isCallback():
         name = type.name
         typeName = f"{name}<D>"
@@ -9095,6 +9110,14 @@ def is_typed_array(t: IDLType) -> bool:
     assert isinstance(t, IDLObject), (t, type(t))
 
     return t.isTypedArray() or t.isArrayBuffer() or t.isArrayBufferView()
+
+
+def typed_array_native_type(t: IDLType, heap: bool) -> str:
+    """Cambio local de Oxido: con [AllowShared], un tipo que no da acceso directo a los datos."""
+    name = f"Heap{t.name}" if heap else t.name
+    if t.hasAllowShared():
+        return f"crate::buffer_source::MaybeShared{name}"
+    return f"typedarray::{name}"
 
 
 def type_needs_auto_root(t: IDLType) -> bool:

@@ -136,6 +136,9 @@ static ISO_8859_8_CSS: &[u8] = include_bytes!("./stylesheets/iso-8859-8.css");
 
 /// Information needed by layout.
 pub struct LayoutThread {
+    /// Cambio local de Oxido: alguna caja ha tenido `scroll-snap-type`.
+    has_snap_containers: Arc<std::sync::atomic::AtomicBool>,
+
     /// The ID of the pipeline that we belong to.
     id: PipelineId,
 
@@ -530,6 +533,11 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn has_snap_containers(&self) -> bool {
+        self.has_snap_containers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn query_scroll_container(
         &self,
         node: Option<TrustedNodeAddress>,
@@ -931,6 +939,7 @@ impl LayoutThread {
         };
 
         LayoutThread {
+            has_snap_containers: Default::default(),
             id: config.id,
             webview_id: config.webview_id,
             url: config.url,
@@ -1483,6 +1492,7 @@ impl LayoutThread {
             ),
             font_context: self.font_context.clone(),
             iframe_sizes: Mutex::default(),
+            has_snap_containers: self.has_snap_containers.clone(),
             allow_parallel_layout: rayon_pool.is_some(),
             image_resolver: image_resolver.clone(),
             painter_id: self.webview_id.into(),

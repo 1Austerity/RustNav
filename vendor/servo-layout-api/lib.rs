@@ -428,6 +428,8 @@ pub trait Layout {
     )>;
     fn hit_test(&self, flags: HitTestFlags, point: LayoutPoint) -> HitTestResult;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
+    /// Cambio local de Oxido: si alguna caja ha tenido `scroll-snap-type`.
+    fn has_snap_containers(&self) -> bool;
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.

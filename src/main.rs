@@ -16,6 +16,7 @@ mod seguridad;
 mod teclado;
 mod ui;
 mod ventana;
+mod sonido;
 mod video;
 
 use std::cell::Cell;
@@ -24,11 +25,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use servo::{
-    EventLoopWaker, Opts, PrefValue, Preferences, ServoBuilder, UserContentManager, UserScript,
+    EventLoopWaker, GamepadEvent, GamepadIndex, GamepadInputBounds,
+    GamepadSupportedHapticEffects, GamepadUpdateType, Opts, PrefValue, Preferences, ServoBuilder, UserContentManager, UserScript,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
-use winit::event::{StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::WindowId;
 
@@ -47,6 +49,7 @@ const PAGINAS_EN_MEMORIA: i64 = 3;
 /// Funciones web que Servo trae desactivadas y que muchos sitios necesitan.
 const FUNCIONES_WEB: &[&str] = &[
     "dom_adoptedstylesheet_enabled",
+    "dom_async_clipboard_enabled",
     "dom_composition_event_enabled",
     "dom_entries_api_enabled",
     "dom_exec_command_enabled",
@@ -59,8 +62,10 @@ const FUNCIONES_WEB: &[&str] = &[
     "dom_sanitizer_enabled",
     "dom_storage_manager_api_enabled",
     "dom_visual_viewport_enabled",
+    "dom_wakelock_enabled",
     "dom_web_animations_enabled",
     "dom_webgl2_enabled",
+    "dom_webgpu_enabled",
     "layout_css_aspect_ratio_enabled",
     "layout_css_backdrop_filter_enabled",
     "layout_css_columns_enabled",
@@ -105,6 +110,9 @@ impl App {
         let almacen = Almacen::abrir(Almacen::carpeta_predeterminada(), self.privado);
 
         let mut opciones = Opts::default();
+        // De fábrica, el motor termina el proceso entero en cuanto falla una página: está pensado
+        // para sus propias pruebas. Aquí solo se pierde esa página (ver `Aviso::Fallo`).
+        opciones.hard_fail = false;
         if self.privado {
             opciones.temporary_storage = true;
         } else {
@@ -160,7 +168,13 @@ impl App {
             preferencias.js_disable_jit = true;
             preferencias.js_wasm_enabled = false;
             preferencias.dom_webgl2_enabled = false;
+            preferencias.dom_webgpu_enabled = false;
             preferencias.dom_offscreen_canvas_enabled = false;
+        }
+        // Para provocar el fallo de una página (ver tests/fallos.rs).
+        #[cfg(feature = "pruebas")]
+        if std::env::var_os("RUSTNAV_FALLOS").is_some() {
+            preferencias.dom_servo_helpers_enabled = true;
         }
         let herramientas = almacen.ajustes.herramientas_desarrollo
             && !almacen.ajustes.seguridad_reforzada;
@@ -185,6 +199,13 @@ impl App {
             include_str!("compat.js").into(),
             None,
         )));
+        // Para diagnosticar una página desde su primera línea.
+        #[cfg(feature = "pruebas")]
+        if let Some(codigo) = std::env::var_os("RUSTNAV_INICIO")
+            .and_then(|ruta| std::fs::read_to_string(ruta).ok())
+        {
+            contenidos.add_script(Rc::new(UserScript::new(codigo, None)));
+        }
 
         Nucleo {
             servo,
@@ -367,6 +388,12 @@ impl ApplicationHandler<Evento> for App {
                     self.repintar_todo();
                 }
             },
+            Evento::Mando(suceso) => {
+                for ventana in &mut self.ventanas {
+                    ventana.mando(&suceso);
+                }
+                self.procesar_motor(bucle);
+            },
             Evento::Repintar(espera) => {
                 // Las peticiones inmediatas las resuelve el propio redibujado.
                 if !espera.is_zero() && espera < Duration::from_secs(3600) {
@@ -418,7 +445,21 @@ impl ApplicationHandler<Evento> for App {
         self.procesar_motor(bucle);
     }
 
+    fn device_event(&mut self, bucle: &ActiveEventLoop, _: DeviceId, evento: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = evento
+            && puntero::activa()
+        {
+            for ventana in &mut self.ventanas {
+                ventana.mover_capturado(delta);
+            }
+            self.procesar_motor(bucle);
+        }
+    }
+
     fn about_to_wait(&mut self, bucle: &ActiveEventLoop) {
+        for ventana in &mut self.ventanas {
+            ventana.revisar_captura();
+        }
         let cuando = self
             .repintar_en
             .map_or(self.mantenimiento_en, |t| t.min(self.mantenimiento_en));
@@ -430,6 +471,37 @@ impl ApplicationHandler<Evento> for App {
         // Al destruirse, el motor guarda cookies y demás datos del perfil.
         self.nucleo = None;
     }
+}
+
+/// Lleva al bucle de la ventana lo que se hace con los mandos de juego.
+fn vigilar_mandos(proxy: EventLoopProxy<Evento>) {
+    use medios::mandos::Cambio;
+    medios::mandos::vigilar(move |mando, cambio| {
+        let mando = GamepadIndex(mando);
+        let suceso = match cambio {
+            Cambio::Conectado => GamepadEvent::Connected(
+                mando,
+                // El nombre por el que los juegos reconocen la disposición de los botones.
+                "Xbox 360 Controller (XInput STANDARD GAMEPAD)".into(),
+                GamepadInputBounds {
+                    axis_bounds: (-1.0, 1.0),
+                    button_bounds: (0.0, 1.0),
+                },
+                GamepadSupportedHapticEffects {
+                    supports_dual_rumble: true,
+                    supports_trigger_rumble: false,
+                },
+            ),
+            Cambio::Desconectado => GamepadEvent::Disconnected(mando),
+            Cambio::Eje(eje, valor) => {
+                GamepadEvent::Updated(mando, GamepadUpdateType::Axis(eje, valor))
+            },
+            Cambio::Boton(boton, valor) => {
+                GamepadEvent::Updated(mando, GamepadUpdateType::Button(boton, valor))
+            },
+        };
+        proxy.send_event(Evento::Mando(suceso)).is_ok()
+    });
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -452,6 +524,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "no se pudo preparar el cifrado TLS")?;
 
     let bucle = EventLoop::<Evento>::with_user_event().build()?;
+    vigilar_mandos(bucle.create_proxy());
     let mut app = App {
         proxy: bucle.create_proxy(),
         privado,

@@ -272,6 +272,7 @@ impl GlobalScope {
                 rooted!(&in(cx) let mut fallback_value = UndefinedValue());
                 let return_value = return_value.unwrap_or_else(|| fallback_value.handle_mut());
                 result = unsafe { JS_ExecuteScript(cx, record, return_value) };
+                maybe_resume_unwind();
             }
 
             // Step 8. If evaluationStatus is an abrupt completion, then:
@@ -315,8 +316,6 @@ impl GlobalScope {
                 }
             }
 
-            maybe_resume_unwind();
-
             // Step 10. If evaluationStatus is a normal completion, then return evaluationStatus.
             if result {
                 return Ok(());
@@ -345,6 +344,7 @@ impl GlobalScope {
         // Step 2. Check if we can run script with settings. If this returns "do not run", then
         // return a promise resolved with undefined.
         if !self.can_run_script() {
+            debug!("Módulo descartado: el documento no puede ejecutar scripts");
             return;
         }
 
@@ -370,6 +370,8 @@ impl GlobalScope {
             // Step 7.2. Set evaluationPromise to record.Evaluate().
             rooted!(&in(cx) let mut rval = UndefinedValue());
             let ok = unsafe { ModuleEvaluate(cx, record.handle(), rval.handle_mut()) };
+            // Cambio local de Oxido: un fallo del motor dentro de esta llamada tiene que seguir su camino.
+            maybe_resume_unwind();
             assert!(ok, "module evaluation failed");
 
             rooted!(&in(cx) let mut evaluation_promise = std::ptr::null_mut::<JSObject>());
@@ -389,6 +391,7 @@ impl GlobalScope {
             };
 
             if !throw_result {
+                debug!("El módulo ha fallado al ejecutarse");
                 report_pending_exception(cx);
             }
         });

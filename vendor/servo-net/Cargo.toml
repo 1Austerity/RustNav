@@ -177,6 +177,9 @@ version = "0.15"
 [dependencies.jiff]
 version = "1.0.0"
 
+[dependencies.cifrado]
+path = "../../cifrado"
+
 [dependencies.log]
 version = "0.4.32"
 

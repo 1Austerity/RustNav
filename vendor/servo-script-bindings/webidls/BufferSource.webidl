@@ -4,3 +4,7 @@
 
 // https://webidl.spec.whatwg.org/#BufferSource
 typedef (ArrayBufferView or ArrayBuffer) BufferSource;
+
+// Cambio local de Oxido: aquí [AllowShared] ArrayBuffer acepta también un SharedArrayBuffer.
+// https://webidl.spec.whatwg.org/#AllowSharedBufferSource
+typedef ([AllowShared] ArrayBufferView or [AllowShared] ArrayBuffer) AllowSharedBufferSource;

@@ -1,0 +1,1 @@
+<!doctype html><title>.</title><video muted></video><script>const s=new MediaSource,v=document.querySelector("video");v.src=URL.createObjectURL(s);s.onsourceopen=()=>{s.duration=1/0;try{s.setLiveSeekableRange(1,2);s.setLiveSeekableRange(0,Number.MAX_VALUE);const x=v.seekable;document.title="SIGUE "+x.length}catch(e){document.title="SIGUE "+e.name}}</script>

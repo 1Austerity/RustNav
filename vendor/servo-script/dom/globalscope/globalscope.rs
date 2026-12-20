@@ -115,6 +115,7 @@ use crate::dom::eventsource::EventSource;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::file::File;
 use crate::dom::globalscope::auto_close_worker::AutoCloseWorker;
+use crate::dom::scheduler::Scheduler;
 use crate::dom::globalscope::broadcastchannel::BroadcastChannel;
 use crate::dom::globalscope::listeners::{
     BlobInfo, BlobResult, BlobTracker, BroadcastChannelState, BroadcastListener, FileListener,
@@ -196,6 +197,9 @@ pub(crate) struct GlobalScope {
 
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
     indexeddb: MutNullableDom<IDBFactory>,
+
+    /// Cambio local de Oxido: <https://wicg.github.io/scheduling-apis/#sec-patches-html-windoworworkerglobalscope>
+    scheduler: MutNullableDom<Scheduler>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map>
     worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
@@ -433,6 +437,7 @@ impl GlobalScope {
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
+            scheduler: Default::default(),
             worker_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             console_timers: DomRefCell::new(Default::default()),
             #[cfg(feature = "devtools")]
@@ -2718,12 +2723,13 @@ impl GlobalScope {
 
             maybe_associate_with_script(cx, compiled_script.handle(), url, fetch_options);
 
-            if unsafe { !JS_ExecuteScript(cx, compiled_script.handle(), rval) } {
+            let ok = unsafe { JS_ExecuteScript(cx, compiled_script.handle(), rval) };
+            maybe_resume_unwind();
+            if !ok {
                 let error_info = take_and_report_pending_exception_for_api(cx);
                 return Err(JavaScriptEvaluationError::EvaluationFailure(error_info));
             }
 
-            maybe_resume_unwind();
             Ok(())
         })
     }
@@ -2821,6 +2827,11 @@ impl GlobalScope {
 
         // TODO: plug worklets into this.
         true
+    }
+
+    /// Cambio local de Oxido: el `scheduler` de esta página o de este *worker*.
+    pub(crate) fn ensure_scheduler(&self, cx: &mut JSContext) -> DomRoot<Scheduler> {
+        self.scheduler.or_init(|| Scheduler::new(cx, self))
     }
 
     /// Potentially instantiate and return this [`GlobalScope`]'s [`IDBFactory`].

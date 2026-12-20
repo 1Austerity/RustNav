@@ -43,6 +43,7 @@ use script_bindings::settings_stack::run_a_script;
 use crate::DomTypeHolder;
 use crate::dom::bindings::conversions::root_from_object;
 use crate::dom::bindings::error::{Error, ErrorToJsval};
+use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{AsHandleValue, Dom};
@@ -441,39 +442,41 @@ unsafe extern "C" fn native_handler_callback(
     argc: u32,
     vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
+    park_panics(false, || {
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+        let mut cx = CurrentRealm::assert(&mut cx);
+        let cx = &mut cx;
 
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
-    let native_handler_value =
-        unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER) };
-    rooted!(&in(cx) let native_handler_value = native_handler_value);
-    assert!(native_handler_value.get().is_object());
+        let args = unsafe { CallArgs::from_vp(vp, argc) };
+        let native_handler_value =
+            unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER) };
+        rooted!(&in(cx) let native_handler_value = native_handler_value);
+        assert!(native_handler_value.get().is_object());
 
-    let handler =
-        unsafe { root_from_object::<PromiseNativeHandler>(cx, native_handler_value.to_object()) }
-            .expect("unexpected value for native handler in promise native handler callback");
+        let handler =
+            unsafe { root_from_object::<PromiseNativeHandler>(cx, native_handler_value.to_object()) }
+                .expect("unexpected value for native handler in promise native handler callback");
 
-    let native_handler_task_value =
-        unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER_TASK) };
-    rooted!(&in(cx) let native_handler_task_value = native_handler_task_value);
-    match native_handler_task_value.to_int32() {
-        native_handler_task_value
-            if native_handler_task_value == NativeHandlerTask::Resolve as i32 =>
-        {
-            handler.resolved_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
-        },
-        native_handler_task_value
-            if native_handler_task_value == NativeHandlerTask::Reject as i32 =>
-        {
-            handler.rejected_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
-        },
-        _ => panic!("unexpected native handler task value"),
-    };
+        let native_handler_task_value =
+            unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER_TASK) };
+        rooted!(&in(cx) let native_handler_task_value = native_handler_task_value);
+        match native_handler_task_value.to_int32() {
+            native_handler_task_value
+                if native_handler_task_value == NativeHandlerTask::Resolve as i32 =>
+            {
+                handler.resolved_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
+            },
+            native_handler_task_value
+                if native_handler_task_value == NativeHandlerTask::Reject as i32 =>
+            {
+                handler.rejected_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
+            },
+            _ => panic!("unexpected native handler task value"),
+        };
 
-    true
+        true
+    })
 }
 
 #[expect(unsafe_code)]

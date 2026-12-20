@@ -15,6 +15,8 @@ servo = { version = "0.9.0", default-features = false, features = [
     "js_jit",
     "harfrust",
     "webgl",
+    "webgpu",
+    "gamepad",
     "subtlecrypto",
     "brotli-compression-stream",
     "no-wgl",
@@ -45,14 +47,64 @@ log = "0.4"
 
 # Vídeo y sonido con el reproductor de Windows (ver src/video.rs)
 medios = { path = "medios" }
+puntero = { path = "puntero" }
+cifrado = { path = "cifrado" }
 servo-base = "=0.9.0"
 servo-malloc-size-of = "=0.9.0"
 servo-media = "=0.9.0"
 servo-media-dummy = "=0.9.0"
 
 [features]
-# Para las pruebas automáticas: vídeos en silencio y consultas en JavaScript.
-pruebas = []
+# Para las pruebas automáticas: vídeos en silencio, consultas en JavaScript y fallos provocados.
+pruebas = ["servo/testbinding"]
+
+[[test]]
+name = "fallos"
+required-features = ["pruebas"]
+
+[[test]]
+name = "memoria_compartida"
+required-features = ["pruebas"]
+
+[[test]]
+name = "indices"
+required-features = ["pruebas"]
+
+[[test]]
+name = "pantalla"
+required-features = ["pruebas"]
+
+[[test]]
+name = "directo"
+required-features = ["pruebas"]
+
+[[test]]
+name = "descargas_cortadas"
+required-features = ["pruebas"]
+
+[[test]]
+name = "encaje"
+required-features = ["pruebas"]
+
+[[test]]
+name = "lienzo"
+required-features = ["pruebas"]
+
+[[test]]
+name = "animaciones"
+required-features = ["pruebas"]
+
+[[test]]
+name = "tareas"
+required-features = ["pruebas"]
+
+[[test]]
+name = "imagenes"
+required-features = ["pruebas"]
+
+[[test]]
+name = "portapapeles"
+required-features = ["pruebas"]
 
 [build-dependencies]
 winresource = "0.1"
@@ -77,13 +129,24 @@ version = "0.25.0"
 # ANGLE con presentación "flip" (ver NativeWindow11Win32.cpp): sin ella la ventana
 # sale en blanco en algunos equipos.
 mozangle = { path = "vendor/mozangle" }
+# La pantalla no se apaga con un vídeo en marcha ni con `navigator.wakeLock` (ver lib.rs).
+servo-wakelock = { path = "vendor/servo-wakelock" }
 # Formularios, SVG, MediaSource, animaciones, ventanas de otro origen y más (ver README.md).
 servo-script = { path = "vendor/servo-script" }
+# Compresor y liberación de los sonidos ya terminados (ver compressor_node.rs y graph.rs).
+servo-media-audio = { path = "vendor/servo-media-audio" }
+# Sombras, imágenes suavizadas y patrones del lienzo 2D (ver vello_cpu_backend.rs).
+servo-canvas = { path = "vendor/servo-canvas" }
+# Texturas 3D y subidas desde un búfer (ver webgl2renderingcontext.rs de servo-script).
+servo-canvas-traits = { path = "vendor/servo-canvas-traits" }
+servo-webgl = { path = "vendor/servo-webgl" }
 # Declara MediaSource y lo demás que se añade a servo-script.
 servo-script-bindings = { path = "vendor/servo-script-bindings" }
 # Pedir otra dirección cancela la que aún está cargando, y una página que falla se recupera
 # sola (ver constellation.rs).
 servo-constellation = { path = "vendor/servo-constellation" }
+# Píxeles de un dibujo vectorial para los lienzos (ver image_cache.rs).
+servo-net-traits = { path = "vendor/servo-net-traits" }
 # SVG, máscaras, columnas, listas, flex y tamaño de los campos (ver README.md).
 servo-layout = { path = "vendor/servo-layout" }
 # Avisos entre documento y maquetación para `:has()` (ver has_invalidation.rs).
@@ -95,6 +158,7 @@ stylo = { path = "vendor/stylo" }
 stylo_atoms = { path = "vendor/stylo_atoms" }
 # IndexedDB no se cae al cancelar una base a medio crear (ver indexeddb/mod.rs).
 servo-storage = { path = "vendor/servo-storage" }
+servo-storage-traits = { path = "vendor/servo-storage-traits" }
 # Dibujos SVG sin parpadeo, también los animados (ver image_cache.rs).
 servo-net = { path = "vendor/servo-net" }
 # Páginas de error en español.

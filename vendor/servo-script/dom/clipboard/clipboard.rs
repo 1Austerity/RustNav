@@ -13,9 +13,12 @@ use js::rust::HandleValue as SafeHandleValue;
 use script_bindings::reflector::reflect_dom_object;
 use servo_constellation_traits::BlobImpl;
 
-use super::clipboarditem::Representation;
+use super::clipboarditem::{ClipboardItem, Representation};
 use crate::dom::bindings::codegen::Bindings::ClipboardBinding::{
     ClipboardMethods, PresentationStyle,
+};
+use crate::dom::bindings::conversions::{
+    ConversionResult, FromJSValConvertible, StringificationBehavior,
 };
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::TrustedPromise;
@@ -78,6 +81,47 @@ impl Callback for RepresentationDataPromiseRejectionHandler {
     }
 }
 
+/// Cambio local de Oxido: leer el portapapeles exige preguntar a la persona, y el motor no tiene
+/// ese permiso. Hasta entonces se niega: suele llevar contraseñas y códigos.
+const READ_ALLOWED: bool = false;
+
+/// Cambio local de Oxido: escribe el texto de un `ClipboardItem` cuando está listo.
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct WriteItemHandler {
+    promise: TracedPromise,
+    fulfilled: bool,
+}
+
+impl js::gc::Rootable for WriteItemHandler {}
+
+impl Callback for WriteItemHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
+        let text = if !self.fulfilled {
+            None
+        } else if v.get().is_string() {
+            match DOMString::from_jsval(cx, v, StringificationBehavior::Default) {
+                Ok(ConversionResult::Success(text)) => Some(String::from(text)),
+                _ => None,
+            }
+        } else {
+            DomRoot::<Blob>::from_jsval(cx, v, ())
+                .ok()
+                .and_then(|result| result.get_success_value().cloned())
+                .and_then(|blob| blob.get_bytes().ok())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let Some(text) = text else {
+            self.promise.reject_error(cx, Error::NotAllowed(None));
+            return;
+        };
+        let global = self.promise.global();
+        let window = global.as_window();
+        window.send_to_embedder(EmbedderMsg::SetClipboardText(window.webview_id(), text));
+        self.promise.resolve_native(cx, &());
+    }
+}
+
 #[dom_struct]
 pub(crate) struct Clipboard {
     event_target: EventTarget,
@@ -106,11 +150,15 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
 
         // Step 3 Run the following steps in parallel:
 
-        // TODO Step 3.1 Let r be the result of running check clipboard read permission.
+        // Step 3.1 Let r be the result of running check clipboard read permission.
         // Step 3.2 If r is false, then:
         // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
         // to reject p with "NotAllowedError" DOMException in realm.
         // Step 3.2.2 Abort these steps.
+        if !READ_ALLOWED {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
 
         // Step 3.3 Let data be a copy of the system clipboard data.
         let window = global.as_window();
@@ -124,6 +172,39 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         p
     }
 
+    /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-write>
+    ///
+    /// Cambio local de Oxido: solo se guarda el texto; si no hay, se rechaza, como manda la norma
+    /// con los tipos que no se admiten.
+    fn Write(&self, realm: &mut CurrentRealm, data: Vec<DomRoot<ClipboardItem>>) -> RootedPromise {
+        let global = self.global();
+        let p = Promise::new_in_realm(realm);
+        let text = match &*data {
+            [item] if global.as_window().has_transient_activation() => item.data(realm, "text", "plain"),
+            _ => None,
+        };
+        let Some(text) = text else {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        };
+        rooted!(&in(realm) let mut fulfilled = Some(WriteItemHandler {
+            promise: p.to_traced(),
+            fulfilled: true,
+        }));
+        rooted!(&in(realm) let mut rejected = Some(WriteItemHandler {
+            promise: p.to_traced(),
+            fulfilled: false,
+        }));
+        let handler = PromiseNativeHandler::new(
+            realm,
+            &global,
+            fulfilled.take().map(|handler| Box::new(handler) as Box<dyn Callback>),
+            rejected.take().map(|handler| Box::new(handler) as Box<dyn Callback>),
+        );
+        text.append_native_handler(realm, &handler);
+        p
+    }
+
     /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-writetext>
     fn WriteText(&self, realm: &mut CurrentRealm, data: DOMString) -> RootedPromise {
         // Step 1 Let realm be this's relevant realm.
@@ -133,12 +214,16 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
 
         // Step 3 Run the following steps in parallel:
 
-        // TODO write permission could be removed from spec
         // Step 3.1 Let r be the result of running check clipboard write permission.
         // Step 3.2 If r is false, then:
         // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
         // to reject p with "NotAllowedError" DOMException in realm.
         // Step 3.2.2 Abort these steps.
+        // Cambio local de Oxido: solo tras una pulsación, o cualquier página cambiaría lo copiado.
+        if !global.as_window().has_transient_activation() {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
 
         let trusted_promise = TrustedPromise::from(&p);
         let bytes = Vec::from(data);

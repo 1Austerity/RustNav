@@ -530,6 +530,12 @@ pub trait TElement:
         context: &SharedStyleContext,
     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>>;
 
+    /// Cambio local de Oxido: si la página anima esa propiedad con `animate()`, o ha dejado de
+    /// hacerlo en este cambio de estilo. Ni una cosa ni la otra debe empezar una transición.
+    fn is_animated_by_script(&self, _: &crate::properties::PropertyDeclarationId) -> bool {
+        false
+    }
+
     /// Get this element's state, for non-tree-structural pseudos.
     fn state(&self) -> ElementState;
 

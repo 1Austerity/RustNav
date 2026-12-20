@@ -744,6 +744,12 @@ impl IDBTransaction {
             let trusted_transaction = trusted_transaction.clone();
             task_source.queue(task!(delete_failed: move |cx| {
                 let transaction = trusted_transaction.root();
+                // Cambio local de Oxido: ya no se puede deshacer, y acabar dos veces una
+                // transacción tumba la página.
+                if transaction.finished.get() || transaction.commit_started.get() {
+                    warn!("IndexedDB: error after the commit: {error}");
+                    return;
+                }
                 transaction.initiate_abort(cx, map_backend_error_to_dom_error(error));
                 transaction.request_backend_abort();
             }));

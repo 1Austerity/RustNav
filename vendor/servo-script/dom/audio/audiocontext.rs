@@ -102,7 +102,13 @@ impl AudioContext {
         let pipeline_id = window.pipeline_id();
         let context = AudioContext::new_inherited(options, pipeline_id)?;
         let context = reflect_dom_object_with_proto(cx, Box::new(context), window, proto);
-        context.resume();
+        // Cambio local de Oxido: como en los demás navegadores, nada suena hasta que el
+        // usuario toca la página (ver también `AudioScheduledSourceNode::Start`).
+        if window.has_sticky_activation() {
+            context.resume();
+        } else {
+            context.context.wait_for_user();
+        }
         Ok(context)
     }
 
@@ -162,6 +168,8 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
             );
             return promise;
         }
+
+        self.context.stop_waiting_for_user();
 
         // Step 3.
         if self.context.State() == AudioContextState::Suspended {

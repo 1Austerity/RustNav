@@ -664,6 +664,11 @@ impl ImageInfo {
         self.height
     }
 
+    /// Cambio local de Oxido.
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
+    }
+
     pub(crate) fn internal_format(&self) -> TexFormat {
         self.internal_format
     }

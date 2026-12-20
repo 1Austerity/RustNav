@@ -36,6 +36,53 @@ use debug_unreachable::debug_unreachable;
 use parking_lot::RwLock;
 use servo_arc::Arc;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Cambio local de Oxido: el tiempo que la página le ha puesto a una animación CSS con la API Web
+/// Animations (`pause()`, `currentTime`…), en segundos.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub struct ScriptTiming {
+    /// En qué momento del documento empezó, si está en marcha.
+    pub start: Option<f64>,
+    /// El tiempo en el que está parada.
+    pub hold: Option<f64>,
+    /// La velocidad.
+    pub rate: f64,
+    /// La página la ha puesto en marcha o en pausa: `animation-play-state` deja de contar.
+    pub overrides_play_state: bool,
+}
+
+impl ScriptTiming {
+    /// El tiempo propio de la animación en el momento `now` del documento.
+    pub fn local_time(&self, now: f64) -> f64 {
+        self.hold
+            .unwrap_or_else(|| (now - self.start.unwrap_or(now)) * self.rate)
+    }
+}
+
+/// Cambio local de Oxido: quién lleva una animación o transición CSS.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub enum ScriptControl {
+    /// El estilo, como siempre.
+    None,
+    /// El estilo, con el tiempo que ha puesto la página.
+    Timing(ScriptTiming),
+    /// La página la ha cancelado o le ha cambiado el efecto. Se conserva para que el estilo no la
+    /// vuelva a empezar, pero ya no pinta nada.
+    Detached,
+}
+
+/// Un número distinto cada vez, que además va creciendo.
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Margen para que el redondeo no deje una animación a un suspiro de terminar.
+const TIME_EPSILON: f64 = 1e-9;
+
+/// Lo que dura, en segundos, una animación de duración cero.
+pub const ZERO_DURATION: f64 = 1e-9;
 
 /// Represents an animation for a given property.
 #[derive(Clone, Debug, MallocSizeOf)]
@@ -54,6 +101,16 @@ pub struct PropertyAnimation {
 }
 
 impl PropertyAnimation {
+    /// Cambio local de Oxido: el valor del principio y el del final.
+    pub fn values(&self) -> (&AnimationValue, &AnimationValue) {
+        (&self.from, &self.to)
+    }
+
+    /// Cambio local de Oxido: la función de ritmo.
+    pub fn timing_function(&self) -> &TimingFunction {
+        &self.timing_function
+    }
+
     /// Returns the given property longhand id.
     pub fn property_id(&self) -> PropertyDeclarationId<'_> {
         debug_assert_eq!(self.from.id(), self.to.id());
@@ -599,21 +656,113 @@ pub struct Animation {
     /// Whether or not this animation is new and or has already been tracked
     /// by the script thread.
     pub is_new: bool,
+
+    /// Cambio local de Oxido: con qué número la conoce la página.
+    pub id: u64,
+
+    /// Cambio local de Oxido: ya ha pasado algún fotograma desde que se creó.
+    pub ticked: bool,
+
+    /// Cambio local de Oxido: lo que ha hecho la página con ella.
+    pub script: ScriptControl,
 }
 
 impl Animation {
+    /// Cambio local de Oxido: los fotogramas clave ya calculados.
+    pub fn keyframes(
+        &self,
+    ) -> impl Iterator<Item = (f64, &TimingFunction, Vec<&AnimationValue>)> + '_ {
+        self.computed_steps.iter().map(|step| {
+            let values = step.values.iter().filter_map(|value| match value {
+                AnimationValueOrReference::AnimationValue(value) => Some(value),
+                _ => None,
+            });
+            (
+                step.start_percentage,
+                &step.timing_function,
+                values.collect(),
+            )
+        })
+    }
+
+    fn current_iteration(&self) -> f64 {
+        match self.iteration_state {
+            KeyframesIterationState::Finite(current, _)
+            | KeyframesIterationState::Infinite(current) => current,
+        }
+    }
+
+    /// Cambio local de Oxido: `currentTime` de Web Animations, en segundos: cuenta desde que se
+    /// creó, con la espera incluida.
+    pub fn local_time(&self, now: f64) -> f64 {
+        if let ScriptControl::Timing(timing) = self.script {
+            return timing.local_time(now);
+        }
+        let iterated = self.current_iteration() * self.duration;
+        match self.state {
+            AnimationState::Paused(progress) => {
+                self.delay + iterated + progress * self.duration
+            },
+            _ => now - self.started_at + self.delay + iterated,
+        }
+    }
+
+    /// Cambio local de Oxido: hace que en el momento `now` del documento vaya por `local`.
+    fn set_local_time(&mut self, local: f64, now: f64) {
+        self.current_direction = initial_direction(self.direction);
+        match self.iteration_state {
+            KeyframesIterationState::Finite(ref mut current, _)
+            | KeyframesIterationState::Infinite(ref mut current) => *current = 0.,
+        }
+        let local = local + TIME_EPSILON;
+        self.started_at = now - local + self.delay;
+        let old_state = std::mem::replace(&mut self.state, AnimationState::Running);
+        self.iterate_by((local - self.delay) / self.duration);
+        let has_ended = self.has_ended(now);
+        self.state = match old_state {
+            AnimationState::Canceled => AnimationState::Canceled,
+            AnimationState::Finished if has_ended => AnimationState::Finished,
+            AnimationState::Running if self.started_at <= now => AnimationState::Running,
+            AnimationState::Paused(progress) if progress > 0. && self.started_at <= now => {
+                AnimationState::Running
+            },
+            _ => AnimationState::Pending,
+        };
+    }
+
+    /// Cambio local de Oxido: la página ha tomado el control, o lo suelta.
+    pub fn set_script_control(&mut self, control: ScriptControl, now: f64) {
+        self.script = control;
+        self.ticked = false;
+        match control {
+            ScriptControl::Timing(timing) => self.set_local_time(timing.local_time(now), now),
+            ScriptControl::Detached => self.state = AnimationState::Finished,
+            ScriptControl::None => {},
+        }
+    }
+
+    /// Cambio local de Oxido: pasa un fotograma. Devuelve si por el tiempo que le ha puesto la
+    /// página ha cambiado de vuelta.
+    pub fn tick(&mut self, now: f64) -> bool {
+        self.ticked = true;
+        let ScriptControl::Timing(timing) = self.script else {
+            return false;
+        };
+        let old_iteration = self.current_iteration();
+        self.set_local_time(timing.local_time(now), now);
+        self.state == AnimationState::Running && self.current_iteration() != old_iteration
+    }
+
+    fn needs_to_be_ticked(&self) -> bool {
+        self.state.needs_to_be_ticked() && !is_resting(&self.script, self.ticked)
+    }
+
     /// Whether or not this animation is cancelled by changes from a new style.
     fn is_cancelled_in_new_style(&self, new_style: &Arc<ComputedValues>) -> bool {
         let new_ui = new_style.get_ui();
-        let index = new_ui
+        !new_ui
             .animation_name_iter()
-            .position(|animation_name| Some(&self.name) == animation_name.as_atom());
-        let index = match index {
-            Some(index) => index,
-            None => return true,
-        };
-
-        new_ui.animation_duration_mod(index).seconds() == 0.
+            .any(|animation_name| Some(&self.name) == animation_name.as_atom())
     }
 
     /// Given the current time, advances this animation to the next iteration,
@@ -749,7 +898,43 @@ impl Animation {
         let old_state = self.state.clone();
         let old_iteration_state = self.iteration_state.clone();
 
+        let (id, ticked, script) = (self.id, self.ticked, self.script);
+        let local = self.local_time(now);
+
         *self = other.clone();
+        self.id = id;
+        self.ticked = ticked;
+        self.script = script;
+
+        // Cambio local de Oxido: el tiempo lo lleva la página.
+        match script {
+            ScriptControl::None => {},
+            ScriptControl::Detached => {
+                self.state = Finished;
+                return;
+            },
+            ScriptControl::Timing(mut timing) => {
+                if !timing.overrides_play_state {
+                    match (&self.state, timing.hold) {
+                        (Paused(_), None) => {
+                            timing.hold = Some(local);
+                            timing.start = None;
+                        },
+                        (Pending | Running, Some(hold))
+                            if timing.start.is_none() && timing.rate != 0. =>
+                        {
+                            timing.start = Some(now - hold / timing.rate);
+                            timing.hold = None;
+                        },
+                        _ => {},
+                    }
+                }
+                self.state = old_state;
+                self.set_script_control(ScriptControl::Timing(timing), now);
+                return;
+            },
+        }
+
         self.current_direction = old_direction;
 
         if self.delay != old_delay {
@@ -841,7 +1026,7 @@ impl Animation {
     /// Fill in an `AnimationValueMap` with values calculated from this animation at
     /// the given time value.
     fn get_property_declaration_at_time(&self, now: f64, map: &mut AnimationValueMap) {
-        if self.computed_steps.is_empty() {
+        if self.computed_steps.is_empty() || self.script == ScriptControl::Detached {
             // Nothing to do.
             return;
         }
@@ -862,7 +1047,9 @@ impl Animation {
         {
             return;
         }
-        if self.has_ended(now)
+        // Cambio local de Oxido: una de duración cero ya ha terminado nada más empezar.
+        let is_over = progress >= 0. && self.duration <= ZERO_DURATION;
+        if (is_over || self.has_ended(now))
             && self.fill_mode != AnimationFillMode::Forwards
             && self.fill_mode != AnimationFillMode::Both
         {
@@ -893,7 +1080,11 @@ impl Animation {
         }
 
         // Progress clamped to the current iteration [0.0, 1.0].
-        let total_progress = progress.min(self.current_iteration_end_progress()).max(0.0);
+        let total_progress = if is_over {
+            self.current_iteration_end_progress()
+        } else {
+            progress.min(self.current_iteration_end_progress()).max(0.0)
+        };
 
         // At 1.0 there is nothing left to interpolate. Return end keyframe.
         if total_progress == 1.0 {
@@ -1056,6 +1247,36 @@ pub struct Transition {
     /// If this `Transition` has been replaced by a new one this field is
     /// used to help produce better reversed transitions.
     pub reversing_shortening_factor: f64,
+
+    /// Cambio local de Oxido: con qué número la conoce la página.
+    pub id: u64,
+
+    /// Cambio local de Oxido: las que empiezan por el mismo cambio de estilo comparten este número.
+    pub generation: u64,
+
+    /// Cambio local de Oxido: ya ha pasado algún fotograma desde que se creó.
+    pub ticked: bool,
+
+    /// Cambio local de Oxido: lo que ha hecho la página con ella.
+    pub script: ScriptControl,
+}
+
+/// Parada por la página y sin nada pendiente de avisar.
+fn is_resting(script: &ScriptControl, ticked: bool) -> bool {
+    match script {
+        ScriptControl::None => false,
+        ScriptControl::Timing(timing) => ticked && (timing.hold.is_some() || timing.rate == 0.),
+        ScriptControl::Detached => true,
+    }
+}
+
+fn initial_direction(direction: AnimationDirection) -> AnimationDirection {
+    match direction {
+        AnimationDirection::Normal | AnimationDirection::Alternate => AnimationDirection::Normal,
+        AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
+            AnimationDirection::Reverse
+        },
+    }
 }
 
 impl Transition {
@@ -1081,7 +1302,58 @@ impl Transition {
             is_new: true,
             reversing_adjusted_start_value: from,
             reversing_shortening_factor: 1.0,
+            id: next_id(),
+            generation: 0,
+            ticked: false,
+            script: ScriptControl::None,
         }
+    }
+
+    /// Cambio local de Oxido: `currentTime` de Web Animations, en segundos: cuenta desde que se
+    /// creó, con la espera incluida.
+    pub fn local_time(&self, now: f64) -> f64 {
+        match self.script {
+            ScriptControl::Timing(timing) => timing.local_time(now),
+            _ => now - self.start_time + self.delay,
+        }
+    }
+
+    /// Cambio local de Oxido: la página ha tomado el control, o lo suelta.
+    pub fn set_script_control(&mut self, control: ScriptControl, now: f64) {
+        self.script = control;
+        self.ticked = false;
+        match control {
+            ScriptControl::Timing(timing) => self.set_local_time(timing.local_time(now), now),
+            ScriptControl::Detached => {
+                // Terminada: así el mismo cambio no la vuelve a empezar.
+                self.start_time = now - self.property_animation.duration - TIME_EPSILON;
+                self.state = AnimationState::Finished;
+            },
+            ScriptControl::None => {},
+        }
+    }
+
+    /// Cambio local de Oxido: hace que en el momento `now` del documento vaya por `local`.
+    fn set_local_time(&mut self, local: f64, now: f64) {
+        self.start_time = now - local - TIME_EPSILON + self.delay;
+        self.state = match self.state {
+            AnimationState::Canceled => AnimationState::Canceled,
+            AnimationState::Finished if self.has_ended(now) => AnimationState::Finished,
+            AnimationState::Running if self.start_time <= now => AnimationState::Running,
+            _ => AnimationState::Pending,
+        };
+    }
+
+    /// Cambio local de Oxido: pasa un fotograma.
+    pub fn tick(&mut self, now: f64) {
+        self.ticked = true;
+        if let ScriptControl::Timing(timing) = self.script {
+            self.set_local_time(timing.local_time(now), now);
+        }
+    }
+
+    fn needs_to_be_ticked(&self) -> bool {
+        self.state.needs_to_be_ticked() && !is_resting(&self.script, self.ticked)
     }
 
     fn update_for_possibly_reversed_transition(
@@ -1135,6 +1407,7 @@ impl Transition {
         } else {
             now + (self.reversing_shortening_factor * delay)
         };
+        self.delay = self.start_time - now;
 
         // "* end time is the start time plus the product of the matching transition
         //    duration and the new transition’s reversing shortening factor,"
@@ -1187,6 +1460,10 @@ pub struct ElementAnimationSet {
     /// Whether or not this ElementAnimationSet has had animations or transitions
     /// which have been added, removed, or had their state changed.
     pub dirty: bool,
+
+    /// Cambio local de Oxido: algo ha terminado y hay que volver a calcular el estilo, aunque ya
+    /// no quede nada en marcha.
+    pub needs_restyle: bool,
 }
 
 impl ElementAnimationSet {
@@ -1249,23 +1526,23 @@ impl ElementAnimationSet {
     pub fn needs_animation_ticks(&self) -> bool {
         self.animations
             .iter()
-            .any(|animation| animation.state.needs_to_be_ticked())
+            .any(|animation| animation.needs_to_be_ticked())
             || self
                 .transitions
                 .iter()
-                .any(|transition| transition.state.needs_to_be_ticked())
+                .any(|transition| transition.needs_to_be_ticked())
     }
 
     /// The number of running animations and transitions for this `ElementAnimationSet`.
     pub fn running_animation_and_transition_count(&self) -> usize {
         self.animations
             .iter()
-            .filter(|animation| animation.state.needs_to_be_ticked())
+            .filter(|animation| animation.needs_to_be_ticked())
             .count()
             + self
                 .transitions
                 .iter()
-                .filter(|transition| transition.state.needs_to_be_ticked())
+                .filter(|transition| transition.needs_to_be_ticked())
                 .count()
     }
 
@@ -1301,6 +1578,13 @@ impl ElementAnimationSet {
         }
 
         maybe_start_animations(element, &context, &new_style, self, resolver);
+
+        // Cambio local de Oxido: en el orden de `animation-name`, que es en el que se tapan.
+        let ui = new_style.get_ui();
+        self.animations.sort_by_key(|animation| {
+            ui.animation_name_iter()
+                .position(|name| name.as_atom() == Some(&animation.name))
+        });
     }
 
     /// Update our transitions given a new style, canceling or starting new animations
@@ -1311,6 +1595,7 @@ impl ElementAnimationSet {
         context: &SharedStyleContext,
         old_style: Option<&Arc<ComputedValues>>,
         after_change_style: &Arc<ComputedValues>,
+        is_animated_by_script: &dyn Fn(&PropertyDeclarationId) -> bool,
     ) {
         // If this is the first style, we don't trigger any transitions and we assume
         // there were no previously triggered transitions.
@@ -1339,7 +1624,14 @@ impl ElementAnimationSet {
             &before_change_style,
             after_change_style,
             self,
+            is_animated_by_script,
         );
+        let mut generation = None;
+        for transition in self.transitions.iter_mut() {
+            if transition.generation == 0 {
+                transition.generation = *generation.get_or_insert_with(next_id);
+            }
+        }
 
         // Cancel any non-finished transitions that have properties which no
         // longer transition.
@@ -1766,6 +2058,7 @@ pub fn start_transitions_if_applicable(
     old_style: &ComputedValues,
     new_style: &Arc<ComputedValues>,
     animation_state: &mut ElementAnimationSet,
+    is_animated_by_script: &dyn Fn(&PropertyDeclarationId) -> bool,
 ) -> PropertyDeclarationIdSet {
     // See <https://www.w3.org/TR/css-transitions-1/#transitions>
     // "If a property is specified multiple times in the value of transition-property
@@ -1795,6 +2088,9 @@ pub fn start_transitions_if_applicable(
         }
 
         properties_that_transition.insert(physical_property);
+        if is_animated_by_script(&physical_property) {
+            continue;
+        }
         animation_state.start_transition_if_applicable(
             context,
             &physical_property,
@@ -1819,17 +2115,16 @@ pub fn maybe_start_animations<E>(
     E: TElement,
 {
     let style = new_style.get_ui();
-    for (i, name) in style.animation_name_iter().enumerate() {
+    'names: for (i, name) in style.animation_name_iter().enumerate() {
         let name = match name.as_atom() {
             Some(atom) => atom,
             None => continue,
         };
 
         debug!("maybe_start_animations: name={}", name);
-        let duration = style.animation_duration_mod(i).seconds() as f64;
-        if duration == 0. {
-            continue;
-        }
+        // Cambio local de Oxido: las que duran cero también empiezan y terminan, con sus avisos.
+        let declared_duration = style.animation_duration_mod(i).seconds() as f64;
+        let duration = declared_duration.max(ZERO_DURATION);
 
         let Some(keyframe_animation) = context.stylist.lookup_keyframes(name, element) else {
             continue;
@@ -1843,7 +2138,9 @@ pub fn maybe_start_animations<E>(
         let delay = style.animation_delay_mod(i).seconds() as f64;
 
         let iteration_count = style.animation_iteration_count_mod(i);
-        let iteration_state = if iteration_count.0.is_infinite() {
+        let iteration_state = if iteration_count.0.is_infinite() && declared_duration == 0. {
+            KeyframesIterationState::Finite(0.0, 1.0)
+        } else if iteration_count.0.is_infinite() {
             KeyframesIterationState::Infinite(0.0)
         } else {
             KeyframesIterationState::Finite(0.0, iteration_count.0 as f64)
@@ -1851,14 +2148,7 @@ pub fn maybe_start_animations<E>(
 
         let animation_direction = style.animation_direction_mod(i);
 
-        let initial_direction = match animation_direction {
-            AnimationDirection::Normal | AnimationDirection::Alternate => {
-                AnimationDirection::Normal
-            },
-            AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
-                AnimationDirection::Reverse
-            },
-        };
+        let initial_direction = initial_direction(animation_direction);
 
         let now = context.current_time_for_animations;
         let started_at = now + delay;
@@ -1907,11 +2197,18 @@ pub fn maybe_start_animations<E>(
             current_direction: initial_direction,
             number_of_animating_properties,
             is_new: true,
+            id: next_id(),
+            ticked: false,
+            script: ScriptControl::None,
         };
 
         // If we started with a negative delay, make sure we iterate the animation if
         // the delay moves us past the first iteration.
-        new_animation.iterate_by(starting_progress);
+        if declared_duration == 0. && new_animation.state == AnimationState::Pending {
+            new_animation.iterate_by(f64::MAX);
+        } else {
+            new_animation.iterate_by(starting_progress);
+        }
 
         animation_state.dirty = true;
 
@@ -1924,7 +2221,8 @@ pub fn maybe_start_animations<E>(
             if new_animation.name == existing_animation.name {
                 existing_animation
                     .update_from_other(&new_animation, context.current_time_for_animations);
-                return;
+                // Cambio local de Oxido: había un `return`, y las siguientes no empezaban nunca.
+                continue 'names;
             }
         }
 

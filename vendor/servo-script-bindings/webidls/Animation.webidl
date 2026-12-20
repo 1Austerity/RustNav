@@ -15,6 +15,7 @@ interface Animation : EventTarget {
            attribute double?                  startTime;
   [SetterThrows] attribute double?            currentTime;
            attribute double                   playbackRate;
+  readonly attribute double?                  overallProgress;
   readonly attribute AnimationPlayState       playState;
   readonly attribute AnimationReplaceState    replaceState;
   readonly attribute boolean                  pending;

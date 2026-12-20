@@ -110,6 +110,9 @@ where
             self.found_counters.store(true, Ordering::Relaxed);
         }
 
+        if let Some(style) = element_data.styles.get_primary() {
+            self.context.note_snap_container(style);
+        }
         if element_data.styles.get_primary().is_some_and(|style| {
             style
                 .get_box()

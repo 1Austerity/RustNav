@@ -538,11 +538,28 @@ pub async fn main_fetch(
     request.referrer = referrer_url.map_or(Referrer::NoReferrer, Referrer::ReferrerUrl);
 
     // Step 10.
-    context
-        .state
-        .hsts_list
-        .read()
-        .apply_hsts_rules(request.current_url_mut());
+    // Cambio local de Oxido: el usuario puede aceptar un sitio sin cifrar; y si la página que se
+    // abre se ha pasado a https, se apunta para poder ofrecérselo cuando falle.
+    let pagina = match &request.origin {
+        Origin::Origin(ImmutableOrigin::Tuple(scheme, host, _)) if scheme == "http" => {
+            Some(host.to_string())
+        },
+        _ => None,
+    };
+    let es_marco = matches!(request.destination, Destination::IFrame | Destination::Frame);
+    let sin_cifrar = request.current_url();
+    let exigido = context.state.hsts_list.read().apply_hsts_rules(
+        request.current_url_mut(),
+        |sitio| cifrado::permitido(sitio, pagina.as_deref(), es_marco),
+    );
+    if request.destination == Destination::Document &&
+        let Some(vista) = request.target_webview_id
+    {
+        cifrado::anotar(
+            format!("{vista:?}"),
+            exigido.then(|| sin_cifrar.into_string()),
+        );
+    }
 
     // Step 11. If recursive is false, then run the remaining steps in parallel.
     // Not applicable: see fetch_async.
@@ -924,7 +941,10 @@ async fn wait_for_response(
                     target.process_response_chunk(request, bytes);
                 },
                 Some(Data::Error(network_error)) => {
-                    if network_error == NetworkError::DecompressionError {
+                    if matches!(
+                        network_error,
+                        NetworkError::DecompressionError | NetworkError::IncompleteBody
+                    ) {
                         response.termination_reason = Some(TerminationReason::Fatal);
                     }
                     response.set_network_error(network_error);

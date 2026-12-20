@@ -287,6 +287,8 @@ pub(crate) use self::media::*;
 pub(crate) mod mimetype;
 pub(crate) use self::mimetype::*;
 pub(crate) mod mutationobserver;
+pub(crate) mod scheduling;
+pub(crate) use self::scheduling::*;
 pub(crate) use self::mutationobserver::*;
 pub(crate) mod navigator;
 pub(crate) use self::navigator::*;

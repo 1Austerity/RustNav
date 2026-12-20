@@ -18,6 +18,8 @@ pub enum Contenido {
     Codigo(std::sync::Arc<str>),
     /// La página dejó de funcionar.
     Fallo(String),
+    /// La web solo existe sin cifrar: su dirección.
+    SinCifrar(String),
 }
 
 impl Contenido {
@@ -31,6 +33,7 @@ impl Contenido {
             Contenido::Ajustes => "Ajustes",
             Contenido::Codigo(_) => "Código de la página",
             Contenido::Fallo(_) => "Algo salió mal",
+            Contenido::SinCifrar(_) => "Conexión sin cifrar",
         }
     }
 
@@ -133,10 +136,10 @@ impl Pestana {
     }
 
     pub fn direccion_visible(&self) -> String {
-        if self.contenido == Contenido::Web {
-            crate::direccion::legible(&self.url)
-        } else {
-            self.contenido.direccion().to_owned()
+        match &self.contenido {
+            Contenido::Web | Contenido::Fallo(_) => crate::direccion::legible(&self.url),
+            Contenido::SinCifrar(original) => crate::direccion::legible(original),
+            otra => otra.direccion().to_owned(),
         }
     }
 

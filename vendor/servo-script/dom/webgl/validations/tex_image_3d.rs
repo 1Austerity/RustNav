@@ -3,13 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use js::jsapi::Type;
-use js::typedarray::ArrayBufferView;
 use servo_canvas_traits::webgl::WebGLError::*;
 use servo_canvas_traits::webgl::{TexDataType, TexFormat};
 
 use super::WebGLValidator;
 use super::tex_image_2d::{TexImageValidationError, bound_texture, validate_internal_format};
 use super::types::TexImageTarget;
+use crate::dom::bindings::buffer_source::MaybeSharedArrayBufferView;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
 use crate::dom::webgl::webgltexture::WebGLTexture;
@@ -138,7 +138,7 @@ pub(crate) struct TexImage3DValidator<'a> {
     common_validator: CommonTexImage3DValidator<'a>,
     format: u32,
     data_type: u32,
-    data: &'a Option<ArrayBufferView>,
+    data: Option<&'a MaybeSharedArrayBufferView>,
 }
 
 impl<'a> TexImage3DValidator<'a> {
@@ -155,7 +155,7 @@ impl<'a> TexImage3DValidator<'a> {
         border: i32,
         format: u32,
         data_type: u32,
-        data: &'a Option<ArrayBufferView>,
+        data: Option<&'a MaybeSharedArrayBufferView>,
     ) -> Self {
         TexImage3DValidator {
             common_validator: CommonTexImage3DValidator::new(
@@ -254,7 +254,7 @@ impl WebGLValidator for TexImage3DValidator<'_> {
         let received_size = match self.data {
             Some(buf) => match buf.get_array_type() {
                 Type::Int8 => 1,
-                Type::Uint8 => 1,
+                Type::Uint8 | Type::Uint8Clamped => 1,
                 Type::Int16 => 2,
                 Type::Uint16 => 2,
                 Type::Int32 => 4,

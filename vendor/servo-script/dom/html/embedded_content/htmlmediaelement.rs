@@ -12,7 +12,7 @@ use atomic_refcell::AtomicRefCell;
 use bytes::Bytes;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
-use embedder_traits::{MediaPositionState, MediaSessionEvent, MediaSessionPlaybackState};
+use embedder_traits::{MediaPositionState, MediaSessionEvent, MediaSessionPlaybackState, WakeLockType};
 use headers::{ContentLength, ContentRange, HeaderMapExt, Range as RangeHeader};
 use html5ever::{LocalName, Prefix, local_name};
 use http::StatusCode;
@@ -30,6 +30,7 @@ use script_bindings::codegen::InheritTypes::{
     ElementTypeId, HTMLElementTypeId, HTMLMediaElementTypeId, NodeTypeId,
 };
 use script_bindings::weakref::WeakRef;
+use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_base::generic_channel::{self};
 use servo_config::pref;
 use servo_media::player::audio::AudioRenderer;
@@ -43,6 +44,9 @@ use uuid::Uuid;
 use crate::dom::audio::audiotrack::AudioTrack;
 use crate::dom::audio::audiotracklist::AudioTrackList;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+    DocumentMethods, DocumentVisibilityState,
+};
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::{
     CanPlayTypeResult, HTMLMediaElementConstants, HTMLMediaElementMethods,
@@ -298,6 +302,8 @@ pub(crate) struct HTMLMediaElement {
     /// Cambio local de Oxido: con `preload="none"`, lo que se descargará al reproducir.
     #[no_trace]
     aplazada: DomRefCell<Option<ServoUrl>>,
+    /// Cambio local de Oxido: este vídeo mantiene la pantalla encendida.
+    keeps_screen_on: Cell<bool>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -469,6 +475,7 @@ impl HTMLMediaElement {
             shadow_tree: Default::default(),
             fuente: Default::default(),
             aplazada: Default::default(),
+            keeps_screen_on: Default::default(),
         }
     }
 
@@ -489,7 +496,67 @@ impl HTMLMediaElement {
         }
     }
 
+    /// Cambio local de Oxido: la pantalla no se apaga mientras se ve un vídeo, como en cualquier
+    /// navegador. Los que son decoración (mudos que se repiten o que ocupan poco) no cuentan, y la
+    /// música tampoco.
+    fn needs_screen(&self, cx: &mut JSContext) -> bool {
+        if self.paused.get() ||
+            self.error.get().is_some() ||
+            self.player.borrow().is_none() ||
+            self.ended_playback(LoopCondition::Included) ||
+            self.video_tracks_list.get().is_none_or(|tracks| tracks.len() == 0)
+        {
+            return false;
+        }
+        let document = self.owner_document();
+        if !document.is_fully_active() ||
+            document.VisibilityState() == DocumentVisibilityState::Hidden
+        {
+            return false;
+        }
+        let is_audible = !self.is_muted() &&
+            self.volume.get() > 0. &&
+            self.audio_tracks_list
+                .get()
+                .is_some_and(|tracks| tracks.enabled_index().is_some());
+        if is_audible {
+            return true;
+        }
+        if self.Loop() {
+            return false;
+        }
+        let size = self.upcast::<Node>().border_box(cx).unwrap_or_default().size;
+        let viewport = self.owner_window().viewport_details().size;
+        size.width.to_f32_px() * size.height.to_f32_px() >= viewport.area() * 0.2
+    }
+
+    pub(crate) fn update_screen_use(&self, cx: &mut JSContext) {
+        let needed = self.needs_screen(cx);
+        self.set_keeps_screen_on(needed);
+    }
+
+    pub(crate) fn release_screen(&self) {
+        self.set_keeps_screen_on(false);
+    }
+
+    fn set_keeps_screen_on(&self, value: bool) {
+        if self.keeps_screen_on.replace(value) == value {
+            return;
+        }
+        // The constellation counts by page, so always use the one this element was created in.
+        let message = if value {
+            ScriptToConstellationMessage::AcquireWakeLock(WakeLockType::Screen)
+        } else {
+            ScriptToConstellationMessage::ReleaseWakeLock(WakeLockType::Screen)
+        };
+        self.global().as_window().send_to_constellation(message);
+    }
+
     fn update_media_state(&self) {
+        if self.paused.get() || self.error.get().is_some() {
+            self.release_screen();
+        }
+
         let is_playing = self
             .player
             .borrow()
@@ -2406,6 +2473,7 @@ impl HTMLMediaElement {
     }
 
     fn reset_media_player(&self, no_gc: &NoGC) {
+        self.release_screen();
         if self.player.borrow().is_none() {
             return;
         }
@@ -2564,6 +2632,7 @@ impl HTMLMediaElement {
             PlaybackDirection::Forwards => self.end_of_playback_in_forwards_direction(cx),
             PlaybackDirection::Backwards => self.end_of_playback_in_backwards_direction(),
         }
+        self.update_screen_use(cx);
     }
 
     fn playback_error(&self, cx: &mut JSContext, error: &str) {
@@ -2977,6 +3046,7 @@ impl HTMLMediaElement {
             cx,
             MediaSessionEvent::SetPositionState(media_position_state),
         );
+        self.update_screen_use(cx);
     }
 
     fn playback_seek_done(&self, cx: &JSContext, position: f64) {
@@ -3050,6 +3120,10 @@ impl HTMLMediaElement {
     }
 
     fn seekable(&self) -> TimeRangesContainer {
+        // Cambio local de Oxido: con `MediaSource` no lo decide el reproductor.
+        if let Some(fuente) = self.fuente.get() {
+            return fuente.saltable(&self.buffered());
+        }
         let mut seekable = TimeRangesContainer::default();
         if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().seekable();
@@ -3058,6 +3132,17 @@ impl HTMLMediaElement {
             }
         }
         seekable
+    }
+
+    fn buffered(&self) -> TimeRangesContainer {
+        let mut buffered = TimeRangesContainer::default();
+        if let Some(ref player) = *self.player.borrow() {
+            let ranges = player.lock().unwrap().buffered();
+            for range in ranges {
+                let _ = buffered.add(range.start, range.end);
+            }
+        }
+        buffered
     }
 
     /// <https://html.spec.whatwg.org/multipage/#earliest-possible-position>
@@ -3661,14 +3746,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-buffered>
     fn Buffered(&self, cx: &mut JSContext) -> DomRoot<TimeRanges> {
-        let mut buffered = TimeRangesContainer::default();
-        if let Some(ref player) = *self.player.borrow() {
-            let ranges = player.lock().unwrap().buffered();
-            for range in ranges {
-                let _ = buffered.add(range.start, range.end);
-            }
-        }
-        TimeRanges::new(cx, self.global().as_window(), buffered)
+        TimeRanges::new(cx, self.global().as_window(), self.buffered())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-audiotracks>
@@ -4281,7 +4359,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
         let element = self.element.root();
 
         // <https://html.spec.whatwg.org/multipage/#media-data-processing-steps-list>
-        if status.is_ok() && self.fetched_content_length != 0 {
+        // Cambio local de Oxido: si la conexión se corta, el reproductor pide el resto al llegar.
+        if matches!(status, Ok(()) | Err(NetworkError::IncompleteBody)) && self.fetched_content_length != 0 {
             // => "Once the entire media resource has been fetched..."
 
             // There are no more chunks of the response body forthcoming, so we can

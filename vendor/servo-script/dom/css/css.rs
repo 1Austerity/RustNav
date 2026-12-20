@@ -70,7 +70,11 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
     }
 
     /// <https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function>
-    fn RegisterProperty(window: &Window, property_definition: &PropertyDefinition) -> Fallible<()> {
+    fn RegisterProperty(
+        cx: &mut JSContext,
+        window: &Window,
+        property_definition: &PropertyDefinition,
+    ) -> Fallible<()> {
         use RegisterCustomPropertyResult::*;
         let result = window.layout_mut().stylist_mut().register_custom_property(
             &UrlExtraData(window.get_url().get_arc()),
@@ -84,7 +88,11 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
                 .as_deref(),
         );
         Err(match result {
-            SuccessfullyRegistered => return Ok(()),
+            SuccessfullyRegistered => {
+                // Cambio local de Oxido: cambia lo que vale esa variable en los estilos ya hechos.
+                window.Document().restyle_everything(cx.no_gc());
+                return Ok(());
+            },
             InvalidName |
             InvalidSyntax |
             InvalidInitialValue |

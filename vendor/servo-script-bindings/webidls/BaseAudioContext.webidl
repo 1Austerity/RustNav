@@ -41,13 +41,13 @@ interface BaseAudioContext : EventTarget {
   [Throws] BiquadFilterNode createBiquadFilter();
   [Throws] IIRFilterNode createIIRFilter(sequence<double> feedforward,
                                 sequence<double> feedback);
-  // WaveShaperNode createWaveShaper();
+  [Throws] WaveShaperNode createWaveShaper();
   [Throws] PannerNode createPanner();
   [Throws] StereoPannerNode createStereoPanner();
   [Throws] ConvolverNode createConvolver();
   [Throws] ChannelSplitterNode createChannelSplitter(optional unsigned long numberOfOutputs = 6);
   [Throws] ChannelMergerNode createChannelMerger(optional unsigned long numberOfInputs = 6);
-  // DynamicsCompressorNode createDynamicsCompressor();
+  [Throws] DynamicsCompressorNode createDynamicsCompressor();
   [Throws] OscillatorNode createOscillator();
   [Throws] PeriodicWave createPeriodicWave(sequence<float> real,
                                    sequence<float> imag,

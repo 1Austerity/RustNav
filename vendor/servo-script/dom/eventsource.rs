@@ -493,7 +493,7 @@ impl FetchResponseListener for EventSourceContext {
         if matches!(result, encoding_rs::DecoderResult::Malformed(_, _)) {
             self.parse(cx, "\u{FFFD}".chars());
         }
-        if response.is_ok() {
+        if matches!(response, Ok(()) | Err(NetworkError::IncompleteBody)) {
             self.reestablish_the_connection();
         }
 
