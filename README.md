@@ -1,5 +1,7 @@
 # RustNav
 
+[Read in English](README.en.md)
+
 Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https://servo.org), no Chromium.
 
 ## Qué tiene
