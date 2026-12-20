@@ -19,6 +19,10 @@ Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https:/
 - Los juegos se mueven a un ritmo estable de 60 fotogramas por segundo, si el equipo da para ello.
 - Las páginas que a veces se quedaban en negro o a medias en la primera visita ya cargan enteras.
 - Si una web solo existe sin cifrar (`http`), el navegador avisa y deja elegir si continuar.
+- Los lienzos 2D (`<canvas>`) dibujan como en los demás navegadores: filtros, sombras, degradados, patrones y texto, también en árabe y hebreo.
+- Las webs pueden dar prioridad a su trabajo (`scheduler.postTask` y `scheduler.yield`), así que responden antes mientras cargan.
+- Las transiciones y animaciones CSS se pueden parar, mover, terminar o cancelar desde la página (`getAnimations()`), y las variables CSS registradas también se animan.
+- En las pruebas oficiales de compatibilidad ([Web Platform Tests](https://web-platform-tests.org)), los archivos que pasan enteros han subido de 1164 a 1274 de los 2724 que se prueban, sin empeorar ninguno.
 
 ## Usarlo
 
