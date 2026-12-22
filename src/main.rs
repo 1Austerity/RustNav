@@ -395,8 +395,7 @@ impl ApplicationHandler<Evento> for App {
                 self.procesar_motor(bucle);
             },
             Evento::Repintar(espera) => {
-                // Las peticiones inmediatas las resuelve el propio redibujado.
-                if !espera.is_zero() && espera < Duration::from_secs(3600) {
+                if espera < Duration::from_secs(3600) {
                     let cuando = Instant::now() + espera;
                     self.repintar_en = Some(self.repintar_en.map_or(cuando, |t| t.min(cuando)));
                 }

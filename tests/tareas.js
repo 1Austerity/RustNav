@@ -247,4 +247,12 @@ const casos = {
     const tarda = performance.now() - antes;
     igual([salta, plazo, tarda > 500 && tarda < 2000], [undefined, false, true]);
   },
+  async "un temporizador ligero no retrasa requestIdleCallback"() {
+    const ligero = setInterval(() => {}, 1);
+    const antes = performance.now();
+    for (let i = 0; i < 10; i++) await new Promise((bien) => requestIdleCallback(bien));
+    clearInterval(ligero);
+    const tarda = performance.now() - antes;
+    if (tarda > 700) throw new Error(`${tarda} ms`);
+  },
 };

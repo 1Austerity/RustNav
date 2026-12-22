@@ -222,6 +222,9 @@ impl InProgressLoad {
     pub(crate) fn request_builder(&mut self) -> RequestBuilder {
         let client_origin = match self.load_data.load_origin {
             LoadOrigin::Script(ref initiator_origin) => initiator_origin.immutable().clone(),
+            // Cambio local de Oxido: un archivo que abre el usuario, y no una página. La red solo
+            // entrega archivos a quien tiene este origen.
+            _ if self.load_data.url.scheme() == "file" => ImmutableOrigin::new_opaque_for_file(),
             _ => ImmutableOrigin::new_opaque(),
         };
 

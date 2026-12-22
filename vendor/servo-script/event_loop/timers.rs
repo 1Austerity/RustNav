@@ -196,6 +196,10 @@ pub(crate) enum RootedOneshotTimerOrJsCallback {
 }
 
 impl RootedOneshotTimerOrJsCallback {
+    fn is_idle_callback(&self) -> bool {
+        matches!(self, Self::NonJs(OneshotTimerCallback::Idle(_)))
+    }
+
     fn into_traced(self) -> OneshotTimerOrJsCallback {
         match self {
             Self::NonJs(callback) => OneshotTimerOrJsCallback::NonJs(callback),
@@ -502,6 +506,13 @@ impl OneshotTimers {
             timers_to_run
         };
 
+        let runs_other_timers = timers_to_run
+            .iter()
+            .any(|timer| !timer.callback.is_idle_callback());
+
+        // Lo que han tardado los temporizadores de esta tanda, sin las llamadas ociosas.
+        let mut time_spent = Duration::ZERO;
+
         for mut timer in timers_to_run {
             // Since timers can be coalesced together inside a task,
             // this loop can keep running, including after an interrupt of the JS,
@@ -510,7 +521,12 @@ impl OneshotTimers {
             if !self.global_scope.can_continue_running() {
                 return;
             }
-            if let Some(when) = self.postpone_idle_callback(&mut timer, base_time) {
+            if let Some(when) = self.postpone_idle_callback(
+                &mut timer,
+                base_time,
+                time_spent,
+                runs_other_timers,
+            ) {
                 self.put_back(cx, timer, when);
                 continue;
             }
@@ -571,7 +587,12 @@ impl OneshotTimers {
                 },
                 _ => {
                     let cb = timer.callback;
+                    let is_idle_callback = cb.is_idle_callback();
+                    let started_at = Instant::now();
                     cb.invoke(cx, &self.global_scope, &self.js_timers);
+                    if !is_idle_callback {
+                        time_spent += started_at.elapsed();
+                    }
                     // Cambio local de Oxido: lo que sigue tras un `scheduler.yield()` va antes que
                     // los temporizadores que aún esperan su turno.
                     Scheduler::run_urgent_tasks(cx);
@@ -606,6 +627,8 @@ impl OneshotTimers {
         &self,
         timer: &mut RootedOneshotTimer,
         fired_at: Instant,
+        time_spent: Duration,
+        runs_other_timers: bool,
     ) -> Option<Instant> {
         let RootedOneshotTimerOrJsCallback::NonJs(OneshotTimerCallback::Idle(idle)) =
             &mut timer.callback
@@ -613,7 +636,17 @@ impl OneshotTimers {
             return None;
         };
         let now = self.base_time();
-        if idle.must_wait(now, fired_at.saturating_duration_since(timer.data.scheduled_for)) {
+        let has_more_work = runs_other_timers ||
+            self.timers.borrow().iter().any(|other| {
+                other.data.scheduled_for <= now + IDLE_DELAY &&
+                    !matches!(
+                        other.callback,
+                        OneshotTimerOrJsCallback::NonJs(OneshotTimerCallback::Idle(_))
+                    )
+            });
+        let delay =
+            fired_at.saturating_duration_since(timer.data.scheduled_for) + time_spent;
+        if idle.must_wait(now, delay, has_more_work) {
             return Some(now + IDLE_DELAY);
         }
         if idle.did_timeout() {

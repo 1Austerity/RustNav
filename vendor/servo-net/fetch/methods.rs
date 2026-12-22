@@ -400,6 +400,15 @@ fn should_response_be_blocked_by_csp(
         .unwrap_or((csp::CheckResult::Allowed, Vec::new()))
 }
 
+/// Cambio local de Oxido: solo una página local, o quien usa el navegador, puede abrir archivos del
+/// equipo. Sin esto cualquier web cargaba imágenes, scripts y marcos de `file:`, y con una ruta de
+/// red (`file://servidor/…`) hacía que Windows se identificase ante ese servidor.
+/// La norma lo deja a cada navegador: <https://fetch.spec.whatwg.org/#scheme-fetch>
+fn is_local_file_requested_by_web(request: &Request) -> bool {
+    request.current_url().scheme() == "file" &&
+        !matches!(&request.origin, Origin::Origin(origin) if origin.is_file_origin())
+}
+
 /// [Main fetch](https://fetch.spec.whatwg.org/#concept-main-fetch)
 pub async fn main_fetch(
     fetch_params: &mut FetchParams,
@@ -430,6 +439,12 @@ pub async fn main_fetch(
         )
     {
         response = Some(Response::network_error(NetworkError::UnsupportedScheme));
+    }
+
+    if is_local_file_requested_by_web(request) {
+        response = Some(Response::network_error(NetworkError::ResourceLoadError(
+            "Una página de internet no puede abrir archivos de este equipo".into(),
+        )));
     }
 
     // The request should have a valid policy_container associated with it.

@@ -24,7 +24,10 @@ A lightweight web browser for Windows, written in Rust. It uses the [Servo](http
 - 2D canvases (`<canvas>`) draw like they do in other browsers: filters, shadows, gradients, patterns and text, including Arabic and Hebrew.
 - Sites can prioritize their own work (`scheduler.postTask` and `scheduler.yield`), so they respond sooner while loading.
 - CSS transitions and animations can be paused, moved, finished or canceled from the page (`getAnimations()`), and registered CSS variables can be animated too.
-- In the official compatibility tests ([Web Platform Tests](https://web-platform-tests.org)), the number of test files that pass completely went up from 1164 to 1274 out of the 2724 we run, with none getting worse.
+- In the official compatibility tests ([Web Platform Tests](https://web-platform-tests.org)), the number of test files that pass completely went up from 1164 to 1294 out of the 2724 we run.
+- Sites can no longer load images, scripts or pages stored on your computer or your Windows network.
+- The new tab page no longer uses the processor while you're not doing anything.
+- Work that sites leave for idle time (`requestIdleCallback`) now really waits for it, and registering a CSS variable updates what's already on screen.
 
 ## Using it
 
@@ -78,12 +81,13 @@ cargo test --release --features pruebas
 - `tests\lienzo.rs` checks filters, patterns, gradients, strokes, pixel reading and text in the 2D canvas, including Arabic and Hebrew.
 - `tests\tareas.rs` checks prioritized tasks (`scheduler.postTask` and `scheduler.yield`): order, delays, cancellations and what's inherited, in the page, across frames and in the background.
 - `tests\animaciones.rs` checks CSS transitions and animations controlled from the page (`getAnimations()`: pausing, moving, finishing and canceling them), their events and animated CSS variables.
-- `pruebas\wpt` runs official [Web Platform Tests](https://web-platform-tests.org) in RustNav and compares two versions.
+- `tests\archivos_locales.rs` checks that a site can't open anything on your computer, and that pages saved on disk can still use the files next to them; `tests\reposo.rs`, that the new tab page doesn't use the processor.
+- `pruebas\wpt` runs official [Web Platform Tests](https://web-platform-tests.org) in RustNav, compares two versions and lists what fails here but not in Firefox or Chrome. `base.jsonl.gz` is the latest full result.
 - `pruebas\minimos` has short compatibility cases, one per feature.
 
 ## Changes to third-party libraries
 
-`vendor\` holds eighteen libraries with changes. In the code they're marked "Cambio local de Oxido" (Óxido was the browser's previous name):
+`vendor\` holds nineteen libraries with changes; `vendor\PARCHES.md` lists them file by file and is rebuilt with `python pruebas\parches.py`. In the code they're marked "Cambio local de Oxido" (Óxido was the browser's previous name):
 
 - `mozangle`: presents the image with DirectX "flip" mode. Without it, the window shows up blank on some computers.
 - `servo-wakelock`: on Windows it really keeps the screen on; the original did nothing. It's requested by videos being watched (not music or silent decorations) and by `navigator.wakeLock`, and released when the page is hidden, closed or crashes.
@@ -108,8 +112,13 @@ The browser identifies itself to sites as Firefox. With its own name or Servo's,
 ## Limitations
 
 - It doesn't play DRM-protected content: Netflix, Spotify and some Vimeo videos.
+- It only downloads links that end in a known extension (`.zip`, `.pdf`…). Downloads requested by the server, links with `download` and files created by the page itself don't work yet.
 - It has no extensions, printing, password manager or geolocation.
 - Some complex sites look or work worse than in Chrome or Firefox, or use more CPU. The engine is still missing, among other things, `subgrid`, vertical text, hyphenation, scrollbar styling and WebGL in the background.
 - Some games don't work yet or haven't been tested. The heaviest ones can take several GB of memory.
 - Some sites ask you to prove you're not a robot more often than with a well-known browser.
 - On Windows, Servo doesn't isolate pages in a sandbox. For banking and sensitive accounts, use a browser that does.
+
+## License
+
+[Mozilla Public License 2.0](LICENSE). The libraries in `vendor\` keep their own.

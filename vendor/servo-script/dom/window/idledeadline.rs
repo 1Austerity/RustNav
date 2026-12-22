@@ -27,6 +27,8 @@ const IDLE_PERIOD: Duration = Duration::from_millis(12);
 /// Con más retraso que este (lo que dan de sí los temporizadores del sistema), el hilo no estaba
 /// ocioso: tenía otras cosas que hacer.
 const BUSY_DELAY: Duration = Duration::from_millis(25);
+/// Las veces seguidas que hay que encontrar el hilo sin retraso después de haberlo visto ocupado.
+const CHECKS_AFTER_BUSY: u8 = 3;
 /// Lo más que se espera a que el hilo esté ocioso, aunque la página no haya puesto límite.
 const MAX_WAIT: Duration = Duration::from_secs(1);
 
@@ -77,6 +79,9 @@ pub(crate) struct IdleCallback {
     /// Lo que la página está dispuesta a esperar.
     timeout: Option<Duration>,
     did_timeout: bool,
+    /// Si encontró el hilo ocupado, cuántas veces más ha de encontrarlo sin retraso para darlo
+    /// por ocioso.
+    checks_left: u8,
 }
 
 impl IdleCallback {
@@ -92,6 +97,7 @@ impl IdleCallback {
                 .filter(|timeout| *timeout > 0)
                 .map(|timeout| Duration::from_millis(timeout.into())),
             did_timeout: false,
+            checks_left: 0,
         }
     }
 
@@ -100,8 +106,17 @@ impl IdleCallback {
     }
 
     /// Le toca, con `delay` de retraso. Dice si tiene que esperar a que el hilo esté ocioso.
-    pub(crate) fn must_wait(&mut self, now: Instant, delay: Duration) -> bool {
-        if delay < BUSY_DELAY {
+    /// `has_more_work`: hay temporizadores que tocan ya. Solo cuenta si el hilo venía ocupado, y
+    /// unas pocas veces; si no, un temporizador muy seguido y ligero retrasaría la llamada.
+    pub(crate) fn must_wait(&mut self, now: Instant, delay: Duration, has_more_work: bool) -> bool {
+        self.checks_left = if delay >= BUSY_DELAY {
+            CHECKS_AFTER_BUSY
+        } else if has_more_work {
+            self.checks_left.saturating_sub(1)
+        } else {
+            0
+        };
+        if self.checks_left == 0 {
             return false;
         }
         let waited = now.saturating_duration_since(self.requested_at);

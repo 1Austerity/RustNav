@@ -24,7 +24,10 @@ Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https:/
 - Los lienzos 2D (`<canvas>`) dibujan como en los demás navegadores: filtros, sombras, degradados, patrones y texto, también en árabe y hebreo.
 - Las webs pueden dar prioridad a su trabajo (`scheduler.postTask` y `scheduler.yield`), así que responden antes mientras cargan.
 - Las transiciones y animaciones CSS se pueden parar, mover, terminar o cancelar desde la página (`getAnimations()`), y las variables CSS registradas también se animan.
-- En las pruebas oficiales de compatibilidad ([Web Platform Tests](https://web-platform-tests.org)), los archivos que pasan enteros han subido de 1164 a 1274 de los 2724 que se prueban, sin empeorar ninguno.
+- En las pruebas oficiales de compatibilidad ([Web Platform Tests](https://web-platform-tests.org)), los archivos que pasan enteros han subido de 1164 a 1294 de los 2724 que se prueban.
+- Las webs ya no pueden cargar imágenes, scripts ni páginas guardadas en tu equipo o en tu red de Windows.
+- La pestaña nueva ya no gasta procesador mientras no haces nada.
+- El trabajo que las webs dejan para los ratos libres (`requestIdleCallback`) espera de verdad a que los haya, y al registrar una variable CSS se actualiza lo que ya estaba en pantalla.
 
 ## Usarlo
 
@@ -76,12 +79,13 @@ cargo test --release --features pruebas
 - `tests\lienzo.rs` comprueba en el lienzo 2D los filtros, los patrones, los degradados, los trazos, la lectura de píxeles y el texto, también el árabe y el hebreo.
 - `tests\tareas.rs` comprueba las tareas con prioridad (`scheduler.postTask` y `scheduler.yield`): el orden, las esperas, las cancelaciones y lo que se hereda, en la página, entre marcos y en segundo plano.
 - `tests\animaciones.rs` comprueba las transiciones y animaciones CSS manejadas desde la página (`getAnimations()`: pararlas, moverlas, terminarlas, cancelarlas), sus avisos y las variables CSS animadas.
-- `pruebas\wpt` pasa en RustNav pruebas oficiales de [Web Platform Tests](https://web-platform-tests.org) y compara dos versiones.
+- `tests\archivos_locales.rs` comprueba que una web no pueda abrir nada del equipo y que las páginas guardadas en el disco sigan usando los archivos que tienen al lado; `tests\reposo.rs`, que la pestaña nueva no gaste procesador.
+- `pruebas\wpt` pasa en RustNav pruebas oficiales de [Web Platform Tests](https://web-platform-tests.org), compara dos versiones y dice qué falla aquí y no en Firefox ni en Chrome. `base.jsonl.gz` es el último resultado completo.
 - `pruebas\minimos` tiene casos cortos de compatibilidad, uno por función.
 
 ## Cambios en librerías ajenas
 
-En `vendor\` hay dieciocho librerías con cambios. En el código están señalados como «Cambio local de Oxido», el nombre anterior del navegador:
+En `vendor\` hay diecinueve librerías con cambios; `vendor\PARCHES.md` los lista archivo por archivo y se rehace con `python pruebas\parches.py`. En el código están señalados como «Cambio local de Oxido», el nombre anterior del navegador:
 
 - `mozangle`: presenta la imagen con el modo «flip» de DirectX. Sin él, la ventana sale en blanco en algunos equipos.
 - `servo-wakelock`: en Windows mantiene de verdad la pantalla encendida; el original no hacía nada. La piden los vídeos que se están viendo (no la música ni los adornos mudos) y `navigator.wakeLock`, y se suelta al ocultar, cerrar o fallar la página.
@@ -93,7 +97,7 @@ En `vendor\` hay dieciocho librerías con cambios. En el código están señalad
 - `servo-canvas` y `servo-canvas-traits`: sombras, filtros (`filter`), degradados cónicos, patrones, imágenes suavizadas y grosor de las letras en los lienzos 2D.
 - `servo-webgl`: texturas 3D y otras funciones de WebGL 2.
 - `servo-media-audio`: compresor de sonido, y un bloque en silencio ya no tumba el audio.
-- `servo-net` y `servo-net-traits`: dibujan los SVG sin parpadeo, también los animados, y respetan sus proporciones. Un archivo que se pide dos veces mientras baja ya no llega vacío la segunda, y uno que se corta a medias es un error de red y no se queda en la caché (`http_loader.rs`).
+- `servo-net` y `servo-net-traits`: dibujan los SVG sin parpadeo, también los animados, y respetan sus proporciones. Un archivo que se pide dos veces mientras baja ya no llega vacío la segunda, y uno que se corta a medias es un error de red y no se queda en la caché (`http_loader.rs`). Los archivos del equipo solo se entregan a páginas del equipo (`fetch/methods.rs`).
 - `servo-storage` y `servo-storage-traits`: índices en las bases de datos de las páginas. Cancelar una a medio crear ya no la bloquea, y un índice único se comprueba al crearlo.
 - `servo-default-resources`: páginas de error en español.
 
@@ -106,8 +110,13 @@ El navegador se identifica ante las webs como Firefox. Con el nombre propio o el
 ## Limitaciones
 
 - No reproduce contenido con protección DRM: Netflix, Spotify y algunos vídeos de Vimeo.
+- Solo descarga los enlaces que acaban en una extensión conocida (`.zip`, `.pdf`…). Aún no funcionan las descargas que indica el servidor, los enlaces con `download` ni los archivos que crea la propia página.
 - No tiene extensiones, impresión, gestor de contraseñas ni geolocalización.
 - Algunas webs complejas se ven o funcionan peor que en Chrome o Firefox, o gastan más procesador. Del motor faltan, entre otras cosas, `subgrid`, el texto vertical, la división de palabras con guion, el estilo de las barras de desplazamiento y WebGL en segundo plano.
 - Hay juegos que aún no funcionan o no se han probado. Los más pesados pueden ocupar varios GB de memoria.
 - Algunas webs piden demostrar que no eres un robot más a menudo que con un navegador conocido.
 - En Windows, Servo no aísla las páginas en una caja de arena. Para banca y cuentas delicadas usa un navegador que lo haga.
+
+## Licencia
+
+[Mozilla Public License 2.0](LICENSE). Las librerías de `vendor\` conservan la suya.

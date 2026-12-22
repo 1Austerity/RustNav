@@ -142,7 +142,11 @@ impl Navegador {
         std::fs::create_dir_all(&perfil).unwrap();
         std::fs::write(perfil.join("ajustes.json"), r#"{"tema":"Claro","solo_https":false}"#).unwrap();
         let proceso = Command::new(ejecutable())
-            .args(rutas.iter().map(|ruta| format!("http://127.0.0.1:{}{ruta}", servidor.puerto)))
+            .args(rutas.iter().map(|ruta| match ruta.strip_prefix("file:") {
+                // Una página del disco, que recibe el puerto para poder contar lo que le pasa.
+                Some(archivo) => format!("file:{archivo}?{}", servidor.puerto),
+                None => format!("http://127.0.0.1:{}{ruta}", servidor.puerto),
+            }))
             .env("NAVEGADOR_DATOS", &perfil)
             .env("RUSTNAV_FALLOS", "1")
             .envs(entorno.iter().copied())
@@ -151,6 +155,10 @@ impl Navegador {
             .spawn()
             .unwrap();
         Self { servidor, proceso, perfil }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.proceso.id()
     }
 
     pub fn comprobar_abierto(&mut self) {

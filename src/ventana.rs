@@ -5,7 +5,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use euclid::Scale;
@@ -141,6 +141,8 @@ pub struct Ventana {
     captura: bool,
     minimizada: bool,
     delegado: Rc<Delegado>,
+    /// egui quiere otro fotograma justo después de este.
+    repintar_ya: Arc<AtomicBool>,
     egui: egui_glow::EguiGlow,
     pub pestanas: Vec<Pestana>,
     pub activa: usize,
@@ -209,10 +211,17 @@ impl Ventana {
         let egui = egui_glow::EguiGlow::new(bucle, lienzo_ventana.glow_gl_api(), None, None, true);
         ui::tema::cargar_fuentes(&egui.egui_ctx);
 
-        // egui pide repintados diferidos (animaciones, ayudas emergentes).
+        // egui avisa de cuándo quiere volver a pintar. Lo inmediato (una animación) va detrás del
+        // redibujado en curso; lo demás (el reloj, el cursor de texto) espera a su hora.
         let proxy = nucleo.proxy.clone();
+        let repintar_ya = Arc::new(AtomicBool::new(false));
+        let pedido = repintar_ya.clone();
         egui.egui_ctx.set_request_repaint_callback(move |info| {
-            let _ = proxy.send_event(Evento::Repintar(info.delay));
+            if info.delay.is_zero() {
+                pedido.store(true, Ordering::Relaxed);
+            } else {
+                let _ = proxy.send_event(Evento::Repintar(info.delay));
+            }
         });
 
         let delegado = Rc::new(Delegado {
@@ -229,6 +238,7 @@ impl Ventana {
 
         Ok(Self {
             ventana,
+            repintar_ya,
             lienzo_ventana,
             ritmo,
             ultimo_uso: Instant::now(),
@@ -1307,8 +1317,10 @@ impl Ventana {
         self.tema_oscuro = oscuro;
     }
 
+    /// `has_requested_repaint` no sirve: también cuenta lo que se ha pedido para más tarde, y la
+    /// pestaña nueva se repintaba sin parar por el reloj.
     pub fn egui_pide_repintado(&self) -> bool {
-        self.egui.egui_ctx.has_requested_repaint()
+        self.repintar_ya.swap(false, Ordering::Relaxed)
     }
 
     pub fn redibujar(&mut self, nucleo: &mut Nucleo) -> Vec<Accion> {
