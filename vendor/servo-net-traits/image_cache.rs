@@ -57,8 +57,42 @@ pub struct VectorImage {
     pub id: VectorImageId,
     pub svg_id: Option<Uuid>,
     pub metadata: ImageMetadata,
+    /// Cambio local de Oxido: lo que el dibujo dice de su tamaño. `metadata` da siempre uno
+    /// concreto, el que se usa cuando nada más lo decide.
+    pub natural_size: VectorNaturalSize,
     pub cors_status: CorsStatus,
     pub load_time: Option<CrossProcessInstant>,
+}
+
+/// Cambio local de Oxido: un dibujo vectorial puede tener proporción pero no medidas.
+/// <https://drafts.csswg.org/css-images/#natural-dimensions>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct VectorNaturalSize {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub ratio: Option<f32>,
+}
+
+impl VectorNaturalSize {
+    /// El tamaño cuando nada más lo decide.
+    /// <https://drafts.csswg.org/css-images/#default-sizing>
+    pub fn concrete_size(&self) -> (f32, f32) {
+        const DEFAULT_WIDTH: f32 = 300.;
+        const DEFAULT_HEIGHT: f32 = 150.;
+        match (self.width, self.height, self.ratio) {
+            (Some(width), Some(height), _) => (width, height),
+            (Some(width), None, Some(ratio)) => (width, width / ratio),
+            (None, Some(height), Some(ratio)) => (height * ratio, height),
+            (None, None, Some(ratio)) if ratio >= DEFAULT_WIDTH / DEFAULT_HEIGHT => {
+                (DEFAULT_WIDTH, DEFAULT_WIDTH / ratio)
+            },
+            (None, None, Some(ratio)) => (DEFAULT_HEIGHT * ratio, DEFAULT_HEIGHT),
+            (width, height, None) => (
+                width.unwrap_or(DEFAULT_WIDTH),
+                height.unwrap_or(DEFAULT_HEIGHT),
+            ),
+        }
+    }
 }
 
 impl Image {

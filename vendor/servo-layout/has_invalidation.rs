@@ -10,12 +10,15 @@
 
 use std::cell::{Cell, RefCell};
 
-use layout_api::{DangerousStyleElement, LayoutElement, LayoutNode, TrustedNodeAddress};
+use layout_api::{
+    DangerousStyleElement, LayoutElement, LayoutNode, StructureChange, TrustedNodeAddress,
+};
 use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
 use selectors::Element;
 use selectors::matching::{ElementSelectorFlags, QuirksMode};
 use style::dom::TElement;
 use style::invalidation::element::element_wrapper::{ElementSnapshot, ElementWrapper, Snapshots};
+use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
 use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorInvalidator,
@@ -23,6 +26,7 @@ use style::invalidation::element::relative_selector::{
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::SnapshotMap;
 use style::stylist::Stylist;
+use stylo_dom::ElementState;
 
 type StyleElement<'dom> = ServoDangerousStyleElement<'dom>;
 
@@ -275,5 +279,52 @@ pub(crate) fn invalidations_for_mutation(
             );
         }
     }
+    TO_RESTYLE.take()
+}
+
+/// Lo que depende de que un elemento esté vacío, o de su posición, cuando acaba de cambiar.
+pub(crate) fn invalidations_for_structure_change(
+    stylist: &Stylist,
+    node: TrustedNodeAddress,
+    change: StructureChange,
+) -> Vec<(TrustedNodeAddress, RestyleHint)> {
+    let Some(element) = unsafe { ServoLayoutNode::new(&node) }.as_element() else {
+        return Vec::new();
+    };
+    let states = match change {
+        StructureChange::Emptiness => TSStateForInvalidation::EMPTY,
+        StructureChange::Position => {
+            TSStateForInvalidation::NTH |
+                TSStateForInvalidation::NTH_EDGE_FIRST |
+                TSStateForInvalidation::NTH_EDGE_LAST
+        },
+    };
+    RelativeSelectorInvalidator {
+        element: unsafe { element.dangerous_style_element() },
+        quirks_mode: stylist.quirks_mode(),
+        snapshots: None,
+        invalidated: collect_invalidated,
+        sibling_traversal_map: SiblingTraversalMap::default(),
+    }
+    .invalidate_relative_selectors_for_this(
+        stylist,
+        |element, scope, data, quirks_mode: QuirksMode, collector| {
+            data.relative_invalidation_map_attributes()
+                .ts_state_to_selector
+                .lookup_with_additional(
+                    *element,
+                    quirks_mode,
+                    None,
+                    &[],
+                    ElementState::empty(),
+                    |dependency| {
+                        if dependency.state.intersects(states) {
+                            collector.add_dependency(&dependency.dep, *element, scope);
+                        }
+                        true
+                    },
+                );
+        },
+    );
     TO_RESTYLE.take()
 }

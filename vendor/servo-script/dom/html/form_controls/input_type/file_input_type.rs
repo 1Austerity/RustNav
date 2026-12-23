@@ -38,6 +38,7 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::shadowroot::ua_shadowroot::{SpecificShadowTree, UAShadowRoot};
 
+// Cambio local de Oxido: en español.
 const DEFAULT_FILE_INPUT_VALUE: &str = "Ningún archivo seleccionado";
 const DEFAULT_FILE_INPUT_MULTIPLE_VALUE: &str = "Ningún archivo seleccionado";
 const SELECTOR_BUTTON_TEXT: &str = "Elegir archivo";

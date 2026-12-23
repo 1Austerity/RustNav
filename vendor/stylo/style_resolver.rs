@@ -633,6 +633,30 @@ where
         Some(self.cascade_style_and_visited_with_default_parents(inputs))
     }
 
+    /// Cambio local de Oxido: lo mismo para `::before` y `::after`.
+    #[cfg(feature = "servo")]
+    pub fn resolve_starting_style_for_pseudo(
+        &mut self,
+        style: &Arc<ComputedValues>,
+        pseudo_element: &PseudoElement,
+        primary_style: &PrimaryStyle,
+    ) -> Option<ResolvedStyle> {
+        if !RuleTree::has_starting_style(style.rules()) {
+            return None;
+        }
+        let inputs = CascadeInputs {
+            rules: Some(style.rules().clone()),
+            visited_rules: style.visited_rules().cloned(),
+            flags: style.flags.for_cascade_inputs(),
+            included_cascade_flags: RuleCascadeFlags::STARTING_STYLE,
+        };
+        Some(self.cascade_style_and_visited_for_pseudo_with_default_parents(
+            inputs,
+            pseudo_element,
+            primary_style,
+        ))
+    }
+
     /// If there is no transition rule in the ComputedValues, it returns None.
     pub fn after_change_style(
         &mut self,

@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, mem, str};
 
@@ -47,6 +47,7 @@ use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as T
 
 use crate::connector::CACertificates;
 #[cfg(feature = "devtools")]
+use crate::download::DownloadControl;
 use crate::devtools::{DevtoolsBodyBuffer, body_for_devtools};
 use crate::devtools::{
     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
@@ -117,15 +118,31 @@ pub struct FetchContext {
 #[derive(Default)]
 pub struct CancellationListener {
     cancelled: AtomicBool,
+    /// Cambio local de Oxido: la respuesta es ahora una descarga y ya no depende de la página.
+    download: OnceLock<Arc<DownloadControl>>,
 }
 
 impl CancellationListener {
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
+        match self.download.get() {
+            Some(download) => download.cancelled(),
+            None => self.cancelled.load(Ordering::Relaxed),
+        }
     }
 
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed)
+    }
+
+    pub(crate) fn detach(&self, download: Arc<DownloadControl>) {
+        let _ = self.download.set(download);
+    }
+
+    /// Una descarga no se lee más deprisa de lo que se guarda.
+    pub(crate) async fn wait_for_room(&self) {
+        if let Some(download) = self.download.get() {
+            download.wait_for_room().await;
+        }
     }
 }
 

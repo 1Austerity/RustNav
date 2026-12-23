@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+//! Cambio local de Oxido: la prioridad y la señal que hereda lo que sigue a una tarea.
+
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::ptr;

@@ -14,6 +14,7 @@ use embedder_traits::{EmbedderMsg, ProtocolHandlerUpdateRegistration, RegisterOr
 use headers::HeaderMap;
 use http::header::{self, HeaderValue};
 use js::context::JSContext;
+use js::realm::CurrentRealm;
 use js::rust::MutableHandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
@@ -30,6 +31,7 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 
 use crate::ScriptThread;
+use crate::dom::bindings::codegen::Bindings::MediaKeySystemAccessBinding::MediaKeySystemConfiguration;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
 #[cfg(feature = "gamepad")]
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
@@ -50,7 +52,9 @@ use crate::dom::gamepad::Gamepad;
 use crate::dom::geolocation::Geolocation;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::mediadevices::MediaDevices;
+use crate::dom::RootedPromise;
 use crate::dom::mediacapabilities::MediaCapabilities;
+use crate::dom::mediakeysystemaccess::MediaKeySystemAccess;
 use crate::dom::mediasession::MediaSession;
 use crate::dom::mimetypearray::MimeTypeArray;
 use crate::dom::navigatorinfo;
@@ -502,6 +506,17 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     fn MediaCapabilities(&self, cx: &mut JSContext) -> DomRoot<MediaCapabilities> {
         self.media_capabilities
             .or_init(|| MediaCapabilities::new(cx, &self.global()))
+    }
+
+    /// Cambio local de Oxido: contenido protegido (ver mediakeysystemaccess.rs).
+    /// <https://w3c.github.io/encrypted-media/#dom-navigator-requestmediakeysystemaccess>
+    fn RequestMediaKeySystemAccess(
+        &self,
+        cx: &mut CurrentRealm,
+        key_system: DOMString,
+        configurations: Vec<MediaKeySystemConfiguration>,
+    ) -> RootedPromise {
+        MediaKeySystemAccess::pedir(cx, &self.global(), key_system, configurations)
     }
 
     /// <https://immersive-web.github.io/webxr/#dom-navigator-xr>

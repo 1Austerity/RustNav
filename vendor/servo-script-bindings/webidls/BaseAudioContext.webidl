@@ -22,6 +22,8 @@ interface BaseAudioContext : EventTarget {
   readonly attribute double currentTime;
   readonly attribute AudioListener listener;
   readonly attribute AudioContextState  state;
+  // Cambio local de Oxido.
+  [SameObject, SecureContext] readonly attribute AudioWorklet audioWorklet;
   Promise<undefined> resume();
   attribute EventHandler onstatechange;
   [Throws] AudioBuffer createBuffer(unsigned long numberOfChannels,
@@ -41,6 +43,7 @@ interface BaseAudioContext : EventTarget {
   [Throws] BiquadFilterNode createBiquadFilter();
   [Throws] IIRFilterNode createIIRFilter(sequence<double> feedforward,
                                 sequence<double> feedback);
+  // Cambio local de Oxido: nodos que piden los juegos.
   [Throws] WaveShaperNode createWaveShaper();
   [Throws] PannerNode createPanner();
   [Throws] StereoPannerNode createStereoPanner();

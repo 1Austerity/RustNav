@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Instant;
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
@@ -22,6 +23,7 @@ use fonts::{FontContext, FontContextWebFontMethods};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
+    StructureChange,
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
     ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
@@ -50,7 +52,7 @@ use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThr
 use servo_arc::Arc as ServoArc;
 use servo_base::Epoch;
 use servo_base::id::{PipelineId, WebViewId};
-use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
@@ -94,6 +96,7 @@ use crate::counters::CounterMap;
 use crate::display_list::{
     DisplayListBuilder, HitTest, MaskImageCache, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
+use crate::display_list::composited::{CompositedElements, CompositedState};
 use crate::dom::NodeExt;
 use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
@@ -101,12 +104,13 @@ use crate::query::{
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+    process_text_areas_request,
     process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query,
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
-use crate::{BoxTree, FragmentTree, counters, has_invalidation};
+use crate::{BoxTree, FragmentTree, counters, has_invalidation, printing};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
 // which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
@@ -185,6 +189,9 @@ pub struct LayoutThread {
     /// If it has, a restyle is pending.
     device_has_changed: bool,
 
+    /// Cambio local de Oxido: si se imprime, dice si hay que pintar los fondos.
+    printing: Option<bool>,
+
     /// Is this the first reflow in this LayoutThread?
     have_ever_generated_display_list: Cell<bool>,
 
@@ -209,6 +216,9 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// Cambio local de Oxido: ver composited.rs.
+    composited: RefCell<CompositedState>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -305,6 +315,14 @@ impl Layout for LayoutThread {
         has_invalidation::invalidations_for_mutation(&self.stylist, node, inserted)
     }
 
+    fn invalidations_for_structure_change(
+        &self,
+        node: TrustedNodeAddress,
+        change: StructureChange,
+    ) -> Vec<(TrustedNodeAddress, RestyleHint)> {
+        has_invalidation::invalidations_for_structure_change(&self.stylist, node, change)
+    }
+
     fn device(&self) -> &Device {
         self.stylist.device()
     }
@@ -319,6 +337,24 @@ impl Layout for LayoutThread {
         device.set_color_scheme(theme);
         self.device_has_changed = true;
         true
+    }
+
+    fn set_printing(&mut self, backgrounds: Option<bool>) {
+        self.printing = backgrounds;
+        self.stylist
+            .device_mut()
+            .set_media_type(match backgrounds {
+                Some(_) => MediaType::print(),
+                None => MediaType::screen(),
+            });
+        self.device_has_changed = true;
+    }
+
+    fn sheets_for_printing(&self, sheet_height: Au) -> (euclid::default::Size2D<Au>, Vec<Au>) {
+        with_layout_state(|| match self.fragment_tree.borrow().as_ref() {
+            Some(fragment_tree) => printing::sheets(fragment_tree, sheet_height),
+            None => (Default::default(), vec![Au::zero()]),
+        })
     }
 
     fn set_viewport_details(&mut self, viewport_details: ViewportDetails) -> bool {
@@ -493,6 +529,27 @@ impl Layout for LayoutThread {
                 stacking_context_tree,
                 node,
                 area,
+            ))
+        })
+        .unwrap_or_default()
+    }
+
+    /// Cambio local de Oxido: los rectángulos de una parte de un nodo de texto.
+    #[servo_tracing::instrument(skip_all)]
+    fn query_text_areas(
+        &self,
+        node: TrustedNodeAddress,
+        range: RangeAny<Utf32CodeUnits>,
+    ) -> CSSPixelRectVec {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            Some(process_text_areas_request(
+                self,
+                stacking_context_tree,
+                node,
+                range,
             ))
         })
         .unwrap_or_default()
@@ -832,7 +889,11 @@ impl Layout for LayoutThread {
     }
 
     fn needs_new_display_list(&self) -> bool {
-        self.need_new_display_list.get()
+        // Cambio local de Oxido: también si hay algo que mandar sin rehacerla.
+        let composited = self.composited.borrow();
+        self.need_new_display_list.get() ||
+            !composited.pending.is_empty() ||
+            composited.needs_to_settle()
     }
 
     fn set_needs_new_display_list(&self) {
@@ -956,9 +1017,11 @@ impl LayoutThread {
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
+            printing: None,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
             need_new_stacking_context_tree: Cell::new(false),
+            composited: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -1039,7 +1102,7 @@ impl LayoutThread {
             necessary_phases,
             ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
         );
-        !self.need_new_display_list.get()
+        !self.need_new_display_list.get() && self.composited.borrow().pending.is_empty()
     }
 
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
@@ -1202,6 +1265,12 @@ impl LayoutThread {
     fn handle_reflow(&mut self, reflow_request: &mut ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(reflow_request);
 
+        // Cambio local de Oxido: la animación ha terminado (ver composited.rs).
+        if self.composited.borrow().needs_to_settle() {
+            self.need_new_stacking_context_tree.set(true);
+            self.need_new_display_list.set(true);
+        }
+
         if self.can_skip_reflow_request_entirely(reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
             return self
@@ -1279,6 +1348,8 @@ impl LayoutThread {
         }
         if self.build_display_list(reflow_request, &image_resolver, &mut reflow_statistics) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
+        } else if self.send_composited_update(reflow_request) {
+            reflow_phases_run.insert(ReflowPhasesRun::UpdatedCompositedContent);
         }
         if self.handle_update_scroll_node_request(reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
@@ -1500,6 +1571,7 @@ impl LayoutThread {
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
             counters: OnceLock::new(),
+            composited_damage: Default::default(),
         };
 
         let restyle = reflow_request
@@ -1594,6 +1666,20 @@ impl LayoutThread {
                 compute_damage_and_build_box_tree()
             }
         };
+
+        // Cambio local de Oxido: ver composited.rs.
+        let changed = layout_context.composited_damage.take_changes();
+        if let Some(changed) = changed &&
+            damage == LayoutDamage::RecalculateOverflow &&
+            self.update_composited_content(&changed, reflow_request.epoch)
+        {
+            layout_context.style_context.stylist.rule_tree().maybe_gc();
+            return (
+                ReflowPhasesRun::empty(),
+                IFrameSizes::default(),
+                stylist_update.changed_web_fonts,
+            );
+        }
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
@@ -1701,6 +1787,57 @@ impl LayoutThread {
         )
     }
 
+    /// Cambio local de Oxido: pone al día el árbol de apilado, sin rehacerlo, si solo han cambiado
+    /// transformaciones u opacidades. Devuelve si ha podido (ver composited.rs).
+    fn update_composited_content(
+        &self,
+        changed: &[(OpaqueNode, Vec<Arc<crate::fragment_tree::BoxFragment>>)],
+        epoch: Epoch,
+    ) -> bool {
+        let mut composited = self.composited.borrow_mut();
+        for (node, _) in changed {
+            composited.history.add(*node, epoch);
+        }
+        if self.need_new_stacking_context_tree.get() ||
+            self.need_new_display_list.get() ||
+            self.printing.is_some() ||
+            self.accessibility_active()
+        {
+            return false;
+        }
+
+        let fragment_tree = self.fragment_tree.borrow();
+        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+        let (Some(fragment_tree), Some(stacking_context_tree)) =
+            (fragment_tree.as_ref(), stacking_context_tree.as_mut())
+        else {
+            return false;
+        };
+        fragment_tree.clear_scrollable_overflow();
+        let Some(update) = stacking_context_tree.update_composited(changed, fragment_tree) else {
+            return false;
+        };
+        composited.pending.extend(update);
+        composited.last_update = Some(Instant::now());
+        true
+    }
+
+    /// Cambio local de Oxido: manda lo que ha cambiado sin lista de dibujo nueva.
+    fn send_composited_update(&self, reflow_request: &ReflowRequest) -> bool {
+        if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+            .contains(ReflowPhases::DisplayListConstruction)
+        {
+            return false;
+        }
+        let update = std::mem::take(&mut self.composited.borrow_mut().pending);
+        if update.is_empty() {
+            return false;
+        }
+        self.paint_api
+            .update_composited_content(self.webview_id, self.id.into(), update);
+        true
+    }
+
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
             .contains(ReflowPhases::StackingContextTreeConstruction)
@@ -1725,6 +1862,13 @@ impl LayoutThread {
             .as_ref()
             .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());
 
+        // Cambio local de Oxido: ver composited.rs.
+        let animated_nodes = if self.printing.is_some() || self.accessibility_active() {
+            Default::default()
+        } else {
+            self.composited.borrow_mut().history.animated_nodes()
+        };
+
         // This will be done during `StackingContextTree::new` below
         self.need_containing_block_calculation.set(false);
 
@@ -1738,6 +1882,8 @@ impl LayoutThread {
             TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
             &self.debug,
+            self.printing.is_some(),
+            CompositedElements::new(animated_nodes),
         );
 
         // When a new StackingContextTree is built, it contains a freshly built
@@ -1824,6 +1970,7 @@ impl LayoutThread {
             paint_timing_handler,
             reflow_statistics,
             reflow_request.frame_focused,
+            self.printing == Some(false),
             &mut self.mask_images.borrow_mut(),
             &self.paint_api,
             self.webview_id,
@@ -1866,6 +2013,10 @@ impl LayoutThread {
             .collect_unused_webrender_resources(false /* all */);
         self.paint_api
             .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+        // Cambio local de Oxido: la lista nueva ya lleva los últimos valores.
+        let mut composited = self.composited.borrow_mut();
+        composited.pending = Default::default();
+        composited.last_update = None;
         self.last_display_list_was_empty.set(false);
         self.have_ever_generated_display_list.set(true);
         self.need_new_display_list.set(false);
@@ -1942,6 +2093,7 @@ impl LayoutThread {
         self.fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
         self.need_new_display_list.set(false);
+        *self.composited.borrow_mut() = Default::default();
 
         // If the last display list was also empty a new one is not necessary.
         if self.last_display_list_was_empty.get() {
@@ -2284,7 +2436,18 @@ impl SnapshotSetter<'_> {
                 .style_data()
                 .map(|data| data.element_data.borrow_mut())
             else {
-                element.unset_snapshot_flags();
+                // Cambio local de Oxido: aunque no se vea (`display: none`), un `:has()` puede
+                // depender de él.
+                let affects_others = !unsafe { element.dangerous_style_element() }
+                    .relative_selector_search_direction()
+                    .is_empty();
+                match restyle.snapshot {
+                    Some(snapshot) if affects_others => {
+                        element.set_has_snapshot();
+                        snapshot_map.insert(element.as_node().opaque(), snapshot);
+                    },
+                    _ => element.unset_snapshot_flags(),
+                }
                 continue;
             };
 

@@ -55,6 +55,8 @@ pub enum Pendiente {
     Permiso {
         peticion: PermissionRequest,
         sitio: String,
+        /// Con qué clave se recuerda la decisión, si se puede.
+        clave: Option<String>,
     },
     Autenticacion {
         peticion: AuthenticationRequest,
@@ -74,6 +76,8 @@ pub struct Pestana {
     pub cargando: bool,
     pub zoom: f32,
     pub bloqueados: u32,
+    /// El usuario canceló cuando la página quiso imprimirse: para insistir hace falta un clic.
+    pub no_quiso_imprimir: bool,
     /// Dominios que el escudo paró en esta página y cuántas veces.
     pub dominios_bloqueados: Vec<(String, u32)>,
     pub fijada: bool,
@@ -83,6 +87,8 @@ pub struct Pestana {
     pub pendientes: VecDeque<Pendiente>,
     /// La pestaña empezó en la página de inicio: «atrás» puede volver a ella.
     pub desde_inicio: bool,
+    /// La abrió un clic en otra página: si solo sirve para descargar, el usuario lo ha pedido.
+    pub abierta_con_clic: bool,
     /// Cuándo dejó de funcionar la página por última vez.
     pub ultimo_fallo: Option<Instant>,
 }
@@ -99,12 +105,14 @@ impl Pestana {
             cargando: false,
             zoom,
             bloqueados: 0,
+            no_quiso_imprimir: false,
             dominios_bloqueados: Vec::new(),
             fijada: false,
             estado: None,
             ultima_vez: Instant::now(),
             pendientes: VecDeque::new(),
             desde_inicio: false,
+            abierta_con_clic: false,
             ultimo_fallo: None,
         }
     }

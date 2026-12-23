@@ -40,6 +40,7 @@ use wr::StickyOffsetBounds;
 use wr::units::{LayoutPixel, LayoutSize};
 
 use super::ClipId;
+use super::composited::CompositedElements;
 use super::clip::StackingContextTreeClipStore;
 use crate::display_list::conversions::ToWebRender;
 use crate::display_list::TextBackground;
@@ -56,6 +57,23 @@ use crate::geom::{
 };
 use crate::style_ext::{ComputedValuesExt, TransformExt};
 
+/// Cambio local de Oxido: la parte de un contenedor con desplazamiento donde se pegan los elementos
+/// con `position: sticky`: su tamaño y su relleno, que no se tapa.
+#[derive(Clone, Copy)]
+pub(crate) struct StickyViewport {
+    size: LayoutSize,
+    padding: PhysicalSides<Au>,
+}
+
+impl From<LayoutSize> for StickyViewport {
+    fn from(size: LayoutSize) -> Self {
+        Self {
+            size,
+            padding: PhysicalSides::zero(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ContainingBlock {
     /// The SpatialId of the spatial node that contains the children
@@ -65,7 +83,7 @@ pub(crate) struct ContainingBlock {
     /// The size of the parent scroll frame of this containing block, used for resolving
     /// sticky margins. If this is None, then this is a direct descendant of a reference
     /// frame and sticky positioning isn't taken into account.
-    scroll_frame_size: Option<LayoutSize>,
+    scroll_frame_size: Option<StickyViewport>,
 
     /// The [`ClipId`] to use for the children of this containing block.
     clip_id: ClipId,
@@ -82,13 +100,17 @@ pub(crate) struct ContainingBlock {
 
     /// Whether current containing block established a scroll frame.
     established_scroll_frame: bool,
+
+    /// Cambio local de Oxido: si se escribe de derecha a izquierda. Decide qué lado cede cuando una
+    /// caja con `position: sticky` no cabe.
+    is_rtl: bool,
 }
 
 impl ContainingBlock {
     pub(crate) fn new(
         rect: PhysicalRect<Au>,
         scroll_node_id: ScrollTreeNodeId,
-        scroll_frame_size: Option<LayoutSize>,
+        scroll_frame_size: Option<StickyViewport>,
         clip_id: ClipId,
         accumulated_reference_frame_offset: PhysicalVec<Au>,
         established_scroll_frame: bool,
@@ -100,7 +122,12 @@ impl ContainingBlock {
             rect,
             accumulated_reference_frame_offset,
             established_scroll_frame,
+            is_rtl: false,
         }
+    }
+
+    fn with_direction(self, is_rtl: bool) -> Self {
+        Self { is_rtl, ..self }
     }
 
     pub(crate) fn new_replacing_rect(&self, rect: &PhysicalRect<Au>) -> Self {
@@ -231,6 +258,28 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// Cambio local de Oxido: la página se está imprimiendo.
+    pub(super) is_printing: bool,
+
+    /// Cambio local de Oxido: lo que se puede mover sin rehacer este árbol (ver composited.rs).
+    #[ignore_malloc_size_of = "Solo tiene los pocos elementos que se están animando"]
+    pub(super) composited: CompositedElements,
+}
+
+/// Cambio local de Oxido: lo que se puede desplazar la página.
+pub(super) fn root_scroll_area(fragment_tree: &FragmentTree, is_printing: bool) -> LayoutRect {
+    let scroll_area = crate::printing::scroll_area(fragment_tree, is_printing);
+    LayoutRect::from_origin_and_size(
+        Point2D::new(
+            scroll_area.origin.x.to_f32_px(),
+            scroll_area.origin.y.to_f32_px(),
+        ),
+        Size2D::new(
+            scroll_area.size.width.to_f32_px(),
+            scroll_area.size.height.to_f32_px(),
+        ),
+    )
 }
 
 impl StackingContextTree {
@@ -243,19 +292,10 @@ impl StackingContextTree {
         top_layer_contents: TopLayerContents<'_>,
         first_reflow: bool,
         debug: &DiagnosticsLogging,
+        is_printing: bool,
+        composited: CompositedElements,
     ) -> Self {
-        let scrollable_overflow = fragment_tree.scrollable_overflow();
-        let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
-        let scroll_area = LayoutRect::from_origin_and_size(
-            Point2D::new(
-                scroll_area.origin.x.to_f32_px(),
-                scroll_area.origin.y.to_f32_px(),
-            ),
-            Size2D::new(
-                scroll_area.size.width.to_f32_px(),
-                scroll_area.size.height.to_f32_px(),
-            ),
-        );
+        let scroll_area = root_scroll_area(fragment_tree, is_printing);
 
         let viewport_size = viewport_details.layout_size();
         let paint_info = PaintDisplayListInfo::new(
@@ -272,7 +312,7 @@ impl StackingContextTree {
         let cb_for_non_fixed_descendants = ContainingBlock::new(
             fragment_tree.initial_containing_block,
             root_scroll_node_id,
-            Some(viewport_size),
+            Some(viewport_size.into()),
             ClipId::INVALID,
             PhysicalVec::zero(),
             true,
@@ -304,6 +344,8 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            is_printing,
+            composited,
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -687,9 +729,9 @@ impl Fragment {
     }
 }
 
-struct ReferenceFrameData {
+pub(super) struct ReferenceFrameData {
     origin: PhysicalPoint<Au>,
-    transform: LayoutTransform,
+    pub(super) transform: LayoutTransform,
     kind: wr::ReferenceFrameKind,
 }
 struct ScrollFrameData {
@@ -772,6 +814,9 @@ impl BoxFragment {
         // > If a transform function causes the current transformation matrix of an object
         // > to be non-invertible, the object and its content do not get displayed.
         if !reference_frame_data.transform.is_invertible() {
+            stacking_context_tree
+                .composited
+                .note_collapsed(self, &containing_block.rect);
             self.clear_stacking_context_tree_traversal_data_recursively();
             return;
         }
@@ -793,6 +838,9 @@ impl BoxFragment {
             reference_frame_data.transform,
             reference_frame_data.kind,
         );
+        stacking_context_tree
+            .composited
+            .note_transform(self, &containing_block.rect, new_spatial_id);
 
         // WebRender reference frames establish a new coordinate system at their
         // origin (the border box of the fragment). We need to ensure that any
@@ -812,7 +860,8 @@ impl BoxFragment {
             ClipId::INVALID,
             containing_block.accumulated_reference_frame_offset + reference_frame_offset,
             false,
-        );
+        )
+        .with_direction(containing_block.is_rtl);
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&adjusted_containing_block);
 
@@ -852,6 +901,9 @@ impl BoxFragment {
             );
             return;
         };
+        stacking_context_tree
+            .composited
+            .note_opacity(self, &containing_block.rect);
 
         let new_scroll_frame_size = containing_block_info
             .for_non_absolute_descendants
@@ -862,6 +914,7 @@ impl BoxFragment {
             &containing_block.rect,
             &new_scroll_frame_size,
             containing_block.established_scroll_frame,
+            containing_block.is_rtl,
         );
 
         let clip_id = with_style.build_clip_frame_if_necessary(
@@ -976,7 +1029,10 @@ impl BoxFragmentWithStyle<'_> {
 
             if let Some(scroll_frame_data) = overflow_frame_data.scroll_frame_data {
                 new_scroll_node_id = scroll_frame_data.scroll_tree_node_id;
-                new_scroll_frame_size = Some(scroll_frame_data.scroll_frame_rect.size());
+                new_scroll_frame_size = Some(StickyViewport {
+                    size: scroll_frame_data.scroll_frame_rect.size(),
+                    padding: self.padding(),
+                });
                 established_scroll_frame = true;
                 self.set_generated_scroll_tree_node_id(new_scroll_node_id);
             }
@@ -1000,7 +1056,8 @@ impl BoxFragmentWithStyle<'_> {
             new_clip_id,
             containing_block.accumulated_reference_frame_offset,
             established_scroll_frame,
-        );
+        )
+        .with_direction(!style.writing_mode.is_bidi_ltr());
 
         // Create a new `ContainingBlockInfo` for descendants depending on
         // whether or not this fragment establishes a containing block for
@@ -1235,6 +1292,11 @@ impl BoxFragmentWithStyle<'_> {
             sensitivity,
             touch_action,
         );
+        stacking_context_tree.composited.note_scroll_frame(
+            self.box_fragment,
+            containing_block_rect.origin.to_vector(),
+            scroll_tree_node_id,
+        );
 
         Some(OverflowFrameData {
             clip_id,
@@ -1252,16 +1314,20 @@ impl BoxFragment {
         stacking_context_tree: &mut StackingContextTree,
         parent_scroll_node_id: ScrollTreeNodeId,
         containing_block_rect: &PhysicalRect<Au>,
-        scroll_frame_size: &Option<LayoutSize>,
+        scroll_frame_size: &Option<StickyViewport>,
         established_scroll_frame: bool,
+        containing_block_is_rtl: bool,
     ) -> Option<ScrollTreeNodeId> {
         let style = self.style();
-        if style.get_box().position != ComputedPosition::Sticky {
+        // Cambio local de Oxido: en el papel no hay nada que siga al desplazamiento, y taparía el
+        // principio de cada hoja.
+        if style.get_box().position != ComputedPosition::Sticky || stacking_context_tree.is_printing
+        {
             return None;
         }
 
         let scroll_frame_size_for_resolve = match scroll_frame_size {
-            Some(size) => size,
+            Some(viewport) => &viewport.size,
             None => {
                 // This is a direct descendant of a reference frame.
                 &stacking_context_tree
@@ -1285,9 +1351,9 @@ impl BoxFragment {
         );
         self.set_resolved_sticky_insets(offsets);
 
-        if scroll_frame_size.is_none() {
+        let Some(sticky_viewport) = scroll_frame_size else {
             return None;
-        }
+        };
 
         if offsets.top.is_auto() &&
             offsets.right.is_auto() &&
@@ -1391,11 +1457,48 @@ impl BoxFragment {
 
         // These are the "margins" between the scrollport and |frame_rect|. They are not the same
         // as CSS margins.
+        //
+        // Cambio local de Oxido: el relleno del contenedor cuenta, y si no caben los dos márgenes y
+        // la caja se encoge el del final.
+        // https://drafts.csswg.org/css-position-3/#sticky-view-rectangle
+        let padding = &sticky_viewport.padding;
+        let mut margins = PhysicalSides::new(
+            offsets.top.non_auto().map(|v| v + padding.top),
+            offsets.right.non_auto().map(|v| v + padding.right),
+            offsets.bottom.non_auto().map(|v| v + padding.bottom),
+            offsets.left.non_auto().map(|v| v + padding.left),
+        );
+        let shrink_end = |start: Option<Au>, end: &mut Option<Au>, viewport_size, box_size| {
+            if let Some(end) = end {
+                *end = (*end).min(viewport_size - start.unwrap_or_default() - box_size);
+            }
+        };
+        shrink_end(
+            margins.top,
+            &mut margins.bottom,
+            scroll_frame_height,
+            border_rect.size.height,
+        );
+        if !containing_block_is_rtl {
+            shrink_end(
+                margins.left,
+                &mut margins.right,
+                scroll_frame_width,
+                border_rect.size.width,
+            );
+        } else {
+            shrink_end(
+                margins.right,
+                &mut margins.left,
+                scroll_frame_width,
+                border_rect.size.width,
+            );
+        }
         let margins = SideOffsets2D::new(
-            offsets.top.non_auto().map(|v| v.to_f32_px()),
-            offsets.right.non_auto().map(|v| v.to_f32_px()),
-            offsets.bottom.non_auto().map(|v| v.to_f32_px()),
-            offsets.left.non_auto().map(|v| v.to_f32_px()),
+            margins.top.map(|v| v.to_f32_px()),
+            margins.right.map(|v| v.to_f32_px()),
+            margins.bottom.map(|v| v.to_f32_px()),
+            margins.left.map(|v| v.to_f32_px()),
         );
 
         let sticky_node_id = stacking_context_tree.define_sticky_frame(
@@ -1411,7 +1514,7 @@ impl BoxFragment {
 
     /// Optionally returns the data for building a transform reference frame, without yet
     /// building it.
-    fn transform_reference_frame_data_if_necessary(
+    pub(super) fn transform_reference_frame_data_if_necessary(
         &self,
         containing_block_rect: &PhysicalRect<Au>,
     ) -> Option<ReferenceFrameData> {

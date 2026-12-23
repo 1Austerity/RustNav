@@ -37,7 +37,7 @@ pub fn preparar() {
     let _ = ServoMedia::get();
 }
 
-fn bloquear<T: ?Sized>(cerrojo: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn bloquear<T: ?Sized>(cerrojo: &Mutex<T>) -> MutexGuard<'_, T> {
     cerrojo.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -168,7 +168,10 @@ impl Backend for Reproductores {
         &self,
         tipo: MediaStreamType,
     ) -> (Box<dyn MediaSocket>, MediaStreamId) {
-        DummyBackend.create_stream_and_socket(tipo)
+        match tipo {
+            MediaStreamType::Audio => crate::sonido::corriente(),
+            MediaStreamType::Video => DummyBackend.create_stream_and_socket(tipo),
+        }
     }
 
     fn create_audioinput_stream(&self, peticion: MediaTrackConstraintSet) -> Option<MediaStreamId> {
@@ -305,6 +308,8 @@ impl Oyente for Puente {
     }
 
     fn fallo(&self, motivo: String) {
+        // A la página solo le llega que ha fallado.
+        log::warn!("No se puede reproducir: {motivo}");
         self.enviar(PlayerEvent::Error(motivo));
     }
 

@@ -241,7 +241,7 @@ pub(crate) fn create_dom_exception(
 }
 
 /// A struct encapsulating information about a runtime script error.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ErrorInfo {
     /// The error message.
     pub(crate) message: String,
@@ -350,7 +350,8 @@ pub(crate) fn report_pending_exception(cx: &mut CurrentRealm) {
     }
 }
 
-fn error_info_from_pending_exception(
+// Cambio local de Oxido: también lo usa el sonido con procesadores propios (AudioWorklet).
+pub(crate) fn error_info_from_pending_exception(
     cx: &mut JSContext,
     value: MutableHandleValue,
 ) -> Option<ErrorInfo> {

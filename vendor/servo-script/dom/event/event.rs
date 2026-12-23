@@ -51,6 +51,7 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
 use crate::dom::window::Window;
+use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::tasks::task::TaskOnce;
 
 /// Number of event path segments stored inline.
@@ -1142,6 +1143,11 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-timestamp>
     fn TimeStamp(&self, cx: &mut JSContext) -> DOMHighResTimeStamp {
+        // Cambio local de Oxido: un worklet no tiene origen de tiempos.
+        // <https://html.spec.whatwg.org/multipage/#script-settings-for-worklets>
+        if self.global().is::<WorkletGlobalScope>() {
+            return Default::default();
+        }
         self.global()
             .performance(cx)
             .to_dom_high_res_time_stamp(self.time_stamp)

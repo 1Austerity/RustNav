@@ -202,23 +202,34 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     let constraint_space =
                         ConstraintSpace::new(tentative_block_size, style, preferred_aspect_ratio);
 
-                    // TODO: pass min- and max- size
-                    let result = independent_context
-                        .inline_content_sizes(self.layout_context, &constraint_space);
                     let adjusted_available_space = inputs
                         .available_space
                         .width
                         .map_definite_value(|width| (width - pb_sum.inline).max(0.0));
 
                     let stretch_size = adjusted_available_space.into_option().map(Au::from_f32_px);
+                    // TODO: pass min- and max- size
+                    // Cambio local de Oxido: una imagen estirada a lo alto toma el ancho de su proporción.
+                    let sizes = match tentative_block_size {
+                        SizeConstraint::Definite(_) => None,
+                        _ => independent_context.stretched_replaced_inline_content_sizes(
+                            preferred_aspect_ratio,
+                            stretch_size,
+                        ),
+                    }
+                    .unwrap_or_else(|| {
+                        independent_context
+                            .inline_content_sizes(self.layout_context, &constraint_space)
+                            .sizes
+                    });
                     let (_, min_size, max_size) = content_box_sizes.inline.resolve_each(
                         Size::FitContent,
                         Au::zero,
                         stretch_size,
-                        || result.sizes,
+                        || sizes,
                         independent_context.layout_style().is_table(),
                     );
-                    Au::from_f32_px(resolve_content_size(adjusted_available_space, result.sizes))
+                    Au::from_f32_px(resolve_content_size(adjusted_available_space, sizes))
                         .clamp_between_extremums(min_size, max_size)
                         .to_f32_px()
                 });

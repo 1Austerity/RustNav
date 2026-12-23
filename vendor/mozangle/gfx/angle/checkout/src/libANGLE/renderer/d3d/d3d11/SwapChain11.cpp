@@ -598,7 +598,8 @@ EGLint SwapChain11::reset(DisplayD3D *displayD3D,
     }
 
     // If the swap chain already exists, just resize
-    if (mSwapChain != nullptr)
+    // Cambio local de Oxido: salvo que haya que rehacerla con transparencia.
+    if (mSwapChain != nullptr && !mNativeWindow->wantsTransparency())
     {
         return resize(displayD3D, backbufferWidth, backbufferHeight);
     }

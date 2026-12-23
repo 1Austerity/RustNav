@@ -51,6 +51,10 @@ impl ServoTestUtilsMethods<crate::DomTypeHolder> for ServoTestUtils {
         if phases_run.contains(ReflowPhasesRun::UpdatedImageData) {
             phases.push(DOMString::from_static("UpdatedImageData"))
         }
+        // Cambio local de Oxido.
+        if phases_run.contains(ReflowPhasesRun::UpdatedCompositedContent) {
+            phases.push(DOMString::from_static("UpdatedCompositedContent"))
+        }
 
         LayoutResult::new(
             cx,

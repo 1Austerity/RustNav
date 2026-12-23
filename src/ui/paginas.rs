@@ -17,6 +17,7 @@ use super::tema::{self, Paleta, TEMAS};
 use super::{Contexto, carta, paneles};
 use crate::accion::Accion;
 use crate::almacen::{Ajustes, Buscador, NOMBRE_APP, Tema};
+use crate::bloqueador::{Bloqueador, LISTAS};
 use crate::descargas::{self, Descarga, Estado};
 use crate::direccion;
 use crate::pestana::Contenido;
@@ -1137,6 +1138,7 @@ fn ajustes(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
         (Icono::Inicio, "Inicio y búsqueda"),
         (Icono::Escudo, "Privacidad y seguridad"),
         (Icono::Rayo, "Rendimiento"),
+        (Icono::Imprimir, "Impresión"),
         (Icono::Codigo, "Desarrollo"),
         (Icono::Informacion, "Acerca de"),
     ];
@@ -1151,7 +1153,8 @@ fn ajustes(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
             1 => inicio_y_busqueda(ui, &mut c.almacen.ajustes, p),
             2 => privacidad(ui, c, p),
             3 => rendimiento(ui, &mut c.almacen.ajustes, p),
-            4 => ajuste_si_no(
+            4 => impresion(ui, &mut c.almacen.ajustes, p),
+            5 => ajuste_si_no(
                 ui,
                 p,
                 "Herramientas de desarrollo remotas",
@@ -1189,6 +1192,23 @@ fn rendimiento(ui: &mut Ui, a: &mut Ajustes, p: &Paleta) {
             );
         });
     }
+}
+
+fn impresion(ui: &mut Ui, a: &mut Ajustes, p: &Paleta) {
+    ajuste_si_no(
+        ui,
+        p,
+        "Título, dirección y número de hoja",
+        "En letra pequeña, en los márgenes.",
+        &mut a.imprimir_encabezado,
+    );
+    ajuste_si_no(
+        ui,
+        p,
+        "Colores e imágenes de fondo",
+        "Gastan más tinta. Sin ellos, los textos claros se imprimen más oscuros.",
+        &mut a.imprimir_fondos,
+    );
 }
 
 /// Miniatura de la ventana con unos colores concretos, que sirve de botón.
@@ -1376,9 +1396,12 @@ fn privacidad(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
         ui,
         p,
         "Bloquear rastreadores y publicidad",
-        "Corta las conexiones a los dominios de rastreo más conocidos.",
+        "Con las listas de filtros de abajo, que se actualizan solas.",
         &mut a.bloquear_rastreadores,
     );
+    if a.bloquear_rastreadores {
+        filtros(ui, &mut a.listas_apagadas, c.bloqueador, c.acciones, p);
+    }
     ajuste_si_no(
         ui,
         p,
@@ -1438,6 +1461,47 @@ fn privacidad(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
             }
         },
     );
+}
+
+/// Las listas que se usan y cuándo se bajaron.
+fn filtros(
+    ui: &mut Ui,
+    apagadas: &mut Vec<String>,
+    bloqueador: &Bloqueador,
+    acciones: &mut Vec<Accion>,
+    p: &Paleta,
+) {
+    for lista in &LISTAS {
+        let mut encendida = !apagadas.iter().any(|id| id == lista.id);
+        let antes = encendida;
+        ajuste_si_no(ui, p, lista.nombre, lista.detalle, &mut encendida);
+        if encendida && !antes {
+            apagadas.retain(|id| id != lista.id);
+        } else if antes && !encendida {
+            apagadas.push(lista.id.to_owned());
+        }
+    }
+    let (fecha, fallo) = bloqueador.estado();
+    let trabajando = bloqueador.trabajando();
+    let mut detalle = match fecha {
+        Some(fecha) => {
+            let fecha: chrono::DateTime<chrono::Local> = fecha.into();
+            format!("Actualizadas el {}.", fecha.format("%d/%m/%Y a las %H:%M"))
+        },
+        None => "Sin listas, solo se bloquean los rastreadores más conocidos.".to_owned(),
+    };
+    if trabajando {
+        detalle = "Actualizando…".to_owned();
+    } else if fallo {
+        detalle += " El último intento ha fallado: comprueba la conexión.";
+    }
+    ajuste(ui, p, "Actualización de las listas", &detalle, |ui| {
+        ui.add_enabled_ui(!trabajando, |ui| {
+            if iconos::boton_texto(ui, "Actualizar ahora").clicked() {
+                acciones.push(Accion::ActualizarFiltros);
+            }
+        });
+    });
 }
 
 fn acerca_de(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {

@@ -10,6 +10,7 @@ typedef sequence<ClipboardItem> ClipboardItems;
 interface Clipboard : EventTarget {
   // Promise<ClipboardItems> read();
   Promise<DOMString> readText();
+  // Cambio local de Oxido: copiar con más de un formato.
   Promise<undefined> write(ClipboardItems data);
   Promise<undefined> writeText(DOMString data);
 };

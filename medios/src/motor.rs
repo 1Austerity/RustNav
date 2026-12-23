@@ -13,15 +13,19 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{BOOL, BSTR, Error, IUnknown, Interface, OutRef, Ref, Result, implement};
 
+use crate::claves::{Claves, OyenteCifrado};
 use crate::flujo::{Datos, Flujo, extension};
 use crate::fuente::{Fuente, Medidas};
 use crate::grafica::Grafica;
+use crate::protegido::{HUECO, Manilla, Sitio};
 use crate::{Libre, fabrica};
 
 /// Tamaño máximo con el que se recogen los fotogramas. El original se sigue
 /// descodificando entero; solo se reduce la copia que se dibuja.
 pub const LADO_MAYOR: u32 = 1920;
 /// Cada cuánto se informa de por dónde va.
+/// Lo que se espera al primer fotograma antes de dar el vídeo por listo sin él.
+const ESPERA_FOTOGRAMA: Duration = Duration::from_millis(500);
 const CADA_POSICION: Duration = Duration::from_millis(100);
 
 pub struct Fotograma {
@@ -58,8 +62,11 @@ pub trait Oyente: Send + Sync {
 }
 
 enum Aviso {
-    Evento(u32, usize),
+    Evento(u32, usize, u32),
     Datos,
+    /// Lo que se ha abierto está cifrado.
+    Protegido,
+    Situado,
     Salir,
 }
 
@@ -67,12 +74,12 @@ enum Aviso {
 struct Avisos(Mutex<Sender<Aviso>>);
 
 impl IMFMediaEngineNotify_Impl for Avisos_Impl {
-    fn EventNotify(&self, evento: u32, dato: usize, _: u32) -> Result<()> {
+    fn EventNotify(&self, evento: u32, dato: usize, codigo: u32) -> Result<()> {
         let _ = self
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .send(Aviso::Evento(evento, dato));
+            .send(Aviso::Evento(evento, dato, codigo));
         Ok(())
     }
 }
@@ -122,6 +129,43 @@ impl IMFMediaEngineExtension_Impl for Extension_Impl {
     }
 }
 
+/// Avisa de que el contenido está cifrado, para que la página consiga la clave.
+#[implement(IMFMediaEngineEMENotify)]
+struct AvisosCifrado(Cifrado, Mutex<Sender<Aviso>>);
+
+type Cifrado = Arc<Mutex<Option<Arc<dyn OyenteCifrado>>>>;
+
+impl AvisosCifrado {
+    fn oyente(&self) -> Option<Arc<dyn OyenteCifrado>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl IMFMediaEngineEMENotify_Impl for AvisosCifrado_Impl {
+    fn Encrypted(&self, datos: *const u8, largo: u32, tipo: &BSTR) {
+        let _ = self
+            .1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(Aviso::Protegido);
+        let Some(oyente) = self.oyente() else {
+            return;
+        };
+        let datos = if datos.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: Windows garantiza `largo` bytes mientras dura la llamada.
+            unsafe { std::slice::from_raw_parts(datos, largo as usize) }.to_vec()
+        };
+        oyente.cifrado(tipo.to_string(), datos);
+    }
+    fn WaitingForKey(&self) {
+        if let Some(oyente) = self.oyente() {
+            oyente.espera_clave();
+        }
+    }
+}
+
 struct Interno {
     motor: Libre<IMFMediaEngineEx>,
     oyente: Arc<dyn Oyente>,
@@ -131,6 +175,10 @@ struct Interno {
     datos: Mutex<Option<Arc<Datos>>>,
     con_fuente: AtomicBool,
     medidas: Mutex<Option<Medidas>>,
+    cifrado: Cifrado,
+    /// La imagen de un vídeo que solo puede dibujar Windows.
+    imagen: Mutex<Option<Arc<Manilla>>>,
+    sitio: Mutex<Option<Sitio>>,
 }
 
 pub struct Motor {
@@ -144,13 +192,21 @@ impl Motor {
         let avisos: IMFMediaEngineNotify = Avisos(Mutex::new(avisar.clone())).into();
         let fuente = Arc::new(Mutex::new(None));
         let extension: IMFMediaEngineExtension = Extension(fuente.clone()).into();
+        let cifrado = Cifrado::default();
+        let avisos_cifrado: IMFMediaEngineEMENotify = AvisosCifrado(cifrado.clone(), Mutex::new(avisar.clone())).into();
         let grafica = if con_imagen { Some(Grafica::nueva()?) } else { None };
         let motor = unsafe {
             let mut atributos = None;
-            MFCreateAttributes(&mut atributos, 5)?;
+            MFCreateAttributes(&mut atributos, 7)?;
             let atributos = atributos.ok_or_else(Error::empty)?;
             atributos.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &avisos)?;
             atributos.SetUnknown(&MF_MEDIA_ENGINE_EXTENSION, &extension)?;
+            atributos.SetUnknown(&MF_MEDIA_ENGINE_EME_CALLBACK, &avisos_cifrado)?;
+            // Solo da permiso: el proceso protegido no arranca hasta que hay claves.
+            atributos.SetUINT32(
+                &MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS,
+                MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT.0 as u32,
+            )?;
             atributos.SetGUID(
                 &MF_MEDIA_ENGINE_BROWSER_COMPATIBILITY_MODE,
                 &MF_MEDIA_ENGINE_BROWSER_COMPATIBILITY_MODE_IE_EDGE,
@@ -177,6 +233,9 @@ impl Motor {
             datos: Mutex::default(),
             con_fuente: AtomicBool::new(false),
             medidas: Mutex::default(),
+            cifrado,
+            imagen: Mutex::default(),
+            sitio: Mutex::default(),
         });
         let del_hilo = interno.clone();
         let grafica = grafica.map(Libre);
@@ -198,6 +257,42 @@ impl Motor {
             let _ = self.interno.motor.0.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
             self.interno.motor.0.SetSource(&BSTR::from("fuente:pagina"))
         }
+    }
+
+    pub(crate) fn escuchar_cifrado(&self, oyente: Arc<dyn OyenteCifrado>) {
+        *self.interno.cifrado.lock().unwrap_or_else(PoisonError::into_inner) = Some(oyente);
+    }
+
+    pub(crate) fn situar(&self, sitio: Option<Sitio>) -> bool {
+        let mut anterior = self.interno.sitio.lock().unwrap_or_else(PoisonError::into_inner);
+        if *anterior == sitio {
+            return false;
+        }
+        *anterior = sitio;
+        drop(anterior);
+        self.avisar(Aviso::Situado);
+        true
+    }
+
+    pub(crate) fn es_protegido(&self) -> bool {
+        self.interno.imagen.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    /// La imagen y su sitio, si se enseña en `vista`.
+    pub(crate) fn protegido(&self, vista: &str) -> Option<(Arc<Manilla>, Sitio)> {
+        let sitio = self.interno.sitio.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        if sitio.vista != vista {
+            return None;
+        }
+        let imagen = self.interno.imagen.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        Some((imagen, sitio))
+    }
+
+    /// Las claves con las que descifrar lo que se reproduzca.
+    pub(crate) fn poner_claves(&self, claves: Option<&Claves>) -> Result<()> {
+        let motor = self.interno.motor.0.cast::<IMFMediaEngineEME>()?;
+        let claves = claves.map(|claves| claves.objeto().cast::<IMFMediaKeys>()).transpose()?;
+        unsafe { motor.SetMediaKeys(claves.as_ref()) }
     }
 
     /// Los datos de un vídeo que es un solo archivo. Se prepara con el primer trozo.
@@ -350,6 +445,12 @@ struct Hilo {
     reproduciendo: bool,
     ultima: Instant,
     suceso: Instant,
+    protegido: bool,
+    /// Medidas del último hueco pintado.
+    hueco: (u32, u32),
+    con_fotograma: bool,
+    /// Desde cuándo se puede reproducir, si aún falta el primer fotograma.
+    puede_seguir: Option<Instant>,
 }
 
 impl Hilo {
@@ -362,13 +463,19 @@ impl Hilo {
             reproduciendo: false,
             ultima: Instant::now(),
             suceso: Instant::now(),
+            protegido: false,
+            hueco: (0, 0),
+            con_fotograma: false,
+            puede_seguir: None,
         }
     }
 
     fn seguir(mut self, recibir: Receiver<Aviso>) {
         loop {
             // Parado no gasta nada: solo despierta si pasa algo.
-            let espera = if self.reproduciendo {
+            let espera = if self.puede_seguir.is_some() {
+                Duration::from_millis(5)
+            } else if self.reproduciendo {
                 Duration::from_millis(if self.con_imagen() { 8 } else { 50 })
             } else if self.con_imagen() && self.suceso.elapsed() < Duration::from_secs(5) {
                 // Tras un salto, el fotograma llega un poco después.
@@ -379,13 +486,21 @@ impl Hilo {
             match recibir.recv_timeout(espera) {
                 Ok(Aviso::Salir) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Aviso::Datos) => self.abrir(),
-                Ok(Aviso::Evento(evento, dato)) => {
+                Ok(Aviso::Protegido) => self.proteger(),
+                Ok(Aviso::Situado) => self.ajustar(),
+                Ok(Aviso::Evento(evento, dato, codigo)) => {
                     self.suceso = Instant::now();
-                    self.evento(MF_MEDIA_ENGINE_EVENT(evento as i32), dato);
+                    self.evento(MF_MEDIA_ENGINE_EVENT(evento as i32), dato, codigo);
                 },
                 Err(RecvTimeoutError::Timeout) => {},
             }
             self.imagen();
+            if let Some(desde) = self.puede_seguir &&
+                (self.con_fotograma || desde.elapsed() >= ESPERA_FOTOGRAMA)
+            {
+                self.puede_seguir = None;
+                self.interno.oyente.puede_seguir();
+            }
             if self.reproduciendo && self.ultima.elapsed() >= CADA_POSICION {
                 self.ultima = Instant::now();
                 self.interno.oyente.posicion(self.ahora());
@@ -394,6 +509,8 @@ impl Hilo {
         if let Some(datos) = &*self.interno.datos.lock().unwrap_or_else(PoisonError::into_inner) {
             datos.cerrar();
         }
+        // Lo protegido ocupa sitio en la tarjeta gráfica, que tiene poco para todo el equipo.
+        *self.interno.imagen.lock().unwrap_or_else(PoisonError::into_inner) = None;
         unsafe {
             let _ = self.interno.motor.0.Shutdown();
         }
@@ -460,7 +577,7 @@ impl Hilo {
         }
     }
 
-    fn evento(&mut self, evento: MF_MEDIA_ENGINE_EVENT, dato: usize) {
+    fn evento(&mut self, evento: MF_MEDIA_ENGINE_EVENT, dato: usize, codigo: u32) {
         let oyente = self.interno.oyente.clone();
         log::debug!("reproductor: suceso {} en {:.2}", evento.0, self.ahora());
         match evento {
@@ -487,24 +604,36 @@ impl Hilo {
                 oyente.reproduciendo(false);
             },
             MF_MEDIA_ENGINE_EVENT_WAITING => oyente.esperando(),
+            // Para la página, que se pueda reproducir incluye que ya haya algo que ver.
             MF_MEDIA_ENGINE_EVENT_CANPLAY | MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH => {
-                oyente.puede_seguir()
+                self.puede_seguir.get_or_insert_with(Instant::now);
+                if !self.con_imagen() {
+                    self.puede_seguir = None;
+                    oyente.puede_seguir();
+                }
             },
             // Si ya hay otro salto en marcha, cuenta ese.
             MF_MEDIA_ENGINE_EVENT_SEEKED
                 if !unsafe { self.interno.motor.0.IsSeeking().as_bool() } =>
             {
+                self.imagen();
                 oyente.saltado(self.ahora())
             },
             MF_MEDIA_ENGINE_EVENT_ENDED => {
                 self.reproduciendo = false;
-                let duracion = unsafe { self.interno.motor.0.GetDuration() };
-                oyente.posicion(if duracion.is_finite() { duracion } else { self.ahora() });
+                let mut duracion = unsafe { self.interno.motor.0.GetDuration() };
+                // Las grabaciones entregadas a trozos no dicen cuánto duran: se sabe al llegar al
+                // final. Sin decírselo, la página no daría el vídeo por terminado.
+                if !duracion.is_finite() {
+                    duracion = self.ahora();
+                    oyente.duracion(duracion);
+                }
+                oyente.posicion(duracion);
                 oyente.terminado();
             },
             MF_MEDIA_ENGINE_EVENT_ERROR => {
                 self.reproduciendo = false;
-                oyente.fallo(format!("error {dato} de Windows"));
+                oyente.fallo(format!("error {dato} de Windows ({codigo:#010x})"));
             },
             _ => {},
         }
@@ -533,10 +662,83 @@ impl Hilo {
         }
     }
 
-    fn imagen(&mut self) {
-        let Some(grafica) = &mut self.grafica else {
+    /// Desde ahora el vídeo lo dibuja Windows, que no deja copiar lo protegido.
+    fn proteger(&mut self) {
+        if self.protegido || self.grafica.is_none() {
+            return;
+        }
+        match unsafe { self.interno.motor.0.EnableWindowlessSwapchainMode(true) } {
+            Ok(()) => self.protegido = true,
+            Err(error) => log::warn!("Windows no puede enseñar el vídeo protegido: {error}"),
+        }
+    }
+
+    /// Da al vídeo el tamaño con el que se ve, para que no haya que estirarlo.
+    fn ajustar(&self) {
+        let sitio = self.interno.sitio.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let Some(sitio) = sitio.filter(|_| self.protegido) else {
             return;
         };
+        let caja = RECT {
+            left: 0,
+            top: 0,
+            right: sitio.ancho.round().max(1.) as i32,
+            bottom: sitio.alto.round().max(1.) as i32,
+        };
+        if let Err(error) = unsafe { self.interno.motor.0.UpdateVideoStream(None, Some(&caja), None) } {
+            log::debug!("el vídeo protegido no cambia de tamaño: {error}");
+        }
+    }
+
+    /// Comparte la imagen la primera vez, y pinta su hueco cuando cambia de medidas.
+    fn compartir(&mut self) {
+        if !unsafe { hay_fotograma(&self.interno.motor.0) } {
+            return;
+        }
+        let Some((ancho, alto)) = self.medidas() else {
+            return;
+        };
+        if self.hueco == (ancho, alto) {
+            return;
+        }
+        let mut imagen = self.interno.imagen.lock().unwrap_or_else(PoisonError::into_inner);
+        if imagen.is_none() {
+            match unsafe { self.interno.motor.0.GetVideoSwapchainHandle() } {
+                Ok(manilla) if !manilla.is_invalid() => *imagen = Some(Arc::new(Manilla(manilla))),
+                otro => {
+                    log::debug!("todavía no hay imagen protegida: {otro:?}");
+                    return;
+                },
+            }
+        }
+        drop(imagen);
+        self.hueco = (ancho, alto);
+        self.ajustar();
+        let [rojo, verde, azul] = HUECO;
+        let datos = [azul, verde, rojo, 255].repeat(ancho as usize * alto as usize);
+        self.con_fotograma = true;
+        self.interno.oyente.fotograma(Fotograma { ancho, alto, datos });
+    }
+
+    /// Las del vídeo, reducidas si pasan de `LADO_MAYOR`.
+    fn medidas(&self) -> Option<(u32, u32)> {
+        let (mut ancho, mut alto) = (0, 0);
+        unsafe { self.interno.motor.0.GetNativeVideoSize(Some(&mut ancho), Some(&mut alto)) }.ok()?;
+        if ancho == 0 || alto == 0 {
+            return None;
+        }
+        let mayor = ancho.max(alto) as u64;
+        if mayor > LADO_MAYOR as u64 {
+            ancho = (ancho as u64 * LADO_MAYOR as u64 / mayor).max(2) as u32;
+            alto = (alto as u64 * LADO_MAYOR as u64 / mayor).max(2) as u32;
+        }
+        Some((ancho, alto))
+    }
+
+    fn imagen(&mut self) {
+        if self.protegido {
+            return self.compartir();
+        }
         let motor = &self.interno.motor.0;
         // `OnVideoStreamTick` falla si no hay fotograma nuevo (windows-rs convierte
         // S_FALSE en éxito con tiempo 0 repetido, que se filtra abajo).
@@ -544,18 +746,12 @@ impl Hilo {
             if !hay_fotograma(motor) {
                 return;
             }
-            let (mut ancho, mut alto) = (0, 0);
-            if motor.GetNativeVideoSize(Some(&mut ancho), Some(&mut alto)).is_err() ||
-                ancho == 0 ||
-                alto == 0
-            {
+            let Some((ancho, alto)) = self.medidas() else {
                 return;
-            }
-            let mayor = ancho.max(alto) as u64;
-            if mayor > LADO_MAYOR as u64 {
-                ancho = (ancho as u64 * LADO_MAYOR as u64 / mayor).max(2) as u32;
-                alto = (alto as u64 * LADO_MAYOR as u64 / mayor).max(2) as u32;
-            }
+            };
+            let Some(grafica) = &mut self.grafica else {
+                return;
+            };
             let caja = RECT {
                 left: 0,
                 top: 0,
@@ -565,7 +761,10 @@ impl Hilo {
             match grafica.0.recoger(ancho, alto, |textura| {
                 motor.TransferVideoFrame(textura, None, &caja, None)
             }) {
-                Ok(datos) => self.interno.oyente.fotograma(Fotograma { ancho, alto, datos }),
+                Ok(datos) => {
+                    self.con_fotograma = true;
+                    self.interno.oyente.fotograma(Fotograma { ancho, alto, datos })
+                },
                 Err(error) => log::debug!("fotograma perdido: {error}"),
             }
         }

@@ -88,10 +88,6 @@
     x: { get() { return Math.round(this.getBoundingClientRect().x + W.scrollX); } },
     y: { get() { return Math.round(this.getBoundingClientRect().y + W.scrollY); } },
   });
-  reflect('HTMLIFrameElement', {
-    allow: text('allow'), scrolling: text('scrolling'), marginWidth: text('marginwidth'),
-    marginHeight: text('marginheight'), loading: oneOf('loading', ['lazy'], 'eager'), ...align,
-  });
   reflect('HTMLScriptElement', { fetchPriority: priority });
   reflect('HTMLLinkElement', { fetchPriority: priority, as: text('as') });
   reflect('HTMLAnchorElement', { download: text('download'), ping: text('ping') });
@@ -235,11 +231,6 @@
     get availLeft() { return 0; },
     get availTop() { return 0; },
     get isExtended() { return false; },
-  });
-  let restoration = 'auto';
-  add(proto('History'), {
-    get scrollRestoration() { return restoration; },
-    set scrollRestoration(v) { if (v === 'auto' || v === 'manual') restoration = v; },
   });
   add(proto('Navigator'), {
     get maxTouchPoints() { return 0; },

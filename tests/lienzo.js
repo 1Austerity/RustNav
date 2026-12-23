@@ -26,7 +26,56 @@ const cuadro = (color, ancho = 10, alto = 10) => {
   return c;
 };
 
+/** Un lienzo WebGL naranja con un cuadro azul abajo a la izquierda, y otro búfer enlazado encima. */
+const conWebGL = (tipo, c = new OffscreenCanvas(40, 30)) => {
+  const gl = c.getContext(tipo, { preserveDrawingBuffer: true });
+  gl.clearColor(1, 0.5, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(0, 0, 10, 10);
+  gl.clearColor(0, 0, 1, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+  return gl;
+};
+const NARANJA = [255, 128, 0, 255], AZUL = [0, 0, 255, 255];
+
 const casos = {
+  async "un lienzo WebGL se copia derecho"() {
+    for (const tipo of ["webgl", "webgl2"]) {
+      for (const origen of [undefined, Object.assign(document.createElement("canvas"), { width: 40, height: 30 })]) {
+        const gl = conWebGL(tipo, tipo === "webgl2" && origen ? origen.cloneNode() : origen), c = gl.canvas;
+        const enlazado = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+        const mira = (que, fuente) => {
+          const x = lienzo(40, 30);
+          x.drawImage(fuente, 0, 0);
+          try {
+            cerca(punto(x, 5, 5), NARANJA);
+            cerca(punto(x, 5, 25), AZUL);
+            cerca(punto(x, 30, 25), NARANJA);
+          } catch (e) { throw new Error(`${tipo}, ${que}: ${e.message}`); }
+        };
+        mira("drawImage", c);
+        mira("createImageBitmap", await createImageBitmap(c));
+        const imagen = new Image();
+        imagen.src = c.toDataURL ? c.toDataURL() : URL.createObjectURL(await c.convertToBlob());
+        await imagen.decode();
+        mira("exportado", imagen);
+        // De un WebGL a una textura de otro.
+        const otro = conWebGL(tipo);
+        otro.texImage2D(otro.TEXTURE_2D, 0, otro.RGBA, otro.RGBA, otro.UNSIGNED_BYTE, c);
+        const leido = new Uint8Array(4);
+        otro.readPixels(5, 5, 1, 1, otro.RGBA, otro.UNSIGNED_BYTE, leido);
+        cerca([...leido], NARANJA);
+        otro.readPixels(5, 25, 1, 1, otro.RGBA, otro.UNSIGNED_BYTE, leido);
+        cerca([...leido], AZUL);
+        igual([gl.getParameter(gl.FRAMEBUFFER_BINDING) === enlazado, gl.getError()], [true, 0]);
+      }
+    }
+  },
   async "filter se lee como se escribe"() {
     const x = lienzo();
     igual(x.filter, "none");

@@ -1015,7 +1015,22 @@ impl CanvasState {
                         },
                     }
                 },
-                _ => return Err(Error::InvalidState(None)),
+                // Cambio local de Oxido: WebGL daba error.
+                _ => {
+                    let Some(snapshot) = context.get_image_data() else {
+                        return Ok(());
+                    };
+
+                    self.send_canvas_command(CanvasCommand::DrawImage(
+                        snapshot.into_shared(),
+                        dest_rect,
+                        source_rect,
+                        smoothing_enabled,
+                        self.state.borrow().shadow_options(),
+                        self.state.borrow().composition_options(),
+                        self.state.borrow().transform,
+                    ));
+                },
             }
         } else {
             self.send_canvas_command(CanvasCommand::DrawEmptyImage(

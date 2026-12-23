@@ -24,6 +24,7 @@ use crate::dom::wakelock::WakeLock;
 #[dom_struct]
 pub(crate) struct WakeLockSentinel {
     eventtarget: EventTarget,
+    // Cambio local de Oxido: `release()` y su aviso, que faltaban.
     wake_lock: Dom<WakeLock>,
     released: Cell<bool>,
     type_: WakeLockType,

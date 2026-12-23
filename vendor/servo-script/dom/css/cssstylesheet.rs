@@ -21,9 +21,13 @@ use style::stylesheets::{
     StylesheetInDocument, UrlExtraData,
 };
 
+use super::cssimportrule::CSSImportRule;
+use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
 use super::stylesheetlist::StyleSheetListOwner;
+use crate::dom::bindings::codegen::Bindings::CSSImportRuleBinding::CSSImportRuleMethods;
+use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
     CSSStyleSheetInit, CSSStyleSheetMethods,
 };
@@ -82,6 +86,14 @@ pub(crate) struct CSSStyleSheet {
     /// Documents or shadow DOMs thats adopt this stylesheet, they will be notified whenever
     /// the stylesheet is modified.
     adopters: DomRefCell<Vec<StyleSheetListOwner>>,
+
+    /// Cambio local de Oxido: la regla `@import` que trajo esta hoja.
+    ///
+    /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-css-rule>
+    owner_rule: Option<Dom<CSSImportRule>>,
+
+    /// Cambio local de Oxido: lo que devuelve `media`, que es siempre el mismo objeto.
+    media_list: MutNullableDom<MediaList>,
 }
 
 impl CSSStyleSheet {
@@ -91,6 +103,7 @@ impl CSSStyleSheet {
         href: Option<DOMString>,
         stylesheet: Arc<StyleStyleSheet>,
         constructor_document: Option<&Document>,
+        owner_rule: Option<&CSSImportRule>,
     ) -> CSSStyleSheet {
         CSSStyleSheet {
             stylesheet: StyleSheet::new_inherited(type_, href),
@@ -103,7 +116,43 @@ impl CSSStyleSheet {
             adopters: Default::default(),
             disallow_modification: Cell::new(false),
             stylesheet_base_url: Default::default(),
+            owner_rule: owner_rule.map(Dom::from_ref),
+            media_list: Default::default(),
         }
+    }
+
+    /// Cambio local de Oxido: la hoja que trae una regla `@import`.
+    pub(crate) fn new_imported(
+        cx: &mut JSContext,
+        window: &Window,
+        owner_rule: &CSSImportRule,
+        href: Option<DOMString>,
+        stylesheet: Arc<StyleStyleSheet>,
+        origin_clean: bool,
+    ) -> DomRoot<CSSStyleSheet> {
+        let sheet = reflect_dom_object(
+            cx,
+            Box::new(CSSStyleSheet::new_inherited(
+                None,
+                DOMString::from_static("text/css"),
+                href,
+                stylesheet,
+                None,
+                Some(owner_rule),
+            )),
+            window,
+        );
+        sheet.origin_clean.set(origin_clean);
+        sheet
+    }
+
+    /// Cambio local de Oxido: la hoja que contiene la regla `@import` que trajo esta.
+    /// `None` si la regla ya no está en ninguna.
+    pub(crate) fn parent_stylesheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
+        self.owner_rule
+            .as_ref()?
+            .as_css_rule()
+            .GetParentStyleSheet()
     }
 
     pub(crate) fn new(
@@ -123,6 +172,7 @@ impl CSSStyleSheet {
                 href,
                 stylesheet,
                 constructor_document,
+                None,
             )),
             window,
         )
@@ -147,6 +197,7 @@ impl CSSStyleSheet {
                 href,
                 stylesheet,
                 constructor_document,
+                None,
             )),
             window,
             proto,
@@ -223,12 +274,18 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn medialist(&self, cx: &mut JSContext) -> DomRoot<MediaList> {
-        MediaList::new(
-            cx,
-            self.global().as_window(),
-            self,
-            self.style_stylesheet().media.clone(),
-        )
+        // Cambio local de Oxido: la hoja importada comparte la lista con su regla.
+        if let Some(owner_rule) = &self.owner_rule {
+            return owner_rule.Media(cx);
+        }
+        self.media_list.or_init(|| {
+            MediaList::new(
+                cx,
+                self.global().as_window(),
+                self,
+                self.style_stylesheet().media.clone(),
+            )
+        })
     }
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-constructed-flag>
@@ -260,6 +317,11 @@ impl CSSStyleSheet {
     }
 
     pub(crate) fn will_modify(&self, no_gc: &NoGC) {
+        // Cambio local de Oxido.
+        if let Some(parent) = self.parent_stylesheet() {
+            parent.will_modify(no_gc);
+            return;
+        }
         let Some(node) = self.owner_node.get() else {
             return;
         };
@@ -283,6 +345,10 @@ impl CSSStyleSheet {
         // stored in the CSSOMs to ensure that modifications are made only
         // on the new copy.
         *self.style_stylesheet.borrow_mut() = style_stylesheet.clone();
+        // Cambio local de Oxido.
+        if let Some(media_list) = self.media_list.get() {
+            media_list.update_media_list(style_stylesheet.media.clone());
+        }
         if let Some(rulelist) = self.rule_list.get() {
             let rules = style_stylesheet.contents(guard).rules.clone();
             rulelist.update_rules(RulesSource::Rules(rules), guard);
@@ -291,6 +357,10 @@ impl CSSStyleSheet {
 
     /// Invalidate all stylesheet set this stylesheet is a part on.
     pub(crate) fn notify_invalidations(&self, no_gc: &NoGC) {
+        // Cambio local de Oxido.
+        if let Some(parent) = self.parent_stylesheet() {
+            parent.notify_invalidations(no_gc);
+        }
         if let Some(owner) = self.owner_node() {
             owner.stylesheet_list_owner().invalidate_stylesheets(no_gc);
         }
@@ -399,6 +469,13 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
 
         // Step 14. Return sheet.
         sheet
+    }
+
+    /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-ownerrule>
+    fn GetOwnerRule(&self) -> Option<DomRoot<CSSRule>> {
+        let owner_rule = self.owner_rule.as_ref()?.as_css_rule();
+        owner_rule.GetParentStyleSheet()?;
+        Some(DomRoot::from_ref(owner_rule))
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>

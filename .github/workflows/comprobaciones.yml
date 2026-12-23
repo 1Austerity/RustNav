@@ -1,0 +1,81 @@
+# En cada cambio, lo que no necesita compilar Servo. El navegador entero, que tarda más de una hora, se
+# compila y se prueba al cambiar la rama principal, los lunes y a mano. El WPT se pasa en el equipo: ver
+# «Pruebas» en el README.
+name: Comprobaciones
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Cada lunes: los avisos nuevos salen aunque el código no cambie.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  avisos:
+    name: Fallos publicados de las librerías
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 pruebas/avisos.py
+
+  propias:
+    name: Librerías propias sin Servo
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --release --locked -p cifrado -p puntero
+      - run: cargo check --release --locked -p medios --tests
+
+  inventario:
+    name: Cambios de Servo explicados
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Falla si un archivo cambiado no dice por qué, o si falta rehacer vendor/PARCHES.md.
+      - run: python3 pruebas/parches.py --comprobar
+
+  navegador:
+    name: Navegador entero
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: windows-latest
+    timeout-minutes: 350
+    concurrency:
+      group: navegador
+      cancel-in-progress: true
+    env:
+      CARGO_TARGET_DIR: C:/c
+      LIBCLANG_PATH: C:/Program Files/LLVM/bin
+      RUSTFLAGS: -C control-flow-guard=yes
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            C:/c
+          key: navegador-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: navegador-${{ hashFiles('Cargo.lock') }}-
+      # Los descodificadores de vídeo, que Windows Server no trae puestos.
+      - run: Install-WindowsFeature Server-Media-Foundation
+      - run: echo "PYTHON3=$((Get-Command python).Source)" >> $env:GITHUB_ENV
+      - run: cargo test --release --locked --features pruebas --no-run
+      - run: cargo test --release --locked --features pruebas --no-fail-fast
+      # Las librerías del motor con pruebas de los cambios locales.
+      - run: cargo test --release --locked -p servo-canvas -p servo-net -p servo-storage -p servo-media-audio --lib --no-fail-fast

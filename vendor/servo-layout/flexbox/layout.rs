@@ -45,7 +45,8 @@ use crate::positioned::{
 };
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, IntrinsicSizingMode,
-    LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size,
+    LazySize, RatioDependentBlockSize, Size, SizeConstraint, Sizes,
+    compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
 
@@ -2146,7 +2147,7 @@ impl FlexItem<'_> {
         cross_axis: LogicalAxis,
         line_cross_size: Au,
         get_content_size: impl FnOnce() -> ContentSizes,
-        ratio_dependent_block_size: Option<Au>,
+        ratio_dependent_block_size: Option<RatioDependentBlockSize>,
     ) -> Au {
         self.content_cross_sizes.resolve(
             cross_axis,
@@ -2281,7 +2282,14 @@ impl FlexItemBox {
         };
 
         let is_table = self.independent_formatting_context.is_table();
-        let tentative_cross_content_size = if cross_axis_is_item_block_axis {
+        // Cambio local de Oxido: un `<svg viewBox>` sin medidas parte del ancho disponible, pero esa
+        // altura no es definida y no le impide encoger.
+        let stretched_replaced_sizes = self
+            .independent_formatting_context
+            .stretched_replaced_inline_content_sizes(preferred_aspect_ratio, stretch_size.main);
+        let tentative_cross_content_size = if cross_axis_is_item_block_axis &&
+            stretched_replaced_sizes.is_none()
+        {
             self.independent_formatting_context
                 .tentative_block_content_size(preferred_aspect_ratio, stretch_size.main)
         } else {
@@ -2320,19 +2328,10 @@ impl FlexItemBox {
 
         // <https://drafts.csswg.org/css-flexbox/#algo-main-item>
         let flex_base_size_is_definite = Cell::new(true);
-        let main_content_sizes = LazyCell::new(|| {
+        // Cambio local de Oxido: el caso E va aparte, porque el mínimo automático lo necesita aunque
+        // la proporción dé otro tamaño.
+        let intrinsic_main_content_sizes = LazyCell::new(|| {
             let flex_item = &self.independent_formatting_context;
-            // > B: If the flex item has ...
-            // >   - a preferred aspect ratio,
-            // >   - a used flex basis of content, and
-            // >   - a definite cross size,
-            // > then the flex base size is calculated from its used cross size and the flex item’s aspect ratio.
-            if let Some(transferred_size_suggestion) = *transferred_size_suggestion {
-                return transferred_size_suggestion.into();
-            }
-
-            flex_base_size_is_definite.set(false);
-
             // FIXME: implement cases C, D.
 
             // > E. Otherwise, size the item into the available space using its used flex basis in place of
@@ -2346,9 +2345,12 @@ impl FlexItemBox {
                 // preferred widths calculation.
                 let constraint_space =
                     ConstraintSpace::new(cross_size, style, preferred_aspect_ratio);
-                let content_sizes = flex_item
-                    .inline_content_sizes(layout_context, &constraint_space)
-                    .sizes;
+                // Cambio local de Oxido: aquí la proporción se aplica aparte.
+                let content_sizes = stretched_replaced_sizes.unwrap_or_else(|| {
+                    flex_item
+                        .inline_content_sizes_without_ratio(layout_context, &constraint_space)
+                        .sizes
+                });
                 if let Some(ratio) = preferred_aspect_ratio {
                     let transferred_min = ratio.compute_dependent_size(main_axis, min_cross_size);
                     let transferred_max =
@@ -2369,6 +2371,19 @@ impl FlexItemBox {
                 )
                 .into()
             }
+        });
+        let main_content_sizes = LazyCell::new(|| {
+            // > B: If the flex item has ...
+            // >   - a preferred aspect ratio,
+            // >   - a used flex basis of content, and
+            // >   - a definite cross size,
+            // > then the flex base size is calculated from its used cross size and the flex item’s aspect ratio.
+            if let Some(transferred_size_suggestion) = *transferred_size_suggestion {
+                return transferred_size_suggestion.into();
+            }
+
+            flex_base_size_is_definite.set(false);
+            *intrinsic_main_content_sizes
         });
 
         let flex_base_size = self
@@ -2404,10 +2419,20 @@ impl FlexItemBox {
             // > preferred aspect ratio, by any definite minimum and maximum cross sizes converted through the
             // > aspect ratio.
             let content_size_suggestion = match preferred_aspect_ratio {
-                Some(ratio) => main_content_sizes.min_content.clamp_between_extremums(
-                    ratio.compute_dependent_size(main_axis, min_cross_size),
-                    max_cross_size.map(|l| ratio.compute_dependent_size(main_axis, l)),
-                ),
+                Some(ratio) => {
+                    // Cambio local de Oxido: la proporción no puede dejar fuera lo que hay dentro.
+                    let min_content = if is_replaced {
+                        main_content_sizes.min_content
+                    } else {
+                        main_content_sizes
+                            .min_content
+                            .max(intrinsic_main_content_sizes.min_content)
+                    };
+                    min_content.clamp_between_extremums(
+                        ratio.compute_dependent_size(main_axis, min_cross_size),
+                        max_cross_size.map(|l| ratio.compute_dependent_size(main_axis, l)),
+                    )
+                },
                 None => main_content_sizes.min_content,
             };
 
@@ -2652,7 +2677,17 @@ impl FlexItemBox {
                 inner_block_size + pbm_auto_is_zero.main
             },
             IntrinsicSizingMode::Size => {
-                get_ratio_dependent_block_size().unwrap_or_else(content_block_size)
+                // Cambio local de Oxido: con proporción, la altura es al menos la del contenido.
+                match get_ratio_dependent_block_size() {
+                    Some(ratio_dependent)
+                        if ratio_dependent.has_automatic_minimum &&
+                            content_box_sizes.block.min.is_initial() =>
+                    {
+                        ratio_dependent.size.max(content_block_size())
+                    },
+                    Some(ratio_dependent) => ratio_dependent.size,
+                    None => content_block_size(),
+                }
             },
         }
     }

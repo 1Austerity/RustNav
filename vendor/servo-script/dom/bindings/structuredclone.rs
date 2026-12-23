@@ -43,6 +43,8 @@ use strum::IntoEnumIterator;
 
 use crate::dom::bindings::conversions::root_from_object;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::inheritance::Castable;
+// Cambio local de Oxido: un fallo de Rust no puede atravesar C++; se aparta y se retoma al volver.
 use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::serializable::StorageKey;
@@ -58,6 +60,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::imagedata::ImageData;
 use crate::dom::messageport::MessagePort;
+use crate::dom::workletglobalscope::WorkletGlobalScope;
 use crate::dom::offscreencanvas::OffscreenCanvas;
 use crate::dom::stream::readablestream::ReadableStream;
 use crate::dom::stream::writablestream::WritableStream;
@@ -187,12 +190,14 @@ unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
 
     // 2. Get the transferred object from its storage, using the key.
     let objects = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let objects_map = objects
-        .as_mut()
-        .expect("The SC holder does not have any relevant objects");
-    let serialized = objects_map
-        .remove(&id)
-        .expect("No object to be deserialized found.");
+    // Cambio local de Oxido: si falta, no se puede leer el dato, pero la página sigue.
+    let Some((objects_map, serialized)) = objects.as_mut().and_then(|objects_map| {
+        let serialized = objects_map.remove(&id)?;
+        Some((objects_map, serialized))
+    }) else {
+        warn!("Structured data without its object in {:?}.", owner.get_url());
+        return ptr::null_mut();
+    };
     if objects_map.is_empty() {
         *objects = None;
     }
@@ -267,6 +272,15 @@ unsafe extern "C" fn read_callback(
 
         for serializable in SerializableInterface::iter() {
             if tag == StructuredCloneTags::from(serializable) as u32 {
+                // Cambio local de Oxido: no se puede recibir lo que no existe en ese ámbito.
+                let is_everywhere = matches!(
+                    serializable,
+                    SerializableInterface::DomException |
+                        SerializableInterface::QuotaExceededError
+                );
+                if !is_everywhere && global.is::<WorkletGlobalScope>() {
+                    return ptr::null_mut();
+                }
                 let reader = reader_for_type(serializable);
                 return unsafe { reader(cx, &global, r, sc_reader) };
             }

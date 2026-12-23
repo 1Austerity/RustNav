@@ -42,6 +42,13 @@ pub fn sitio(url: &str) -> Option<String> {
     Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
 }
 
+/// Esquema, nombre y puerto de una web. Los permisos se guardan así, para que lo concedido a una
+/// página cifrada no valga para la misma sin cifrar ni para otro puerto.
+pub fn origen(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
 /// Muestra las letras no inglesas tal cual («ó» en lugar de «%C3%B3»). Solo letras:
 /// los símbolos y los caracteres invisibles servirían para disfrazar una dirección.
 pub fn legible(url: &str) -> String {

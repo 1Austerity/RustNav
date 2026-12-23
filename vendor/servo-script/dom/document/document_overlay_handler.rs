@@ -23,6 +23,7 @@ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::document::document::{Document, LocalDescendantNavigablesIterator};
 use crate::dom::document::fullscreen_frames;
+use crate::dom::document::permissions_policy::Feature;
 use crate::dom::element::element::Element;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::event::eventtarget::EventTarget;
@@ -476,14 +477,10 @@ impl DocumentOverlayHandler {
 
         // 3. If the result of running is feature enabled in document for origin on feature,
         // document, and document's origin is "Enabled", then return true.
-        //
-        if self.document.window().is_top_level() {
-            true
-        } else {
-            fullscreen_frames::is_allowed(&self.document)
-        }
-
-        // FIXME: Return false.
+        // Step 4. Return false.
+        self.document
+            .permissions_policy()
+            .allows(Feature::Fullscreen, self.document.origin().immutable())
     }
 
     pub(crate) fn open_dialogs_list_contains(&self, dialog: &HTMLDialogElement) -> bool {

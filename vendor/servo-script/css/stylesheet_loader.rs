@@ -304,7 +304,11 @@ impl StylesheetContext {
             },
             StylesheetContextSource::Import(import_rule) => {
                 let mut guard = document.style_shared_author_lock().write();
-                import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(stylesheet);
+                // Cambio local de Oxido: cada hoja lleva su permiso de lectura. El de la importada
+                // no cambia el de la que la importa.
+                let import_rule = import_rule.write_with(&mut guard);
+                import_rule.stylesheet = ImportSheet::Sheet(stylesheet);
+                import_rule.origin_clean = self.origin_clean;
             },
         }
 
@@ -313,7 +317,9 @@ impl StylesheetContext {
         } else {
             document.invalidate_stylesheets(cx.no_gc());
         }
-        owner.set_origin_clean(cx, self.origin_clean);
+        if matches!(self.source, StylesheetContextSource::LinkElement) {
+            owner.set_origin_clean(cx, self.origin_clean);
+        }
 
         // Remaining steps are a combination of
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource
@@ -613,6 +619,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
                 supports,
                 layer,
                 source_location,
+                media: media.clone(),
+                origin_clean: false,
             }));
         }
 
@@ -625,6 +633,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
                     supports,
                     layer,
                     source_location,
+                    media: media.clone(),
+                    origin_clean: false,
                 }));
             },
         };
@@ -635,6 +645,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
             supports,
             layer,
             source_location,
+            media: media.clone(),
+            origin_clean: false,
         }));
 
         // TODO (mrnayak) : Whether we should use the original loader's CORS

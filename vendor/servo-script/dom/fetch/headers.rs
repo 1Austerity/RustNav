@@ -67,6 +67,20 @@ impl Headers {
     }
 }
 
+/// Cambio local de Oxido: las cabeceras de algo guardado en `caches`.
+pub(crate) fn headers_from_cache(cached: Vec<(String, Vec<u8>)>) -> HyperHeaders {
+    let mut headers = HyperHeaders::new();
+    for (name, value) in cached {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(&value),
+        ) {
+            headers.append(name, value);
+        }
+    }
+    headers
+}
+
 impl HeadersMethods<crate::DomTypeHolder> for Headers {
     /// <https://fetch.spec.whatwg.org/#dom-headers>
     fn Constructor(

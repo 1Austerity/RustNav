@@ -166,6 +166,16 @@ pub struct ImportRule {
 
     /// The line and column of the rule's source code.
     pub source_location: SourceLocation,
+
+    /// Cambio local de Oxido: las condiciones de `media`, que hacen falta antes de que la hoja
+    /// llegue. Son las mismas que las de la hoja.
+    #[cfg(feature = "servo")]
+    pub media: servo_arc::Arc<crate::shared_lock::Locked<MediaList>>,
+
+    /// Cambio local de Oxido: si la página puede leer la hoja, es decir, si es de su origen o el
+    /// servidor lo permite.
+    #[cfg(feature = "servo")]
+    pub origin_clean: bool,
 }
 
 impl ImportRule {
@@ -221,9 +231,17 @@ impl ToShmem for ImportRule {
 
 impl DeepCloneWithLock for ImportRule {
     fn deep_clone_with_lock(&self, lock: &SharedRwLock, guard: &SharedRwLockReadGuard) -> Self {
+        let stylesheet = self.stylesheet.deep_clone_with_lock(lock, guard);
         ImportRule {
             url: self.url.clone(),
-            stylesheet: self.stylesheet.deep_clone_with_lock(lock, guard),
+            #[cfg(feature = "servo")]
+            media: match stylesheet.as_sheet() {
+                Some(sheet) => sheet.media.clone(),
+                None => servo_arc::Arc::new(lock.wrap(self.media.read_with(guard).clone())),
+            },
+            #[cfg(feature = "servo")]
+            origin_clean: self.origin_clean,
+            stylesheet,
             supports: self.supports.clone(),
             layer: self.layer.clone(),
             source_location: self.source_location,
@@ -247,7 +265,11 @@ impl ToCssWithGuard for ImportRule {
             dest.write_char(')')?;
         }
 
-        if let Some(media) = self.stylesheet.media(guard)
+        #[cfg(feature = "gecko")]
+        let media = self.stylesheet.media(guard);
+        #[cfg(feature = "servo")]
+        let media = Some(self.media.read_with(guard));
+        if let Some(media) = media
             && !media.is_empty()
         {
             dest.write_char(' ')?;

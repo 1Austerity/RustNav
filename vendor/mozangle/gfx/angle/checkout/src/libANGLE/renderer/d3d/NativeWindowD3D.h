@@ -28,6 +28,10 @@ class NativeWindowD3D : angle::NonCopyable
     virtual bool getClientRect(LPRECT rect) const = 0;
     virtual bool isIconic() const                 = 0;
 
+    // Cambio local de Oxido: la aplicacion pide que la ventana pueda tener partes transparentes,
+    // para ensenar debajo el video protegido, que solo puede dibujar Windows.
+    virtual bool wantsTransparency() const { return false; }
+
     inline EGLNativeWindowType getNativeWindow() const { return mWindow; }
 
   private:

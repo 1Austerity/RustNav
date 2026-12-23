@@ -7,13 +7,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use servo::{Download, DownloadEvent};
 use url::Url;
 
-/// Extensiones que se descargan en lugar de abrirse como página.
-const EXTENSIONES: &[&str] = &[
-    "7z", "apk", "bin", "bz2", "deb", "dmg", "doc", "docx", "exe", "gz", "img", "iso", "jar",
-    "msi", "odp", "ods", "odt", "pdf", "ppt", "pptx", "rar", "rpm", "tar", "tgz", "xls", "xlsx",
-    "xz", "zip", "zst",
+/// Extensión de los tipos más comunes, para los archivos que llegan sin nombre.
+const EXTENSIONES: &[(&str, &str)] = &[
+    ("application/gzip", "gz"),
+    ("application/json", "json"),
+    ("application/msword", "doc"),
+    ("application/pdf", "pdf"),
+    ("application/vnd.ms-excel", "xls"),
+    ("application/vnd.ms-powerpoint", "ppt"),
+    ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx"),
+    ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"),
+    ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"),
+    ("application/x-7z-compressed", "7z"),
+    ("application/zip", "zip"),
+    ("audio/mpeg", "mp3"),
+    ("audio/wav", "wav"),
+    ("image/gif", "gif"),
+    ("image/jpeg", "jpg"),
+    ("image/png", "png"),
+    ("image/svg+xml", "svg"),
+    ("image/webp", "webp"),
+    ("text/calendar", "ics"),
+    ("text/csv", "csv"),
+    ("text/html", "html"),
+    ("text/plain", "txt"),
+    ("video/mp4", "mp4"),
+    ("video/webm", "webm"),
 ];
 
 /// Archivos que ejecutan código: nunca se abren directamente desde el navegador.
@@ -42,25 +64,84 @@ pub struct Descarga {
 }
 
 impl Descarga {
-    pub fn nombre(&self) -> String {
-        self.ruta
-            .lock()
-            .unwrap()
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "archivo".into())
-    }
-
     pub fn estado(&self) -> Estado {
         self.estado.lock().unwrap().clone()
     }
 }
 
-pub fn parece_descarga(url: &Url) -> bool {
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
+/// Una descarga que aún no ha empezado a guardarse.
+pub enum Oferta {
+    /// La pide el usuario desde un menú.
+    Direccion(Url),
+    /// La ha empezado una página y sus datos ya están llegando. Al soltarla se cancela.
+    Pagina { descarga: Download, nombre: String },
+}
+
+impl Oferta {
+    pub fn de_pagina(descarga: Download) -> Self {
+        let nombre = nombre_de(
+            descarga.content_disposition.as_deref(),
+            descarga.suggested_name.as_deref(),
+            descarga.url.as_url(),
+            descarga.content_type.as_deref(),
+        );
+        Self::Pagina { descarga, nombre }
     }
-    extension(Path::new(url.path())).is_some_and(|e| EXTENSIONES.contains(&e.as_str()))
+
+    fn url(&self) -> &Url {
+        match self {
+            Self::Direccion(url) => url,
+            Self::Pagina { descarga, .. } => descarga.url.as_url(),
+        }
+    }
+
+    pub fn nombre(&self) -> &str {
+        match self {
+            Self::Direccion(url) => url.as_str(),
+            Self::Pagina { nombre, .. } => nombre,
+        }
+    }
+
+    pub fn es_programa(&self) -> bool {
+        es_ejecutable(Path::new(match self {
+            Self::Direccion(url) => url.path(),
+            Self::Pagina { nombre, .. } => nombre,
+        }))
+    }
+
+    /// El sitio del que viene, también si es un archivo hecho por la propia página (`blob:`).
+    pub fn origen(&self) -> String {
+        match self.url().origin() {
+            url::Origin::Tuple(_, sitio, _) => sitio.to_string(),
+            url::Origin::Opaque(_) => "la propia página".into(),
+        }
+    }
+}
+
+/// Manda el servidor, después el enlace y por último la dirección.
+fn nombre_de(
+    cabecera: Option<&[u8]>,
+    propuesto: Option<&str>,
+    url: &Url,
+    tipo: Option<&str>,
+) -> String {
+    let de_url = || {
+        let parte = url.path_segments()?.next_back()?;
+        Some(decodificar_porcentaje(parte)).filter(|n| !n.is_empty())
+    };
+    let nombre = cabecera
+        .and_then(|c| nombre_desde_cabecera(&String::from_utf8_lossy(c)))
+        .or_else(|| propuesto.map(str::to_owned))
+        .or_else(|| de_url().filter(|_| matches!(url.scheme(), "http" | "https")))
+        .unwrap_or_default();
+    let nombre = limpiar_nombre(&nombre);
+    let conocida = tipo.and_then(|t| EXTENSIONES.iter().find(|(tipo, _)| *tipo == t));
+    match conocida {
+        Some((_, extension)) if Path::new(&nombre).extension().is_none() => {
+            format!("{nombre}.{extension}")
+        },
+        _ => nombre,
+    }
 }
 
 pub fn es_ejecutable(ruta: &Path) -> bool {
@@ -115,16 +196,40 @@ pub fn limpiar_nombre(nombre: &str) -> String {
 
 fn nombre_desde_cabecera(valor: &str) -> Option<String> {
     let mut simple = None;
-    for parte in valor.split(';').map(str::trim) {
-        if let Some(codificado) = parte.strip_prefix("filename*=") {
-            let datos = codificado.rsplit("''").next()?;
-            return Some(decodificar_porcentaje(datos.trim_matches('"')));
-        }
-        if let Some(nombre) = parte.strip_prefix("filename=") {
-            simple = Some(nombre.trim_matches('"').to_owned());
+    for parte in partes_de_cabecera(valor) {
+        let Some((clave, valor)) = parte.split_once('=') else {
+            continue;
+        };
+        let valor = valor.trim();
+        match clave.trim().to_ascii_lowercase().as_str() {
+            "filename*" => {
+                let datos = valor.trim_matches('"').splitn(3, '\'').last()?;
+                return Some(decodificar_porcentaje(datos)).filter(|n| !n.is_empty());
+            },
+            "filename" => simple = Some(valor.trim_matches('"').replace("\\\"", "\"")),
+            _ => {},
         }
     }
-    simple
+    simple.filter(|n| !n.is_empty())
+}
+
+/// Separa por `;`, salvo los que están entre comillas.
+fn partes_de_cabecera(valor: &str) -> Vec<&str> {
+    let (mut partes, mut inicio, mut comillas, mut escapado) = (Vec::new(), 0, false, false);
+    for (i, c) in valor.char_indices() {
+        match c {
+            _ if escapado => escapado = false,
+            '\\' if comillas => escapado = true,
+            '"' => comillas = !comillas,
+            ';' if !comillas => {
+                partes.push(&valor[inicio..i]);
+                inicio = i + 1;
+            },
+            _ => {},
+        }
+    }
+    partes.push(&valor[inicio..]);
+    partes
 }
 
 fn decodificar_porcentaje(texto: &str) -> String {
@@ -147,9 +252,10 @@ fn decodificar_porcentaje(texto: &str) -> String {
     String::from_utf8_lossy(&salida).into_owned()
 }
 
-fn ruta_libre(carpeta: &Path, nombre: &str) -> PathBuf {
+/// El primer nombre que no existe, a partir de la copia número `desde`.
+fn ruta_libre(carpeta: &Path, nombre: &str, desde: u32) -> PathBuf {
     let original = carpeta.join(nombre);
-    if !original.exists() {
+    if desde == 0 && !original.exists() {
         return original;
     }
     let ruta = Path::new(nombre);
@@ -159,37 +265,32 @@ fn ruta_libre(carpeta: &Path, nombre: &str) -> PathBuf {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    (1..)
+    (desde.max(1)..)
         .map(|i| carpeta.join(format!("{raiz} ({i}){ext}")))
         .find(|candidata| !candidata.exists())
         .expect("la secuencia es infinita")
 }
 
-/// Inicia la descarga de `url`. `avisar` se llama cuando cambia el progreso.
-pub fn iniciar(
-    url: Url,
-    cookies: String,
+/// Lanza una descarga en su hilo. `avisar` se llama cuando cambia el progreso.
+fn lanzar(
+    url: &Url,
+    nombre: &str,
     avisar: impl Fn() + Send + 'static,
+    tarea: impl FnOnce(&Descarga, &dyn Fn()) -> Result<bool, String> + Send + 'static,
 ) -> Arc<Descarga> {
-    let provisional = url
-        .path_segments()
-        .and_then(|mut s| s.next_back())
-        .map(decodificar_porcentaje)
-        .unwrap_or_default();
     let descarga = Arc::new(Descarga {
-        url: url.to_string(),
-        ruta: Mutex::new(carpeta_descargas().join(limpiar_nombre(&provisional))),
+        // Una dirección `data:` lleva dentro el archivo entero.
+        url: if url.scheme() == "data" { "data:".into() } else { url.to_string() },
+        ruta: Mutex::new(carpeta_descargas().join(nombre)),
         recibidos: AtomicU64::new(0),
         total: AtomicU64::new(0),
         estado: Mutex::new(Estado::EnCurso),
         cancelar: AtomicBool::new(false),
         anotada: AtomicBool::new(false),
     });
-
     let compartida = descarga.clone();
     std::thread::spawn(move || {
-        let resultado = descargar(&compartida, &url, &cookies, &avisar);
-        let estado = match resultado {
+        let estado = match tarea(&compartida, &avisar) {
             Ok(true) => Estado::Completada,
             Ok(false) => Estado::Cancelada,
             Err(error) => Estado::Fallida(error),
@@ -198,6 +299,104 @@ pub fn iniciar(
         avisar();
     });
     descarga
+}
+
+/// Guarda lo que ya está recibiendo el motor.
+pub fn recibir(
+    origen: Download,
+    nombre: &str,
+    avisar: impl Fn() + Send + 'static,
+) -> Arc<Descarga> {
+    let url = origen.url.as_url().clone();
+    let propio = nombre.to_owned();
+    lanzar(&url.clone(), nombre, avisar, move |descarga, avisar| {
+        descarga
+            .total
+            .store(origen.content_length.unwrap_or(0), Ordering::Relaxed);
+        guardar(descarga, &propio, &url, avisar, |archivo| match origen.next_event() {
+            DownloadEvent::Chunk(datos) => {
+                archivo.write_all(&datos).map_err(|e| e.to_string())?;
+                Ok(Some(datos.len()))
+            },
+            DownloadEvent::Done => Ok(None),
+            DownloadEvent::Error(error) => Err(error),
+        })
+    })
+}
+
+/// Escribe en un archivo aparte, que solo toma su nombre cuando está completo. `trozo` escribe lo
+/// siguiente que llegue y dice cuánto era.
+fn guardar(
+    descarga: &Descarga,
+    nombre: &str,
+    url: &Url,
+    avisar: &dyn Fn(),
+    mut trozo: impl FnMut(&mut fs::File) -> Result<Option<usize>, String>,
+) -> Result<bool, String> {
+    let carpeta = carpeta_descargas();
+    fs::create_dir_all(&carpeta).map_err(|e| e.to_string())?;
+    let (destino, parcial, mut archivo) = reservar(&carpeta, nombre)?;
+    *descarga.ruta.lock().unwrap() = destino.clone();
+
+    let mut ultimo_aviso = Instant::now();
+    let resultado = loop {
+        if descarga.cancelar.load(Ordering::Relaxed) {
+            break Ok(false);
+        }
+        match trozo(&mut archivo) {
+            Ok(Some(bytes)) => descarga.recibidos.fetch_add(bytes as u64, Ordering::Relaxed),
+            Ok(None) => break Ok(true),
+            Err(error) => break Err(error),
+        };
+        if ultimo_aviso.elapsed() > Duration::from_millis(200) {
+            ultimo_aviso = Instant::now();
+            avisar();
+        }
+    };
+    drop(archivo);
+    let resultado = match resultado {
+        Ok(true) => fs::rename(&parcial, &destino)
+            .map(|()| true)
+            .map_err(|e| e.to_string()),
+        otro => otro,
+    };
+    match resultado {
+        Ok(true) => marcar_como_descargado(&destino, url),
+        _ => {
+            let _ = fs::remove_file(&parcial);
+        },
+    }
+    resultado
+}
+
+/// Elige un nombre que no use nadie, tampoco otra descarga que aún no ha terminado.
+fn reservar(carpeta: &Path, nombre: &str) -> Result<(PathBuf, PathBuf, fs::File), String> {
+    let mut intento = 0;
+    loop {
+        let destino = ruta_libre(carpeta, nombre, intento);
+        let mut parcial = destino.clone().into_os_string();
+        parcial.push(".parte");
+        let parcial = PathBuf::from(parcial);
+        match fs::File::create_new(&parcial) {
+            Ok(archivo) => return Ok((destino, parcial, archivo)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && intento < 1000 => {
+                intento += 1;
+            },
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Inicia la descarga de `url`, pedida por el usuario desde un menú.
+pub fn iniciar(
+    url: Url,
+    cookies: String,
+    avisar: impl Fn() + Send + 'static,
+) -> Arc<Descarga> {
+    let provisional = nombre_de(None, None, &url, None);
+    lanzar(&url.clone(), &provisional, avisar, move |descarga, avisar| {
+        descargar(descarga, &url, &cookies, avisar)
+    })
 }
 
 fn descargar(
@@ -230,55 +429,19 @@ fn descargar(
     let total = cabecera("content-length").and_then(|v| v.parse::<u64>().ok());
     descarga.total.store(total.unwrap_or(0), Ordering::Relaxed);
 
-    let carpeta = carpeta_descargas();
-    fs::create_dir_all(&carpeta).map_err(|e| e.to_string())?;
-    let nombre = cabecera("content-disposition")
-        .and_then(|v| nombre_desde_cabecera(&v))
-        .map(|n| limpiar_nombre(&n))
-        .unwrap_or_else(|| descarga.nombre());
-    let destino = ruta_libre(&carpeta, &nombre);
-    *descarga.ruta.lock().unwrap() = destino.clone();
-
-    let mut parcial = destino.clone().into_os_string();
-    parcial.push(".parte");
-    let parcial = PathBuf::from(parcial);
-    let mut archivo = fs::File::create(&parcial).map_err(|e| e.to_string())?;
+    let nombre = nombre_de(
+        cabecera("content-disposition").as_deref().map(str::as_bytes),
+        None,
+        url,
+        cabecera("content-type").as_deref().and_then(|t| t.split(';').next()),
+    );
     let mut lector = respuesta.body_mut().as_reader();
     let mut bloque = vec![0u8; 64 * 1024];
-    let mut ultimo_aviso = Instant::now();
-
-    loop {
-        if descarga.cancelar.load(Ordering::Relaxed) {
-            drop(archivo);
-            let _ = fs::remove_file(&parcial);
-            return Ok(false);
-        }
-        let leidos = match lector.read(&mut bloque) {
-            Ok(n) => n,
-            Err(error) => {
-                drop(archivo);
-                let _ = fs::remove_file(&parcial);
-                return Err(error.to_string());
-            },
-        };
-        if leidos == 0 {
-            break;
-        }
-        archivo
-            .write_all(&bloque[..leidos])
-            .map_err(|e| e.to_string())?;
-        descarga
-            .recibidos
-            .fetch_add(leidos as u64, Ordering::Relaxed);
-        if ultimo_aviso.elapsed() > Duration::from_millis(200) {
-            ultimo_aviso = Instant::now();
-            avisar();
-        }
-    }
-    drop(archivo);
-    fs::rename(&parcial, &destino).map_err(|e| e.to_string())?;
-    marcar_como_descargado(&destino, url);
-    Ok(true)
+    guardar(descarga, &nombre, url, avisar, |archivo| {
+        let leidos = lector.read(&mut bloque).map_err(|e| e.to_string())?;
+        archivo.write_all(&bloque[..leidos]).map_err(|e| e.to_string())?;
+        Ok((leidos > 0).then_some(leidos))
+    })
 }
 
 /// Marca de Windows «proviene de internet», para que SmartScreen lo revise al abrirlo.
@@ -305,10 +468,10 @@ mod pruebas {
     }
 
     #[test]
-    fn detecta_descargas_y_ejecutables() {
-        let url = |u| Url::parse(u).unwrap();
-        assert!(parece_descarga(&url("https://a.example/x/Setup.EXE?v=2")));
-        assert!(!parece_descarga(&url("https://a.example/index.html")));
+    fn detecta_ejecutables() {
+        let oferta = |u| Oferta::Direccion(Url::parse(u).unwrap());
+        assert!(oferta("https://a.example/x/Setup.EXE?v=2").es_programa());
+        assert!(!oferta("https://a.example/index.html").es_programa());
         assert!(es_ejecutable(Path::new("instalar.msi")));
         assert!(!es_ejecutable(Path::new("informe.pdf")));
     }
@@ -323,5 +486,41 @@ mod pruebas {
             nombre_desde_cabecera("attachment; filename*=UTF-8''a%C3%B1o.pdf").as_deref(),
             Some("año.pdf")
         );
+        let nombre = |v| nombre_desde_cabecera(v);
+        assert_eq!(nombre("attachment; FileName = \"a;b.txt\"; size=3").as_deref(), Some("a;b.txt"));
+        assert_eq!(nombre(r#"attachment; filename="a \"b\".txt""#).as_deref(), Some("a \"b\".txt"));
+        assert_eq!(
+            nombre("attachment; filename=malo.txt; filename*=utf-8'es'bueno.txt").as_deref(),
+            Some("bueno.txt")
+        );
+        assert_eq!(nombre("attachment"), None);
+        assert_eq!(nombre("attachment; filename=\"\""), None);
+    }
+
+    #[test]
+    fn elige_el_nombre() {
+        let url = Url::parse("https://a.example/ver/informe%20anual?id=3").unwrap();
+        let blob = Url::parse("blob:https://a.example/0b1c").unwrap();
+        let cabecera: Option<&[u8]> = Some(b"attachment; filename=../del-servidor.csv");
+        assert_eq!(nombre_de(cabecera, Some("del-enlace.csv"), &url, None), "del-servidor.csv");
+        assert_eq!(nombre_de(None, Some("del-enlace.csv"), &url, None), "del-enlace.csv");
+        let pdf = Some("application/pdf");
+        assert_eq!(nombre_de(None, None, &url, pdf), "informe anual.pdf");
+        assert_eq!(nombre_de(None, None, &blob, pdf), "descarga.pdf");
+        assert_eq!(nombre_de(None, Some("programa.exe"), &blob, pdf), "programa.exe");
+    }
+
+    #[test]
+    fn una_copia_a_medias_reserva_su_nombre() {
+        let carpeta = std::env::temp_dir().join(format!("rustnav-reserva-{}", std::process::id()));
+        fs::create_dir_all(&carpeta).unwrap();
+        let (primera, ..) = reservar(&carpeta, "a.txt").unwrap();
+        let (segunda, ..) = reservar(&carpeta, "a.txt").unwrap();
+        fs::write(&primera, "hecho").unwrap();
+        let (tercera, ..) = reservar(&carpeta, "a.txt").unwrap();
+        fs::remove_dir_all(&carpeta).unwrap();
+        assert_eq!(primera.file_name().unwrap(), "a.txt");
+        assert_eq!(segunda.file_name().unwrap(), "a (1).txt");
+        assert_eq!(tercera.file_name().unwrap(), "a (2).txt");
     }
 }

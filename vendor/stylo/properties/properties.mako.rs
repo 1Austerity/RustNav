@@ -2821,6 +2821,40 @@ pub(crate) fn restyle_damage_${effect_name} (old: &ComputedValues, new: &Compute
 }
 % endfor
 
+// Cambio local de Oxido: ver `ServoRestyleDamage::COMPOSITED`.
+<%
+    composited = ["transform", "transform_origin", "translate", "rotate", "scale", "opacity"]
+    composited_effects = {"repaint", "recalculate_overflow", "rebuild_stacking_context"}
+%>
+% for name, expected in [("composited", True), ("not_composited", False)]:
+pub(crate) fn restyle_damage_${name} (old: &ComputedValues, new: &ComputedValues) -> bool {
+    % for style_struct in data.active_style_structs():
+        <%
+            affected = [
+                longhand for longhand in style_struct.longhands
+                if not longhand.logical
+                and composited_effects.intersection(longhand.servo_restyle_damage.split())
+                and (longhand.ident in composited) == expected
+            ]
+        %>
+        % if affected:
+        let old_${style_struct.name_lower} = old.get_${style_struct.name_lower}();
+        let new_${style_struct.name_lower} = new.get_${style_struct.name_lower}();
+        if !std::ptr::eq(old_${style_struct.name_lower}, new_${style_struct.name_lower}) {
+            if
+            % for longhand in affected:
+                old_${style_struct.name_lower}.${longhand.ident} != new_${style_struct.name_lower}.${longhand.ident} ||
+            % endfor
+            false {
+                return true;
+            }
+        }
+        % endif
+    % endfor
+    false
+}
+% endfor
+
 pub(crate) fn all_inherited_style_structs_equal(old: &ComputedValues, new: &ComputedValues) -> bool {
     % for style_struct in data.active_style_structs():
         % if style_struct.inherited:

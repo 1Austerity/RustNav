@@ -13,7 +13,7 @@ use servo_base::id::{BrowsingContextId, WebViewId};
 use servo_url::ImmutableOrigin;
 use storage_traits::client_storage::{
     ClientStorageErrorr, ClientStorageThreadHandle, ClientStorageThreadMessage, Mode,
-    StorageIdentifier, StorageProxyMap, StorageType,
+    StorageIdentifier, StorageProxyMap, StorageType, StoredDatabase,
 };
 use uuid::Uuid;
 
@@ -30,6 +30,13 @@ trait RegistryEngine {
         bottle_id: i64,
         name: String,
     ) -> Result<(PathBuf, bool), ClientStorageErrorr<Self::Error>>;
+    /// Cambio local de Oxido.
+    fn database_names(
+        &mut self,
+        bottle_id: i64,
+    ) -> Result<Vec<String>, ClientStorageErrorr<Self::Error>>;
+    /// Cambio local de Oxido.
+    fn databases(&mut self) -> Result<Vec<StoredDatabase>, ClientStorageErrorr<Self::Error>>;
     fn delete_database(
         &mut self,
         bottle_id: i64,
@@ -483,6 +490,36 @@ impl RegistryEngine for SqliteEngine {
         Ok((path, true))
     }
 
+    fn database_names(
+        &mut self,
+        bottle_id: i64,
+    ) -> Result<Vec<String>, ClientStorageErrorr<Self::Error>> {
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT name FROM databases WHERE bottle_id = ?1 ORDER BY id;")?;
+        let names = statement.query_map([bottle_id], |row| row.get(0))?;
+        Ok(names.collect::<Result<_, _>>()?)
+    }
+
+    fn databases(&mut self) -> Result<Vec<StoredDatabase>, ClientStorageErrorr<Self::Error>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT shelves.origin, bottles.identifier, bottles.id, databases.name
+             FROM databases
+             JOIN bottles ON bottles.id = databases.bottle_id
+             JOIN buckets ON buckets.id = bottles.bucket_id
+             JOIN shelves ON shelves.id = buckets.shelf_id;",
+        )?;
+        let databases = statement.query_map([], |row| {
+            Ok(StoredDatabase {
+                origin: row.get(0)?,
+                identifier: row.get(1)?,
+                bottle_id: row.get(2)?,
+                name: row.get(3)?,
+            })
+        })?;
+        Ok(databases.collect::<Result<_, _>>()?)
+    }
+
     /// Delete a database for the indexedDB endpoint.
     fn delete_database(
         &mut self,
@@ -764,6 +801,14 @@ where
                     sender,
                 } => {
                     let result = self.engine.create_database(bottle_id, name);
+                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                },
+                ClientStorageThreadMessage::DatabaseNames { bottle_id, sender } => {
+                    let result = self.engine.database_names(bottle_id);
+                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                },
+                ClientStorageThreadMessage::Databases { sender } => {
+                    let result = self.engine.databases();
                     let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
                 },
                 ClientStorageThreadMessage::DeleteDatabase {

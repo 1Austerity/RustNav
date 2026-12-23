@@ -72,6 +72,24 @@ impl ClientStorageThreadHandle {
         receiver
     }
 
+    /// Cambio local de Oxido: los nombres que hay en la botella, por orden de creación.
+    pub fn database_names(&self, bottle_id: i64) -> GenericReceiver<Result<Vec<String>, String>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        self.sender
+            .send(ClientStorageThreadMessage::DatabaseNames { bottle_id, sender })
+            .unwrap();
+        receiver
+    }
+
+    /// Cambio local de Oxido: todas las bases de datos de todas las webs.
+    pub fn databases(&self) -> GenericReceiver<Result<Vec<StoredDatabase>, String>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        self.sender
+            .send(ClientStorageThreadMessage::Databases { sender })
+            .unwrap();
+        receiver
+    }
+
     pub fn persisted(
         &self,
         origin: ImmutableOrigin,
@@ -251,6 +269,15 @@ pub enum ClientStorageThreadMessage {
         /// Boolean stands for "created".
         sender: GenericSender<Result<(PathBuf, bool), String>>,
     },
+    /// Cambio local de Oxido.
+    DatabaseNames {
+        bottle_id: i64,
+        sender: GenericSender<Result<Vec<String>, String>>,
+    },
+    /// Cambio local de Oxido.
+    Databases {
+        sender: GenericSender<Result<Vec<StoredDatabase>, String>>,
+    },
     DeleteDatabase {
         bottle_id: i64,
         name: String,
@@ -270,4 +297,14 @@ pub enum ClientStorageThreadMessage {
         sender: GenericCallback<Result<(u64, u64), String>>,
     },
     Exit(GenericSender<()>),
+}
+
+/// Cambio local de Oxido: una base de datos de una web, para poder borrarla desde fuera.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StoredDatabase {
+    pub origin: String,
+    /// Uno de los de [`StorageIdentifier`].
+    pub identifier: String,
+    pub bottle_id: i64,
+    pub name: String,
 }

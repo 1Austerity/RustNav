@@ -33,6 +33,7 @@ use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
 use crate::counters::{CounterMap, CounterSnapshot};
+use crate::display_list::composited::CompositedDamage;
 use crate::dom_traversal::NodeAndStyleInfo;
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
@@ -74,6 +75,9 @@ pub(crate) struct LayoutContext<'a> {
     /// Cambio local de Oxido: los valores de los contadores de CSS. Se conocen después de los
     /// estilos y antes de construir las cajas.
     pub counters: OnceLock<Arc<CounterMap>>,
+
+    /// Cambio local de Oxido: ver composited.rs.
+    pub composited_damage: CompositedDamage,
 }
 
 impl LayoutContext<'_> {

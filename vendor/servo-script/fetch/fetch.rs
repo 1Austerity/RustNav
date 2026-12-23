@@ -711,6 +711,7 @@ impl FetchCallState {
     ) {
         let mut realm = enter_auto_realm(cx, &*self.response);
         let cx = &mut realm.current_realm();
+        // Cambio local de Oxido: una respuesta cortada también falla al leerla.
         if let Err(NetworkError::DecompressionError | NetworkError::IncompleteBody) = response {
             self.response
                 .error_stream(cx, Error::Type(c"Network error occurred".to_owned()));

@@ -18,7 +18,7 @@ use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
-    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+    CredentialsMode, DownloadPolicy, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
     RequestBuilder, RequestClient, RequestMode,
 };
 use net_traits::response::ResponseInit;
@@ -250,6 +250,23 @@ impl InProgressLoad {
             network_partition_key: None,
         };
 
+        // Cambio local de Oxido: descargas (ver download.rs de servo-net).
+        // <https://html.spec.whatwg.org/multipage/#allowed-to-download>
+        let sandboxed_downloads = SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG;
+        let download = if self
+            .load_data
+            .creation_sandboxing_flag_set
+            .union(self.target_snapshot_params.sandboxing_flags)
+            .contains(sandboxed_downloads)
+        {
+            DownloadPolicy::Forbidden
+        } else {
+            DownloadPolicy::IfNotDisplayable {
+                requested_by_user: self.load_data.has_transient_activation ||
+                    !matches!(self.load_data.load_origin, LoadOrigin::Script(_)),
+            }
+        };
+
         let mut request_builder = RequestBuilder::new(
             Some(webview_id),
             UrlWithBlobClaim::from_url_without_having_claimed_blob(self.load_data.url.clone()),
@@ -269,6 +286,7 @@ impl InProgressLoad {
         .crash(self.load_data.crash.clone())
         .client(request_client)
         .user_activation(self.load_data.has_transient_activation)
+        .download(download)
         .url_list(self.url_list.clone());
 
         request_builder.reload_navigation = self.load_data.reload_navigation;
@@ -353,16 +371,18 @@ fn navigate_to_fragment(
     // Step 10. Let scriptHistoryLength be history's length.
     // Step 11. If historyHandling is "push", then:
     // Step 13. Set navigable's active session history entry to historyEntry.
-    window.send_to_constellation(ScriptToConstellationMessage::NavigatedToFragment(
-        url.clone(),
-        history_handling,
-    ));
+    //
+    // Cambio local de Oxido: cada entrada tiene su identificador, como las de `pushState`, para que
+    // tenga su propio estado (nulo) y su propia posición de desplazamiento.
+    let history = window.History(cx);
+    history.save_scroll_position();
+    history.activate_fragment_entry(url, history_handling);
     // Step 12. Set navigable's active document's URL to url.
     let old_url = doc.url();
     doc.set_url(url.clone());
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
-    doc.update_document_for_history_step_application(&old_url, url);
+    doc.update_document_for_history_step_application(cx, &old_url, url);
     // Step 15. Scroll to the fragment given navigable's active document.
     let Some(fragment) = url.fragment() else {
         unreachable!("Must always have a fragment");

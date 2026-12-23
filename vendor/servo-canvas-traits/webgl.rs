@@ -346,6 +346,12 @@ pub enum WebGLCommand {
         u32,
         GenericSender<(GenericSharedMemory, SnapshotAlphaMode)>,
     ),
+    /// Cambio local de Oxido: copia lo que se ve del lienzo, de arriba abajo, sea cual sea el
+    /// búfer que tenga enlazado la página.
+    ReadDrawingBuffer(
+        Size2D<u32>,
+        GenericSender<(GenericSharedMemory, SnapshotAlphaMode)>,
+    ),
     ReadPixelsPP(Rect<i32>, u32, u32, usize),
     SampleCoverage(f32, bool),
     Scissor(i32, i32, u32, u32),

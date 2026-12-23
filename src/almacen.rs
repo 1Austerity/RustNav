@@ -89,6 +89,8 @@ pub struct Ajustes {
     /// Veces que se pidió otro fondo.
     pub cambios_fondo: u64,
     pub bloquear_rastreadores: bool,
+    /// Listas de filtros que no se usan. Así, las que se añadan más adelante valen de entrada.
+    pub listas_apagadas: Vec<String>,
     /// Sitios en los que el usuario apagó el escudo.
     pub sitios_sin_escudo: Vec<String>,
     /// Convierte todo http en https.
@@ -101,8 +103,12 @@ pub struct Ajustes {
     /// Minutos sin mirar una pestaña antes de liberar su memoria.
     pub minutos_para_suspender: u64,
     pub zoom_predeterminado: f32,
+    /// Los colores de fondo gastan mucha tinta: se dejan fuera si no se piden.
+    pub imprimir_fondos: bool,
+    /// El título, la dirección, la fecha y el número de hoja en los márgenes.
+    pub imprimir_encabezado: bool,
     pub herramientas_desarrollo: bool,
-    /// Decisiones de permisos recordadas, por «sitio|permiso».
+    /// Decisiones de permisos recordadas, por «origen|permiso».
     pub permisos: HashMap<String, bool>,
 }
 
@@ -121,6 +127,7 @@ impl Default for Ajustes {
             cambios_fondo: 0,
             sitios_sin_escudo: Vec::new(),
             bloquear_rastreadores: true,
+            listas_apagadas: Vec::new(),
             solo_https: true,
             bloquear_emergentes: true,
             seguridad_reforzada: false,
@@ -128,6 +135,8 @@ impl Default for Ajustes {
             suspender_pestanas: true,
             minutos_para_suspender: 5,
             zoom_predeterminado: 1.0,
+            imprimir_fondos: false,
+            imprimir_encabezado: true,
             herramientas_desarrollo: false,
             permisos: HashMap::new(),
         }
@@ -232,7 +241,8 @@ impl Almacen {
 
     pub fn abrir(carpeta: PathBuf, privado: bool) -> Self {
         let _ = fs::create_dir_all(&carpeta);
-        let ajustes = leer(&carpeta.join("ajustes.json"));
+        let mut ajustes: Ajustes = leer(&carpeta.join("ajustes.json"));
+        ajustes.permisos = por_origen(std::mem::take(&mut ajustes.permisos));
         let marcadores = leer(&carpeta.join("marcadores.json"));
         let estadisticas = leer(&carpeta.join("estadisticas.json"));
         let (historial, descargas, sesion) = if privado {
@@ -275,6 +285,23 @@ impl Almacen {
     }
 
     /// Los iconos revelan qué sitios se visitaron: se borran con el historial.
+    /// Borra lo que Windows guarda por sitio para el contenido protegido (`MediaKeySystemAccess`):
+    /// un identificador y sus certificados. `elegido` recibe el servidor de cada sitio.
+    pub fn borrar_claves(&self, elegido: impl Fn(&str) -> bool) {
+        let Ok(sitios) = std::fs::read_dir(self.carpeta.join("perfil").join("claves")) else {
+            return;
+        };
+        for sitio in sitios.flatten() {
+            let nombre = sitio.file_name().to_string_lossy().into_owned();
+            // El motor las llama «https%servidor%puerto».
+            if nombre.split('%').nth(1).is_some_and(&elegido)
+                && let Err(error) = std::fs::remove_dir_all(sitio.path())
+            {
+                log::warn!("No se han podido borrar las claves de {nombre}: {error}");
+            }
+        }
+    }
+
     pub fn carpeta_iconos(&self) -> PathBuf {
         self.carpeta.join("iconos")
     }
@@ -425,6 +452,19 @@ impl Almacen {
     }
 }
 
+/// Hasta la versión 1.0 los permisos se guardaban solo con el nombre del sitio, y el motor nunca los
+/// ha concedido sin cifrar.
+fn por_origen(permisos: HashMap<String, bool>) -> HashMap<String, bool> {
+    permisos
+        .into_iter()
+        .filter(|(clave, _)| !clave.starts_with("esta página|"))
+        .map(|(clave, permitido)| match clave.contains("://") {
+            true => (clave, permitido),
+            false => (format!("https://{clave}"), permitido),
+        })
+        .collect()
+}
+
 fn leer<T: DeserializeOwned + Default>(ruta: &Path) -> T {
     let Ok(texto) = fs::read_to_string(ruta) else {
         return T::default();
@@ -471,6 +511,18 @@ mod pruebas {
     }
 
     #[test]
+    fn borra_las_claves_del_sitio() {
+        let a = almacen("claves", false);
+        let claves = a.carpeta.join("perfil/claves");
+        for sitio in ["https%uno.example%443", "https%dos.example%443"] {
+            fs::create_dir_all(claves.join(sitio)).unwrap();
+        }
+        a.borrar_claves(|servidor| servidor == "uno.example");
+        assert!(!claves.join("https%uno.example%443").exists());
+        assert!(claves.join("https%dos.example%443").exists());
+    }
+
+    #[test]
     fn historial_agrupa_y_persiste() {
         let mut a = almacen("historial", false);
         a.registrar_visita("Uno", "https://uno.example/", 1);
@@ -509,6 +561,16 @@ mod pruebas {
         assert!(a.con_escudo("https://dos.example/"));
         a.ajustes.bloquear_rastreadores = false;
         assert!(!a.con_escudo("https://dos.example/"));
+    }
+
+    #[test]
+    fn lee_permisos_de_versiones_anteriores() {
+        let viejos = ["a.example|Camera", "esta página|Camera", "https://b.example:8443|Camera"];
+        let mut claves: Vec<_> = por_origen(viejos.map(|c| (c.to_owned(), true)).into())
+            .into_keys()
+            .collect();
+        claves.sort();
+        assert_eq!(claves, ["https://a.example|Camera", "https://b.example:8443|Camera"]);
     }
 
     #[test]

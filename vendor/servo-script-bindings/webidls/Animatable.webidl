@@ -8,6 +8,7 @@ interface mixin Animatable {
     [Throws, Pref="dom_web_animations_enabled"]
     Animation           animate(object? keyframes ,
                                 optional (unrestricted double or KeyframeAnimationOptions) options = {});
+    // Cambio local de Oxido: animaciones desde JavaScript.
     [Pref="dom_web_animations_enabled"]
     sequence<Animation> getAnimations(optional GetAnimationsOptions options = {});
 };

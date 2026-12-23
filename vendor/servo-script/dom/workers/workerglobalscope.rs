@@ -811,6 +811,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         self.upcast::<GlobalScope>().ensure_indexeddb_factory(cx)
     }
 
+    // Cambio local de Oxido: tareas con prioridad.
     /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
     fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<Scheduler> {
         self.upcast::<GlobalScope>().ensure_scheduler(cx)

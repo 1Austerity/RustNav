@@ -21,7 +21,8 @@ use layout_api::{
 use paint_api::display_list::ScrollTree;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
-use servo_base::text::Utf32CodeUnits;
+use servo_base::id::ScrollTreeNodeId;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
 use style::Zero;
@@ -45,7 +46,7 @@ use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
 use style::traversal::resolve_style;
 use style::values::computed::transform::Matrix3D;
-use style::values::computed::{Float, Size};
+use style::values::computed::{Float, Length, LengthPercentage, Size};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
@@ -154,6 +155,140 @@ pub(crate) fn process_box_areas_request(
     rects
         .filter_map(move |rect| transform_au_rectangle(rect, transform))
         .collect()
+}
+
+/// Cambio local de Oxido: los rectángulos que ocupan los caracteres de `range` de un nodo de texto,
+/// uno por cada trozo de línea.
+/// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
+#[expect(unsafe_code)]
+pub(crate) fn process_text_areas_request(
+    layout_thread: &LayoutThread,
+    stacking_context_tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+    range: RangeAny<Utf32CodeUnits>,
+) -> CSSPixelRectVec {
+    // Un nodo de texto no guarda sus fragmentos: están en los de la caja que lo contiene.
+    let mut ancestor = node;
+    let container_fragments = loop {
+        let Some(parent) = (unsafe { ancestor.dangerous_flat_tree_parent() }) else {
+            return Default::default();
+        };
+        ancestor = parent;
+        let fragments = ancestor.fragments_for_pseudo(None);
+        if !fragments.is_empty() {
+            break fragments;
+        }
+    };
+
+    let mut search = TextAreaSearch {
+        scroll_tree: &stacking_context_tree.paint_info.scroll_tree,
+        text_node: node.opaque(),
+        container: ancestor.opaque(),
+        range,
+        areas: Vec::new(),
+    };
+    for fragment in container_fragments {
+        let Some(box_fragment) = fragment.retrieve_box_fragment() else {
+            continue;
+        };
+        let Some(spatial_node) = fragment.spatial_tree_node() else {
+            continue;
+        };
+        let origin = box_fragment
+            .cumulative_content_box_rect(layout_thread.into())
+            .origin;
+        search.collect(&box_fragment.children, origin, spatial_node);
+    }
+
+    // Una posición entre dos líneas toca a las dos: cuenta la segunda, donde está el carácter que
+    // la sigue.
+    let areas = search.areas;
+    let is_caret = |area: &Option<Rect<Au, CSSPixel>>| area.is_some_and(|area| area.width().is_zero());
+    if areas.len() > 1 && areas.iter().all(is_caret) {
+        return areas.into_iter().next_back().flatten().into_iter().collect();
+    }
+    areas.into_iter().flatten().collect()
+}
+
+struct TextAreaSearch<'a> {
+    scroll_tree: &'a ScrollTree,
+    text_node: OpaqueNode,
+    /// La caja más próxima que contiene al nodo de texto.
+    container: OpaqueNode,
+    range: RangeAny<Utf32CodeUnits>,
+    areas: Vec<Option<Rect<Au, CSSPixel>>>,
+}
+
+impl TextAreaSearch<'_> {
+    fn collect(
+        &mut self,
+        fragments: &[Fragment],
+        origin: Point2D<Au, CSSPixel>,
+        spatial_node: ScrollTreeNodeId,
+    ) {
+        // Los trozos seguidos de una línea forman un solo rectángulo.
+        let mut pending: Option<PhysicalRect<Au>> = None;
+        for fragment in fragments {
+            let Some((tag, fragment_origin)) =
+                fragment.base().map(|base| (base.tag, base.rect().origin))
+            else {
+                continue;
+            };
+            let origin = origin + fragment_origin.to_vector();
+            if let Fragment::Text(text_fragment) = fragment {
+                if tag.is_some_and(|tag| tag.node == self.text_node) {
+                    let range = text_fragment
+                        .run_data
+                        .map_dom_range_to_transformed_range(self.range);
+                    if let Some(rect) = text_fragment.rect_of_character_range(&range) {
+                        let rect = rect.translate(origin.to_vector());
+                        pending = Some(match pending.take() {
+                            Some(previous)
+                                if previous.min_y() == rect.min_y() &&
+                                    previous.max_y() == rect.max_y() &&
+                                    (previous.max_x() == rect.min_x() ||
+                                        previous.min_x() == rect.max_x()) =>
+                            {
+                                let start = previous.min_x().min(rect.min_x());
+                                let end = previous.max_x().max(rect.max_x());
+                                Rect::new(
+                                    Point2D::new(start, rect.min_y()),
+                                    Size2D::new(end - start, rect.height()),
+                                )
+                            },
+                            previous => {
+                                self.push(previous, spatial_node);
+                                rect
+                            },
+                        });
+                    }
+                }
+                continue;
+            }
+            // Las cajas de otros elementos no contienen texto de este nodo; las líneas, las cajas
+            // anónimas y las de los pseudoelementos del contenedor, sí.
+            if tag.is_some_and(|tag| tag.node != self.container && tag.node != self.text_node) {
+                continue;
+            }
+            let Some(children) = fragment.children() else {
+                continue;
+            };
+            self.push(pending.take(), spatial_node);
+            let spatial_node = fragment.spatial_tree_node().unwrap_or(spatial_node);
+            self.collect(&children, origin, spatial_node);
+        }
+        self.push(pending, spatial_node);
+    }
+
+    fn push(&mut self, rect: Option<PhysicalRect<Au>>, spatial_node: ScrollTreeNodeId) {
+        let Some(rect) = rect else {
+            return;
+        };
+        let transform = self
+            .scroll_tree
+            .cumulative_node_to_root_transform(spatial_node);
+        self.areas.push(transform_au_rectangle(rect, transform));
+    }
 }
 
 pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {
@@ -283,18 +418,50 @@ pub fn process_resolved_style_request(
         // > 2. Post-multiply all <transform-function>s in <transform-list> to transform.
         let length_rect = box_fragment
             .map(|box_fragment| au_rect_to_length_rect(&box_fragment.border_rect()).to_untyped());
-        let (transform, is_3d) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
+        let (transform, _) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
 
         // > 3. Chose between <matrix()> or <matrix3d()> serialization:
         // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
         // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
         // >     <matrix()> or <matrix3d()> serialization:
+        // Cambio local de Oxido: cuenta cómo es la matriz, no qué funciones se han usado.
         let matrix = Matrix3D::from(transform);
-        if !is_3d {
-            Ok(matrix.into_2d()?.to_css_string())
-        } else {
-            Ok(matrix.to_css_string())
+        Ok(match matrix.into_2d() {
+            Ok(matrix) => matrix.to_css_string(),
+            Err(()) => matrix.to_css_string(),
+        })
+    };
+
+    // Cambio local de Oxido: <https://drafts.csswg.org/css-transforms-1/#transform-origin-property>
+    // > The resolved value is the used value (i.e., percentages are resolved against the reference
+    // > box and the depth is omitted when it is zero).
+    let serialize_origin = |box_fragment: Option<&BoxFragment>| -> Option<String> {
+        let (horizontal, vertical, depth) = match longhand_id {
+            LonghandId::TransformOrigin => {
+                let origin = &style.get_box().transform_origin;
+                (&origin.horizontal, &origin.vertical, origin.depth)
+            },
+            LonghandId::PerspectiveOrigin => {
+                let origin = &style.get_box().perspective_origin;
+                (&origin.horizontal, &origin.vertical, Length::zero())
+            },
+            _ => return None,
+        };
+        let size = box_fragment.map(|box_fragment| box_fragment.border_rect().size);
+        let resolve = |value: &LengthPercentage, basis: Option<Au>| match basis {
+            Some(basis) => value.resolve(Length::from(basis)).to_css_string(),
+            None => value.to_css_string(),
+        };
+        let mut result = format!(
+            "{} {}",
+            resolve(horizontal, size.map(|size| size.width)),
+            resolve(vertical, size.map(|size| size.height)),
+        );
+        if depth != Length::zero() {
+            result.push(' ');
+            result.push_str(&depth.to_css_string());
         }
+        Some(result)
     };
 
     let computed_style = |fragment: Option<&Fragment>| match longhand_id {
@@ -313,6 +480,9 @@ pub fn process_resolved_style_request(
         LonghandId::Transform => match serialize_transform_value(None) {
             Ok(value) => value,
             Err(..) => style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand_id)),
+        },
+        LonghandId::TransformOrigin | LonghandId::PerspectiveOrigin => {
+            serialize_origin(None).expect("Es una de las dos propiedades")
         },
         _ => style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand_id)),
     };
@@ -372,6 +542,11 @@ pub fn process_resolved_style_request(
         if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
             longhand_id == LonghandId::Transform &&
             let Ok(string) = serialize_transform_value(Some(&box_fragment))
+        {
+            return string;
+        }
+        if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
+            let Some(string) = serialize_origin(Some(&box_fragment))
         {
             return string;
         }

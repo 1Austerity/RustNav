@@ -18,7 +18,8 @@ use servo_arc::Arc;
 use style::author_styles::AuthorStyles;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::shared_lock::SharedRwLockReadGuard;
-use style::stylesheets::Stylesheet;
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
+use style::stylesheets::{Stylesheet, StylesheetInDocument};
 use style::stylist::{CascadeData, Stylist};
 use stylo_atoms::Atom;
 
@@ -55,6 +56,7 @@ use crate::dom::htmldetailselement::DetailsNameGroups;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{
+    ChildrenMutation,
     BindContext, IsShadowTree, Node, NodeDamage, NodeFlags, NodeTraits, UnbindContext,
     VecPreOrderInsertionHelper,
 };
@@ -661,6 +663,15 @@ impl VirtualMethods for ShadowRoot {
         Some(self.upcast::<DocumentFragment>() as &dyn VirtualMethods)
     }
 
+    /// Cambio local de Oxido: los estilos de los hijos que dependen de su posición.
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        if let Some(s) = self.super_type() {
+            s.children_changed(cx, mutation);
+        }
+        self.Host()
+            .restyle_for_children_mutation(cx.no_gc(), mutation);
+    }
+
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
         if let Some(s) = self.super_type() {
             s.bind_to_tree(cx, context);
@@ -714,6 +725,15 @@ impl<'dom> LayoutDom<'dom, ShadowRoot> {
         fn is_sync<T: Sync>() {}
         let _ = is_sync::<CascadeData>;
         unsafe { &self.unsafe_get().author_styles.borrow_for_layout().data }
+    }
+
+    /// Cambio local de Oxido: ver `ServoStylesheetInDocument::implicit_scope_root`.
+    #[expect(unsafe_code)]
+    pub(crate) fn implicit_scope_for_sheet(self, sheet_index: usize) -> Option<ImplicitScopeRoot> {
+        unsafe { self.unsafe_get().author_styles.borrow_for_layout() }
+            .stylesheets
+            .get(sheet_index)?
+            .implicit_scope_root()
     }
 
     #[inline]

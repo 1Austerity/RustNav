@@ -338,7 +338,8 @@ egl::Error SurfaceD3D::checkForOutOfDateSwapChain(DisplayD3D *displayD3D)
         sizeDirty    = mFixedWidth != getWidth() || mFixedHeight != getHeight();
     }
 
-    if (mSwapIntervalDirty)
+    // Cambio local de Oxido: la segunda condicion, ver wantsTransparency().
+    if (mSwapIntervalDirty || mNativeWindow->wantsTransparency())
     {
         ANGLE_TRY(resetSwapChain(displayD3D, clientWidth, clientHeight));
     }

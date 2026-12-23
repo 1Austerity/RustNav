@@ -67,6 +67,7 @@ impl CSSConditionRuleMethods<crate::DomTypeHolder> for CSSConditionRule {
             rule.get_condition_text()
         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
             rule.get_condition_text()
+        // Cambio local de Oxido: reglas `@container`.
         } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
             rule.get_condition_text()
         } else {

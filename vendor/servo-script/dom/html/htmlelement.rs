@@ -47,7 +47,7 @@ use crate::dom::css::cssstyledeclaration::{
 };
 use crate::dom::customelementregistry::{CustomElementRegistry, CustomElementState};
 use crate::dom::document::Document;
-use crate::dom::document::focus::FocusableArea;
+use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document_event_handler::character_to_code;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domstringmap::DOMStringMap;
@@ -907,12 +907,9 @@ impl HTMLElement {
             .focus_handler()
             .focus(cx, control, FocusTrigger::Script);
 
-        // TODO: Step 7. Let topDocument be the active document of control's node document's
-        // node navigable's top-level traversable.
-        // TODO: Step 8. If control's node document's origin is not the same as the origin of
-        // topDocument, then return.
-        // TODO: Step 9. Empty topDocument's autofocus candidates.
-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
+        // Steps 7-10.
+        // Cambio local de Oxido.
+        DocumentFocusHandler::finish_autofocus_for(&self.owner_document());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#check-popover-validity>

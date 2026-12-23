@@ -6,6 +6,7 @@ use std::cell::{Cell, Ref};
 use std::cmp::Ordering;
 
 use bitflags::bitflags;
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::FocusSequenceNumber;
 use js::context::{JSContext, NoGC};
 use js::gc::RootedGuard;
@@ -27,6 +28,8 @@ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::input_type::ValueChangeEvents;
 use crate::dom::node::focus::{FocusNavigationScopeOwner, FocusTrigger};
+use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::types::{Element, EventTarget, FocusEvent, HTMLElement, HTMLIFrameElement, Window};
 use crate::dom::{Document, Event, EventBubbles, EventCancelable, Node, NodeTraits};
 use crate::realms::enter_auto_realm;
@@ -172,6 +175,28 @@ pub(crate) struct DocumentFocusHandler {
     /// <https://html.spec.whatwg.org/multipage/#sequential-focus-navigation-starting-point>
     sequential_focus_navigation_starting_point: MutNullableDom<Node>,
     last_user_interaction_was_keyboard: Cell<bool>,
+    /// Cambio local de Oxido: los elementos con `autofocus` que esperan su turno.
+    /// Solo se usa en el documento principal de la pestaña.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#autofocus-candidates>
+    autofocus_candidates: DomRefCell<Vec<Dom<Element>>>,
+    /// <https://html.spec.whatwg.org/multipage/#autofocus-processed-flag>
+    autofocus_processed: Cell<bool>,
+}
+
+/// Cambio local de Oxido: el documento principal de la pestaña, si todos los que hay desde
+/// `document` hasta él son de su mismo origen.
+fn top_level_document_of_same_origin(document: &Document) -> Option<DomRoot<Document>> {
+    let mut current = DomRoot::from_ref(document);
+    while !current.window().is_top_level() {
+        let window_proxy = current.window().undiscarded_window_proxy()?;
+        let parent = window_proxy.frame_element()?.owner_document();
+        if !parent.origin().same_origin(&document.origin()) {
+            return None;
+        }
+        current = parent;
+    }
+    Some(current)
 }
 
 impl DocumentFocusHandler {
@@ -183,6 +208,129 @@ impl DocumentFocusHandler {
             has_focus: Cell::new(has_focus),
             sequential_focus_navigation_starting_point: Default::default(),
             last_user_interaction_was_keyboard: Cell::new(true),
+            autofocus_candidates: Default::default(),
+            autofocus_processed: Cell::new(false),
+        }
+    }
+
+    /// Cambio local de Oxido: un elemento con `autofocus` ha entrado en su documento.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#the-autofocus-attribute>
+    pub(crate) fn queue_autofocus(element: &Element) {
+        let document = element.owner_document();
+        if !document.is_fully_active() ||
+            document.has_active_sandboxing_flag(
+                SandboxingFlagSet::SANDBOXED_AUTOMATIC_FEATURES_BROWSING_CONTEXT_FLAG,
+            )
+        {
+            return;
+        }
+        let Some(top_document) = top_level_document_of_same_origin(&document) else {
+            return;
+        };
+        let handler = top_document.focus_handler();
+        if handler.autofocus_processed.get() {
+            return;
+        }
+        let mut candidates = handler.autofocus_candidates.borrow_mut();
+        candidates.retain(|candidate| **candidate != *element);
+        candidates.push(Dom::from_ref(element));
+    }
+
+    /// Cambio local de Oxido: ya no se atiende a ningún `autofocus` en esta pestaña, porque algo
+    /// ha recibido el foco en `document`.
+    pub(crate) fn finish_autofocus_for(document: &Document) {
+        if let Some(top_document) = top_level_document_of_same_origin(document) {
+            top_document.focus_handler().finish_autofocus();
+        }
+    }
+
+    fn finish_autofocus(&self) {
+        self.autofocus_candidates.borrow_mut().clear();
+        self.autofocus_processed.set(true);
+    }
+
+    /// Cambio local de Oxido: si hay que llamar a [`Self::flush_autofocus_candidates`].
+    pub(crate) fn has_autofocus_candidates(&self) -> bool {
+        self.autofocus_candidates
+            .borrow()
+            .first()
+            .is_some_and(|candidate| {
+                !candidate
+                    .owner_document()
+                    .has_a_stylesheet_that_is_blocking_scripts()
+            })
+    }
+
+    /// Cambio local de Oxido.
+    /// <https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates>
+    pub(crate) fn flush_autofocus_candidates(&self, cx: &mut JSContext) {
+        if self.autofocus_candidates.borrow().is_empty() {
+            return;
+        }
+        let top_document = self.window.Document();
+        if !matches!(*self.focused_area(), FocusableArea::Viewport) ||
+            top_document.has_target_element()
+        {
+            self.finish_autofocus();
+            return;
+        }
+
+        loop {
+            let Some(element) = self
+                .autofocus_candidates
+                .borrow()
+                .first()
+                .map(|candidate| DomRoot::from_ref(&**candidate))
+            else {
+                return;
+            };
+            let document = element.owner_document();
+            if !document.is_fully_active() ||
+                top_level_document_of_same_origin(&document).as_deref() != Some(&*top_document)
+            {
+                self.autofocus_candidates.borrow_mut().remove(0);
+                continue;
+            }
+            // Todavía puede cambiar qué elementos se ven.
+            if document.has_a_stylesheet_that_is_blocking_scripts() {
+                return;
+            }
+            self.autofocus_candidates.borrow_mut().remove(0);
+
+            // Una dirección con `#lugar` ya dice qué enseñar.
+            let mut ancestor = Some(document);
+            let mut has_target_element = false;
+            while let Some(document) = ancestor {
+                has_target_element |= document.has_target_element();
+                ancestor = document
+                    .window()
+                    .undiscarded_window_proxy()
+                    .and_then(|window_proxy| {
+                        window_proxy
+                            .frame_element()
+                            .map(|container| container.owner_document())
+                    });
+            }
+            if has_target_element {
+                continue;
+            }
+
+            let node = element.upcast::<Node>();
+            if node
+                .get_the_focusable_area(cx, FocusTrigger::Script)
+                .is_none()
+            {
+                continue;
+            }
+            self.finish_autofocus();
+            match element.downcast::<HTMLElement>() {
+                Some(element) => element.Focus(cx, &FocusOptions { preventScroll: false }),
+                None => {
+                    node.run_the_focusing_steps(cx, None, FocusTrigger::Script);
+                },
+            }
+            return;
         }
     }
 

@@ -68,10 +68,29 @@ fn atender(conexion: TcpStream, puerto: u16, anotadas: &Peticiones, responder: R
         anotadas.push(ruta.clone());
         anotadas.iter().filter(|p| **p == ruta).count()
     };
+    // `?va=/otra` redirige, `?adjunto=nombre` se entrega como archivo, y `?politica=` limita permisos.
+    if let Some((_, destino)) = ruta.split_once("?va=") {
+        let _ = write!(
+            &conexion,
+            "HTTP/1.1 302 Found\r\nLocation: {destino}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
     let (tipo, cuerpo) = responder(&ruta, puerto, visitas);
+    let adjunto = match ruta.split_once("?adjunto=") {
+        Some((_, nombre)) => format!("Content-Disposition: attachment; filename=\"{nombre}\"\r\n"),
+        None => match ruta.split_once("?politica=") {
+            Some((_, politica)) => {
+                let politica = politica.replace("%20", " ").replace("%22", "\"");
+                format!("Permissions-Policy: {politica}\r\n")
+            },
+            None => String::new(),
+        },
+    };
+    let estado = if ruta == "/falta" { "404 Not Found" } else { "200 OK" };
     let cabeceras = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {tipo}; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\n\
-         Connection: close\r\n"
+        "HTTP/1.1 {estado}\r\nContent-Type: {tipo}; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\n\
+         {adjunto}Connection: close\r\n"
     );
     let largo = cuerpo.len();
     // `/corta/` corta la conexión la primera vez que se pide algo, y `/corta-siempre/`, todas.
@@ -84,6 +103,14 @@ fn atender(conexion: TcpStream, puerto: u16, anotadas: &Peticiones, responder: R
             &conexion,
             "{cabeceras}Transfer-Encoding: chunked\r\n\r\n{largo:x}\r\n{cuerpo}\r\n{fin}"
         )
+    } else if ruta.starts_with("/lento/") {
+        // Tarda segundo y medio en llegar entero.
+        let _ = write!(&conexion, "{cabeceras}Content-Length: {largo}\r\n\r\n");
+        for trozo in cuerpo.as_bytes().chunks(largo.div_ceil(10).max(1)) {
+            thread::sleep(Duration::from_millis(150));
+            let _ = (&conexion).write_all(trozo);
+        }
+        Ok(())
     } else if ruta.ends_with("?sin-longitud") {
         write!(&conexion, "{cabeceras}\r\n{cuerpo}")
     } else {
@@ -140,21 +167,31 @@ impl Navegador {
         let perfil = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("fallos-{nombre}-{}", std::process::id()));
         std::fs::create_dir_all(&perfil).unwrap();
-        std::fs::write(perfil.join("ajustes.json"), r#"{"tema":"Claro","solo_https":false}"#).unwrap();
-        let proceso = Command::new(ejecutable())
+        std::fs::write(perfil.join("ajustes.json"), r#"{"tema":"Claro","solo_https":false,"restaurar_sesion":false}"#).unwrap();
+        let proceso = Self::lanzar(&servidor, &perfil, rutas, entorno);
+        Self { servidor, proceso, perfil }
+    }
+
+    /// Cierra el navegador y lo abre otra vez, con los datos que haya dejado y el mismo servidor.
+    pub fn reabrir(&mut self, rutas: &[&str], entorno: &[(&str, &str)]) {
+        self.terminar();
+        self.proceso = Self::lanzar(&self.servidor, &self.perfil, rutas, entorno);
+    }
+
+    fn lanzar(servidor: &Servidor, perfil: &Path, rutas: &[&str], entorno: &[(&str, &str)]) -> Child {
+        Command::new(ejecutable())
             .args(rutas.iter().map(|ruta| match ruta.strip_prefix("file:") {
                 // Una página del disco, que recibe el puerto para poder contar lo que le pasa.
                 Some(archivo) => format!("file:{archivo}?{}", servidor.puerto),
                 None => format!("http://127.0.0.1:{}{ruta}", servidor.puerto),
             }))
-            .env("NAVEGADOR_DATOS", &perfil)
+            .env("NAVEGADOR_DATOS", perfil)
             .env("RUSTNAV_FALLOS", "1")
             .envs(entorno.iter().copied())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(perfil.join("registro.txt")).unwrap())
             .spawn()
-            .unwrap();
-        Self { servidor, proceso, perfil }
+            .unwrap()
     }
 
     pub fn id(&self) -> u32 {
@@ -193,6 +230,10 @@ impl Navegador {
 
     /// Cierra la ventana como lo haría una persona: tiene que terminar sin ayuda y sin error.
     pub fn cerrar(mut self) {
+        self.terminar();
+    }
+
+    fn terminar(&mut self) {
         self.comprobar_abierto();
         let inicio = Instant::now();
         let mut avisos = 0;

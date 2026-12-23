@@ -47,7 +47,7 @@ use script_bindings::str::DOMString;
 use servo_arc::Arc as ServoArc;
 use style::parser::ParserContext;
 use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
-use style::properties::{ComputedValues, OwnedPropertyDeclarationId, PropertyDeclarationId};
+use style::properties::{CSSWideKeyword, ComputedValues, OwnedPropertyDeclarationId, PropertyDeclarationId};
 use style::selector_parser::PseudoElement;
 use style::shared_lock::StylesheetGuards;
 use style::values::animated::{Animate, Procedure};
@@ -71,7 +71,7 @@ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::element::Element;
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::node::NodeTraits;
+use crate::dom::node::{FlatTreeParent, Node, NodeTraits};
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::window::Window;
 use crate::layout_dom::ServoDangerousStyleElement;
@@ -229,7 +229,14 @@ impl KeyframeEffect {
         let Some(style) = style else {
             return;
         };
-        let resolved = self.resolve_with_style(&target, &style);
+        // `inherit` es el valor del padre, no el del propio elemento.
+        let parent_style = match target.upcast::<Node>().parent_in_flat_tree(cx.no_gc()) {
+            FlatTreeParent::Parent(parent) => parent
+                .downcast::<Element>()
+                .and_then(|parent| parent.style_without_reflow()),
+            _ => None,
+        };
+        let resolved = self.resolve_with_style(&target, &style, parent_style.as_ref());
         *self.resolved.borrow_mut() = Some(resolved);
     }
 
@@ -237,6 +244,7 @@ impl KeyframeEffect {
         &self,
         target: &Element,
         base: &ServoArc<ComputedValues>,
+        parent_style: Option<&ServoArc<ComputedValues>>,
     ) -> Vec<AnimatedProperty> {
         let document = target.owner_document();
         let window = document.window();
@@ -250,6 +258,17 @@ impl KeyframeEffect {
             ua_or_user: &ua_or_user,
         };
 
+        let inherits = |declaration: &PropertyDeclaration| {
+            let id = declaration.id();
+            match declaration.get_css_wide_keyword() {
+                Some(CSSWideKeyword::Inherit) => true,
+                Some(CSSWideKeyword::Unset) => {
+                    id.as_longhand().is_some_and(|longhand| longhand.inherited())
+                },
+                _ => false,
+            }
+        };
+
         let mut properties: Vec<AnimatedProperty> = Vec::new();
         for keyframe in self.keyframes.borrow().iter() {
             let mut block = PropertyDeclarationBlock::new();
@@ -261,10 +280,10 @@ impl KeyframeEffect {
             if block.is_empty() {
                 continue;
             }
-            let ids: Vec<OwnedPropertyDeclarationId> = block
+            let ids: Vec<(OwnedPropertyDeclarationId, bool)> = block
                 .declarations()
                 .iter()
-                .map(|declaration| declaration.id().to_owned())
+                .map(|declaration| (declaration.id().to_owned(), inherits(declaration)))
                 .collect();
             let style = stylist.compute_for_declarations::<ServoDangerousStyleElement<'_>>(
                 &guards,
@@ -280,8 +299,12 @@ impl KeyframeEffect {
                 CompositeOperationOrAuto::Add => CompositeOperation::Add,
                 CompositeOperationOrAuto::Accumulate => CompositeOperation::Accumulate,
             };
-            for id in ids {
-                let Some(value) = AnimationValue::from_computed_values(id.as_borrowed(), &style)
+            for (id, inherits) in ids {
+                let style = match parent_style {
+                    Some(parent_style) if inherits => parent_style,
+                    _ => &style,
+                };
+                let Some(value) = AnimationValue::from_computed_values(id.as_borrowed(), style)
                 else {
                     continue;
                 };

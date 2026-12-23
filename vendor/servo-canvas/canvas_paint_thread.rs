@@ -287,6 +287,7 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
+                // Cambio local de Oxido: imágenes de medidas o posición con decimales.
                 let region = source_rect.round_out();
                 let snapshot = self
                     .canvas(canvas_id)

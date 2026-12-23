@@ -1008,7 +1008,6 @@ impl HTMLScriptElement {
 
         // Step 2. If el's preparation-time document is not equal to document, then return.
         if *doc != *self.preparation_time_document.get().unwrap() {
-            debug!("Script de otro documento: no se ejecuta");
             return;
         }
 
@@ -1021,7 +1020,6 @@ impl HTMLScriptElement {
         let script = match result {
             // Step 4. If el's result is null, then fire an event named error at el, and return.
             Err(_) => {
-                debug!("Script sin resultado: {}", self.upcast::<Element>().get_string_attribute(&local_name!("src")));
                 self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
                 return;
             },
@@ -1070,7 +1068,6 @@ impl HTMLScriptElement {
             Script::Module(module_tree) => {
                 // TODO Step 6."module".1. Assert: document's currentScript attribute is null.
                 document.set_current_script(None);
-                debug!("Se ejecuta el módulo: {}", self.upcast::<Element>().get_string_attribute(&local_name!("src")));
 
                 // Step 6."module".2. Run the module script given by el's result.
                 self.owner_global()

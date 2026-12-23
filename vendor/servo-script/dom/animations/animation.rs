@@ -157,10 +157,6 @@ impl Animation {
         reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited()), global, proto)
     }
 
-    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
-        Self::new_with_proto(cx, global, None)
-    }
-
     /// El objeto de una transición o animación CSS.
     pub(crate) fn new_for_css(
         cx: &mut JSContext,

@@ -37,6 +37,13 @@ NativeWindow11Win32::~NativeWindow11Win32()
     SafeRelease(mVisual);
 }
 
+// Cambio local de Oxido: la aplicacion lo pide con una propiedad de la ventana.
+bool NativeWindow11Win32::wantsTransparency() const
+{
+    return !mDirectComposition && !mTransparencyFailed && getNativeWindow() != nullptr &&
+           ::GetPropW(getNativeWindow(), L"RustNav.Transparente") != nullptr;
+}
+
 bool NativeWindow11Win32::initialize()
 {
     return true;
@@ -64,6 +71,21 @@ HRESULT NativeWindow11Win32::createSwapChain(ID3D11Device *device,
         height == 0)
     {
         return E_INVALIDARG;
+    }
+
+    // Cambio local de Oxido: si no se puede, se sigue como siempre.
+    if (wantsTransparency())
+    {
+        mDirectComposition = true;
+        HRESULT result =
+            createSwapChain(device, factory, format, width, height, samples, swapChain);
+        if (SUCCEEDED(result))
+        {
+            commitChange();
+            return result;
+        }
+        mDirectComposition  = false;
+        mTransparencyFailed = true;
     }
 
     if (mDirectComposition)

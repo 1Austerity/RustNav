@@ -24,7 +24,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::{Sender, unbounded};
 use cssparser::SourceLocation;
 use dom_struct::dom_struct;
-use embedder_traits::user_contents::UserScript;
+use embedder_traits::user_contents::{UserContentManagerId, UserScript};
 use embedder_traits::{
     AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
     SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
@@ -83,7 +83,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
-use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
 #[cfg(feature = "webgl")]
@@ -116,6 +116,7 @@ use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::Fram
 use crate::dom::bindings::codegen::Bindings::IdleDeadlineBinding::{
     IdleRequestCallback, IdleRequestOptions,
 };
+use crate::dom::window::printing::PrintingState;
 use crate::dom::window::idledeadline::{IDLE_DELAY, IdleCallback};
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentVisibilityState;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
@@ -148,7 +149,10 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues, JSTraceable};
 use crate::dom::bindings::utils::GlobalStaticData;
-use crate::dom::bindings::weakref::DOMTracker;
+use crate::dom::bindings::weakref::{DOMTracker, WeakRef};
+use crate::dom::audio::audioworklet::AudioWorkletNodeId;
+use crate::dom::audio::audioworkletnode::AudioWorkletNode;
+use crate::dom::media::mediarecorder::{MediaRecorder, MediaRecorderId};
 #[cfg(feature = "bluetooth")]
 use crate::dom::bluetooth::BluetoothExtraPermissionData;
 use crate::dom::closewatchermanager::CloseWatcherManager;
@@ -368,6 +372,10 @@ pub(crate) struct Window {
     #[no_trace]
     viewport_details_at_last_resize_steps: Cell<ViewportDetails>,
 
+    /// Cambio local de Oxido: ver printing.rs.
+    #[no_trace]
+    printing: PrintingState,
+
     /// Parent id associated with this page, if any.
     #[no_trace]
     parent_info: Option<PipelineId>,
@@ -456,6 +464,13 @@ pub(crate) struct Window {
     /// <https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet>
     paint_worklet: MutNullableDom<Worklet>,
 
+    /// Cambio local de Oxido: los nodos a los que hay que avisar si falla su código.
+    audio_worklet_nodes:
+        DomRefCell<HashMapTracedValues<AudioWorkletNodeId, WeakRef<AudioWorkletNode>>>,
+
+    /// Cambio local de Oxido: los que están grabando. Siguen vivos aunque la página los suelte.
+    media_recorders: DomRefCell<Vec<Dom<MediaRecorder>>>,
+
     /// Flag to identify whether mutation observers are present(true)/absent(false)
     exists_mut_observer: Cell<bool>,
 
@@ -468,6 +483,12 @@ pub(crate) struct Window {
     #[no_trace]
     #[conditional_malloc_size_of]
     user_scripts: Rc<Vec<UserScript>>,
+
+    /// Cambio local de Oxido: de dónde salen los scripts y estilos del navegador en esta página,
+    /// para que sus marcos tengan los mismos.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Just a number"]
+    user_content_manager_id: Cell<Option<UserContentManagerId>>,
 
     /// Window's GL context from application
     #[no_trace]
@@ -920,6 +941,14 @@ impl Window {
         &self.user_scripts
     }
 
+    pub(crate) fn user_content_manager_id(&self) -> Option<UserContentManagerId> {
+        self.user_content_manager_id.get()
+    }
+
+    pub(crate) fn set_user_content_manager_id(&self, id: Option<UserContentManagerId>) {
+        self.user_content_manager_id.set(id);
+    }
+
     pub(crate) fn get_player_context(&self) -> WindowGLContext {
         self.player_context.clone()
     }
@@ -1021,7 +1050,7 @@ impl Window {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#cannot-show-simple-dialogs>
-    fn cannot_show_simple_dialogs(&self) -> bool {
+    pub(super) fn cannot_show_simple_dialogs(&self) -> bool {
         // Step 1: If the active sandboxing flag set of window's associated Document has
         // the sandboxed modals flag set, then return true.
         if self
@@ -1501,6 +1530,19 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.stop_loading(cx);
     }
 
+    /// Cambio local de Oxido: <https://html.spec.whatwg.org/multipage/#dom-print>
+    fn Print(&self) {
+        let document = self.Document();
+        if !document.is_fully_active() {
+            return;
+        }
+        if document.ReadyState() == DocumentReadyState::Complete {
+            self.request_printing();
+        } else {
+            document.set_print_when_loaded();
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-window-focus>
     fn Focus(&self, cx: &mut JSContext) {
         // Step 1. Let current be this's navigable.
@@ -1603,6 +1645,12 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-close>
     fn Close(&self, cx: &mut JSContext) {
+        // Cambio local de Oxido: las páginas cierran su ventana nada más llamar a `print()`, que en
+        // otros navegadores no vuelve hasta que se ha impreso.
+        if self.close_after_printing() {
+            return;
+        }
+
         // Step 1. Let thisTraversable be this's navigable.
         let window_proxy = match self.window_proxy.get() {
             Some(proxy) => proxy,
@@ -2639,6 +2687,43 @@ impl Window {
     }
 
     // https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet
+    /// Cambio local de Oxido.
+    pub(crate) fn track_audio_worklet_node(&self, id: AudioWorkletNodeId, node: &AudioWorkletNode) {
+        let mut nodes = self.audio_worklet_nodes.borrow_mut();
+        nodes.0.retain(|_, node| node.is_alive());
+        nodes.insert(id, WeakRef::new(node));
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn track_media_recorder(&self, recorder: &MediaRecorder) {
+        let mut recorders = self.media_recorders.borrow_mut();
+        if !recorders.iter().any(|other| **other == *recorder) {
+            recorders.push(Dom::from_ref(recorder));
+        }
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn untrack_media_recorder(&self, recorder: &MediaRecorder) {
+        self.media_recorders
+            .borrow_mut()
+            .retain(|other| **other != *recorder);
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn media_recorder(&self, id: MediaRecorderId) -> Option<DomRoot<MediaRecorder>> {
+        let recorders = self.media_recorders.borrow();
+        let recorder = recorders.iter().find(|recorder| recorder.id() == id)?;
+        Some(DomRoot::from_ref(&**recorder))
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn audio_worklet_node(
+        &self,
+        id: AudioWorkletNodeId,
+    ) -> Option<DomRoot<AudioWorkletNode>> {
+        self.audio_worklet_nodes.borrow().get(&id)?.root()
+    }
+
     pub(crate) fn paint_worklet(&self, cx: &mut JSContext) -> DomRoot<Worklet> {
         self.paint_worklet.or_init(|| self.new_paint_worklet(cx))
     }
@@ -3149,6 +3234,12 @@ impl Window {
             return;
         }
 
+        // Cambio local de Oxido.
+        if self.has_stopped_waiting_for_printing() {
+            self.resolve_pending_screenshot_readiness_requests();
+            return;
+        }
+
         let document = self.Document();
         if document.ReadyState() != DocumentReadyState::Complete {
             return;
@@ -3176,9 +3267,7 @@ impl Window {
             return;
         }
 
-        if !self.pending_layout_images.borrow().is_empty() ||
-            !self.pending_images_for_rasterization.borrow().is_empty()
-        {
+        if self.has_pending_layout_images() {
             return;
         }
 
@@ -3187,9 +3276,18 @@ impl Window {
             return;
         }
 
+        self.resolve_pending_screenshot_readiness_requests();
+    }
+
+    pub(super) fn has_pending_layout_images(&self) -> bool {
+        !self.pending_layout_images.borrow().is_empty() ||
+            !self.pending_images_for_rasterization.borrow().is_empty()
+    }
+
+    fn resolve_pending_screenshot_readiness_requests(&self) {
         // When all these conditions are met, notify the Constellation that we are ready to
         // have our screenshot taken, when the given layout Epoch has been rendered.
-        let epoch = document.current_rendering_epoch();
+        let epoch = self.Document().current_rendering_epoch();
         let pipeline_id = self.pipeline_id();
         debug!("Ready to take screenshot of {pipeline_id:?} at epoch={epoch:?}");
 
@@ -3412,6 +3510,19 @@ impl Window {
         self.layout
             .borrow()
             .query_box_areas(node.to_trusted_node_address(), area)
+    }
+
+    /// Cambio local de Oxido: los rectángulos de una parte de un nodo de texto.
+    pub(crate) fn text_areas_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        range: RangeAny<Utf32CodeUnits>,
+    ) -> CSSPixelRectVec {
+        self.layout_reflow(cx, QueryMsg::BoxAreas);
+        self.layout
+            .borrow()
+            .query_text_areas(node.to_trusted_node_address(), range)
     }
 
     pub(crate) fn client_rect_query(&self, cx: &mut JSContext, node: &Node) -> Rect<i32, CSSPixel> {
@@ -3863,6 +3974,14 @@ impl Window {
         self.pending_media_query_evaluation.set(true);
     }
 
+    pub(super) fn set_pending_media_query_evaluation(&self) {
+        self.pending_media_query_evaluation.set(true);
+    }
+
+    pub(super) fn printing_state(&self) -> &PrintingState {
+        &self.printing
+    }
+
     /// Returns true and clears the flag if a media-feature change has
     /// occurred since the last call.
     pub(crate) fn take_pending_media_query_evaluation(&self) -> bool {
@@ -3949,10 +4068,16 @@ impl Window {
             return false;
         };
 
+        // Cambio local de Oxido: las páginas no saben que el papel mide otra cosa.
+        if self.is_printing() {
+            return true;
+        }
+
         // The viewport was already updated in `add_resize_event`, so these steps
         // only fire the event, and only if the viewport differs from the last one.
         let current_viewport = self.viewport_details();
         if current_viewport == self.viewport_details_at_last_resize_steps.get() {
+            self.pending_media_query_evaluation.set(true);
             return false;
         }
         self.viewport_details_at_last_resize_steps
@@ -4529,6 +4654,7 @@ impl Window {
             bluetooth_extra_permission_data: BluetoothExtraPermissionData::new(),
             unhandled_resize_event: Default::default(),
             viewport_details_at_last_resize_steps: Cell::new(viewport_details),
+            printing: Default::default(),
             viewport_details: Cell::new(viewport_details),
             layout_blocker: Cell::new(LayoutBlocker::WaitingForParse),
             current_state: Cell::new(WindowState::Alive),
@@ -4557,9 +4683,12 @@ impl Window {
             local_script_source,
             test_worklet: Default::default(),
             paint_worklet: Default::default(),
+            audio_worklet_nodes: Default::default(),
+            media_recorders: Default::default(),
             exists_mut_observer: Cell::new(false),
             paint_api,
             user_scripts,
+            user_content_manager_id: Default::default(),
             player_context,
             throttled: Cell::new(false),
             next_scroll_has_direction: Default::default(),

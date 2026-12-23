@@ -29,7 +29,10 @@ use timers::TimerScheduler;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::WebGPUMsg;
 
+use crate::dom::media::mediarecorder::{MediaRecorderId, MediaRecorderNotice};
 use crate::dom::WorkletExecutor;
+use crate::dom::audioworklet::AudioWorkletNodeId;
+use crate::dom::bindings::error::ErrorInfo;
 use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::bindings::trace::CustomTraceable;
 use crate::dom::csp::Violation;
@@ -98,6 +101,8 @@ impl MixedMessage {
                 ScriptThreadMessage::ReportCSSError(id, ..) => Some(*id),
                 ScriptThreadMessage::Reload(id, ..) => Some(*id),
                 ScriptThreadMessage::PaintMetric(id, ..) => Some(*id),
+                // Cambio local de Oxido: la impresión.
+                ScriptThreadMessage::Print(id, ..) => Some(*id),
                 ScriptThreadMessage::ExitFullScreen(id, ..) => Some(*id),
                 ScriptThreadMessage::MediaSessionAction(..) => None,
                 #[cfg(feature = "webgpu")]
@@ -130,6 +135,8 @@ impl MixedMessage {
                 MainThreadScriptMsg::NavigationResponse { pipeline_id, .. } => Some(*pipeline_id),
                 MainThreadScriptMsg::WorkletLoaded(pipeline_id) => Some(*pipeline_id),
                 MainThreadScriptMsg::RegisterPaintWorklet { pipeline_id, .. } => Some(*pipeline_id),
+                MainThreadScriptMsg::AudioProcessorError { pipeline_id, .. } |
+                MainThreadScriptMsg::MediaRecorderNotice { pipeline_id, .. } => Some(*pipeline_id),
                 MainThreadScriptMsg::Inactive => None,
                 MainThreadScriptMsg::WakeUp => None,
                 MainThreadScriptMsg::ForwardEmbedderControlResponseFromFileManager(
@@ -172,6 +179,18 @@ pub(crate) enum MainThreadScriptMsg {
         name: Atom,
         properties: Vec<Atom>,
         painter: Box<dyn Painter>,
+    },
+    /// Cambio local de Oxido: ha fallado el código de un `AudioWorkletNode`.
+    AudioProcessorError {
+        pipeline_id: PipelineId,
+        node: AudioWorkletNodeId,
+        error: ErrorInfo,
+    },
+    /// Cambio local de Oxido: el hilo que graba para un `MediaRecorder` tiene algo que contar.
+    MediaRecorderNotice {
+        pipeline_id: PipelineId,
+        recorder: MediaRecorderId,
+        notice: MediaRecorderNotice,
     },
     /// A task related to a not fully-active document has been throttled.
     Inactive,

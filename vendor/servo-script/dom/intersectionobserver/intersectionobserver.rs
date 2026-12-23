@@ -463,27 +463,43 @@ impl IntersectionObserver {
                     if !entry.IsIntersecting() {
                         continue;
                     }
-                    let target = entry.Target();
-                    if let Some(image) = target.downcast::<HTMLImageElement>() {
-                        image.resume_lazy_load(cx);
-                        continue;
-                    }
-                    let Some(iframe) = target.downcast::<HTMLIFrameElement>() else {
-                        continue;
-                    };
-                    // Step 2. If resumptionSteps is null, then continue.
-                    if !iframe.has_lazy_load_resumption_steps() {
-                        continue;
-                    }
-                    // Step 3. Stop intersection-observing entry.target.
-                    target
-                        .owner_document()
-                        .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), &target);
-                    // Steps 4-5. Set the resumption steps to null and invoke them.
-                    iframe.resume_lazy_load(cx);
+                    Self::load_lazy_element(cx, &entry.Target());
                 }
             },
         }
+    }
+
+    /// Cambio local de Oxido: carga ya todo lo que espera a estar cerca de la pantalla.
+    pub(crate) fn load_all_lazy_elements(&self, cx: &mut JSContext) {
+        let targets: Vec<_> = self
+            .observation_targets
+            .borrow()
+            .iter()
+            .map(|target| target.as_rooted())
+            .collect();
+        for target in targets {
+            Self::load_lazy_element(cx, &target);
+        }
+    }
+
+    fn load_lazy_element(cx: &mut JSContext, target: &Element) {
+        if let Some(image) = target.downcast::<HTMLImageElement>() {
+            image.resume_lazy_load(cx);
+            return;
+        }
+        let Some(iframe) = target.downcast::<HTMLIFrameElement>() else {
+            return;
+        };
+        // Step 2. If resumptionSteps is null, then continue.
+        if !iframe.has_lazy_load_resumption_steps() {
+            return;
+        }
+        // Step 3. Stop intersection-observing entry.target.
+        target
+            .owner_document()
+            .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), target);
+        // Steps 4-5. Set the resumption steps to null and invoke them.
+        iframe.resume_lazy_load(cx);
     }
 
     /// Connect the observer itself into owner doc if it is unconnected.

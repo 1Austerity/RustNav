@@ -171,6 +171,8 @@ impl HTMLStyleElement {
             shared_lock,
             media: mq,
             disabled: AtomicBool::new(false),
+            // Cambio local de Oxido: dónde está la hoja, para `@scope` sin raíz.
+            implicit_scope_root: Default::default(),
         });
 
         // From here we differ from the spec. Since we have a cache,
@@ -290,6 +292,7 @@ impl HTMLStyleElement {
                     .disabled
                     .load(Ordering::SeqCst),
             ),
+            implicit_scope_root: Default::default(),
         });
 
         Some(stylesheet_with_owned_contents)

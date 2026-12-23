@@ -512,6 +512,7 @@ impl Device {
                 | SystemColor::Inactiveborder
                 | SystemColor::Threeddarkshadow
                 | SystemColor::Threedshadow
+                // Cambio local de Oxido: los colores de sistema que fijan CSS Color 4 y los demás navegadores.
                 | SystemColor::Windowframe => srgb(0, 0, 0),
                 SystemColor::Buttonface
                 // Deprecated system colors (CSS Color 4) mapped to Buttonface.

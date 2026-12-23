@@ -352,6 +352,7 @@ impl PaintRenderingContext2DMethods<crate::DomTypeHolder> for PaintRenderingCont
             .ellipse(x, y, rx, ry, rotation, start, end, ccw)
     }
 
+    // Cambio local de Oxido: lo mismo que en `canvasrenderingcontext2d.rs`.
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
     fn ImageSmoothingQuality(&self) -> ImageSmoothingQuality {
         self.canvas_state.image_smoothing_quality()

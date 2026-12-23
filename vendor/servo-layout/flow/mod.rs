@@ -54,7 +54,7 @@ use crate::sizing::{
     SizeConstraint, Sizes, compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{
-    AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
+    AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
 };
 mod columns;
 mod construct;
@@ -1991,6 +1991,31 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         || None, /* ratio_dependent_block_size */
     );
 
+    // Cambio local de Oxido: los límites de la altura pasan al ancho automático por la proporción.
+    // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-size-transfers>
+    let inline_size = match preferred_aspect_ratio {
+        Some(ratio)
+            if content_box_sizes.inline.preferred.is_initial() &&
+                content_box_sizes.block.preferred.is_initial() &&
+                justify_self == AlignFlags::NORMAL &&
+                context.is_none_or(|context| !context.is_replaced()) =>
+        {
+            let transfer = |size: &Size<Au>| {
+                size.maybe_resolve_extrinsic(block_stretch_size)
+                    .map(|size| ratio.compute_dependent_size(LogicalAxis::Inline, size))
+            };
+            let limit = |size: &Size<Au>| size.maybe_resolve_extrinsic(inline_stretch_size);
+            let (min, max) = (&content_box_sizes.inline.min, &content_box_sizes.inline.max);
+            let transferred_min = transfer(&content_box_sizes.block.min)
+                .unwrap_or_default()
+                .min(limit(max).unwrap_or(MAX_AU));
+            let transferred_max = transfer(&content_box_sizes.block.max)
+                .map(|size| size.max(limit(min).unwrap_or_default()));
+            inline_size.clamp_between_extremums(transferred_min, transferred_max)
+        },
+        _ => inline_size,
+    };
+
     // If there is a preferred aspect ratio, adjust `tentative_block_size` for margin collapse
     // purposes, and `block_size_for_children` so that children can resolve block percentages.
     if let Some(ratio_dependent_block_size) =
@@ -2589,6 +2614,25 @@ impl IndependentFormattingContext {
             is_table,
             || None, /* ratio_dependent_block_size */
         );
+
+        // Cambio local de Oxido: lo que hay dentro puede medir un tanto por ciento de la altura que
+        // sale de la proporción.
+        if let Some(ratio_dependent_block_size) =
+            compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size)
+        {
+            tentative_block_size = SizeConstraint::Definite(
+                content_box_sizes_and_pbm.content_box_sizes.block.resolve(
+                    LogicalAxis::Block,
+                    automatic_block_size,
+                    Au::zero,
+                    block_stretch_size,
+                    ContentSizes::default,
+                    is_table,
+                    || Some(ratio_dependent_block_size),
+                ),
+            );
+            has_quirky_block_size = false;
+        }
 
         let containing_block_for_children = ContainingBlock {
             size: if has_quirky_block_size {

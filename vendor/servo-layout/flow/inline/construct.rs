@@ -27,14 +27,17 @@ use super::{
 use crate::cell::ArcRefCell;
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, NodeExt};
-use crate::dom_traversal::{BoxTreeString, NodeAndStyleInfo};
+use crate::PropagatedBoxTreeData;
+use crate::dom_traversal::{
+    BoxTreeString, Contents, NodeAndStyleInfo, NonReplacedContents, PseudoElementContentItem,
+};
 use crate::flow::BlockLevelBox;
 use crate::flow::float::FloatBox;
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::flow::inline::text_transform::{OffsetMap, TextTransformationIterator};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::positioned::AbsolutelyPositionedBox;
-use crate::style_ext::ComputedValuesExt;
+use crate::style_ext::{ComputedValuesExt, DisplayInside};
 
 #[derive(Default)]
 pub(crate) struct InlineFormattingContextBuilder {
@@ -371,6 +374,44 @@ impl InlineFormattingContextBuilder {
 
         // Push the first-letter text into an anonymous box with the `::first-letter` style.
         let box_slot = first_letter_info.node.box_slot();
+
+        // Cambio local de Oxido: una primera letra con `float` (la capitular de muchos artículos) es
+        // una caja flotante de verdad.
+        // https://drafts.csswg.org/css-pseudo/#first-letter-styling
+        if first_letter_info.style.get_box().float.is_floating() {
+            let contents = NonReplacedContents::OfPseudoElement(vec![
+                PseudoElementContentItem::Text(text[first_letter_range.clone()].to_owned()),
+            ]);
+            let float_box = self.push_float_box(
+                || {
+                    ArcRefCell::new(FloatBox::construct(
+                        layout_context,
+                        &first_letter_info,
+                        DisplayInside::Flow {
+                            is_list_item: false,
+                        },
+                        Contents::NonReplaced(contents),
+                        PropagatedBoxTreeData::default(),
+                    ))
+                },
+                None,
+            );
+            box_slot.set(LayoutBox::InlineLevel(float_box));
+            self.should_process_first_letter = false;
+            let end = first_letter_range_u32.end;
+            let remaining_selection_range = selection.and_then(|range| {
+                range
+                    .intersect(RangeAny::new(Some(end), range.end()))
+                    .map(|range| range.map(|offset| offset - end))
+            });
+            self.push_text(
+                Cow::Borrowed(&text[first_letter_range.end..]).into(),
+                info,
+                remaining_selection_range,
+            );
+            return true;
+        }
+
         let inline_item = self.start_inline_box(
             || ArcRefCell::new(InlineBox::new(&first_letter_info, layout_context)),
             None,

@@ -30,6 +30,7 @@ use js::jsval::JSVal;
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{
+    StructureChange,
     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
     ScrollContainerQueryFlags, StyleData, TextAreaSize, with_layout_state,
 };
@@ -43,6 +44,7 @@ use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::KeyframeEf
 use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::DomObject;
+use selectors::OpaqueElement;
 use selectors::attr::CaseSensitivity;
 use selectors::matching::ElementSelectorFlags;
 use selectors::parser::SelectorList;
@@ -127,13 +129,14 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
     CustomElementState, is_valid_custom_element_name,
 };
 use crate::dom::document::Document;
-use crate::dom::document::focus::FocusableArea;
+use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::domrect::DOMRect;
 use crate::dom::domrectlist::DOMRectList;
@@ -422,6 +425,144 @@ impl Element {
                 doc.note_dirty_element(no_gc, self);
                 restyle.damage.insert(RestyleDamage::reconstruct());
             },
+        }
+    }
+
+    /// Cambio local de Oxido: vuelve a calcular el estilo del elemento y de todo lo que contiene,
+    /// sin rehacer las cajas de lo que quede igual.
+    pub(crate) fn restyle_subtree(&self, no_gc: &NoGC) {
+        if !self.upcast::<Node>().is_connected() {
+            return;
+        }
+        let document = self.node.owner_document_unrooted(no_gc);
+        document
+            .ensure_pending_restyle(self)
+            .hint
+            .insert(RestyleHint::restyle_subtree());
+        document.note_dirty_element(no_gc, self);
+    }
+
+    /// Cambio local de Oxido: solo sirve para comparar, nadie sigue este puntero.
+    #[expect(unsafe_code)]
+    pub(crate) fn to_opaque_element(&self) -> OpaqueElement {
+        OpaqueElement::new(unsafe { &*(self.upcast::<Node>().to_opaque().0 as *const ()) })
+    }
+
+    fn restyle_siblings_from(no_gc: &NoGC, first: &Node) {
+        for sibling in first.inclusively_following_siblings_unrooted(no_gc) {
+            if let Some(element) = sibling.downcast::<Element>() {
+                element.restyle_subtree(no_gc);
+                element.note_relative_selector_structure_change(no_gc, StructureChange::Position);
+            }
+        }
+    }
+
+    /// Cambio local de Oxido: avisa a quien dependa de este elemento por un selector `:has()`.
+    fn note_relative_selector_structure_change(&self, no_gc: &NoGC, change: StructureChange) {
+        if self.get_selector_flags().intersects(
+            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+        ) {
+            self.upcast::<Node>()
+                .note_relative_selector_structure_change(no_gc, change);
+        }
+    }
+
+    /// Cambio local de Oxido: recalcula los hijos que dependen de su posición, o de sus hermanos,
+    /// cuando se añade o se quita uno. Con lo que contienen, porque el selector puede seguir
+    /// hacia dentro (`a + b c`). Lo usa también [`ShadowRoot`], cuyos hijos lo apuntan aquí.
+    pub(crate) fn restyle_for_children_mutation(
+        &self,
+        no_gc: &NoGC,
+        mutation: &ChildrenMutation,
+    ) {
+        if matches!(mutation, ChildrenMutation::ChangeText) {
+            return;
+        }
+        let flags = self.get_selector_flags();
+        if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
+            // All children of this node need to be restyled when any child changes.
+            self.restyle_subtree(no_gc);
+            for child in self.upcast::<Node>().children_unrooted(no_gc) {
+                if let Some(child) = child.downcast::<Element>() {
+                    child.note_relative_selector_structure_change(no_gc, StructureChange::Position);
+                }
+            }
+            return;
+        }
+        if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
+            let Some(next_child) = mutation.next_child()
+        {
+            Self::restyle_siblings_from(no_gc, next_child);
+        }
+        if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) &&
+            let Some(child) = mutation.modified_edge_element(no_gc) &&
+            let Some(element) = child.downcast::<Element>()
+        {
+            element.restyle_subtree(no_gc);
+            element.note_relative_selector_structure_change(no_gc, StructureChange::Position);
+        }
+    }
+
+    /// Cambio local de Oxido: lo que depende de que este elemento esté vacío (`:empty`), cuando
+    /// puede haber dejado de estarlo o haber pasado a estarlo.
+    fn restyle_for_empty_mutation(&self, no_gc: &NoGC, mutation: &ChildrenMutation) {
+        if !self
+            .get_selector_flags()
+            .intersects(ElementSelectorFlags::HAS_EMPTY_SELECTOR)
+        {
+            return;
+        }
+        let counts = |node: &Node| {
+            node.is::<Element>() ||
+                node.downcast::<Text>()
+                    .is_some_and(|text| !text.upcast::<CharacterData>().data().is_empty())
+        };
+        // Con algo más dentro, antes y después, no estaba vacío ni lo está ahora.
+        let previous = |node: &Node| {
+            node.inclusively_preceding_siblings_unrooted(no_gc)
+                .any(|node| counts(&node))
+        };
+        let next = |node: &Node| {
+            node.inclusively_following_siblings_unrooted(no_gc)
+                .any(|node| counts(&node))
+        };
+        let has_other_content = match *mutation {
+            ChildrenMutation::Append { prev } => previous(prev),
+            ChildrenMutation::Prepend { next: node } => next(node),
+            ChildrenMutation::Insert { prev, next: node } => previous(prev) || next(node),
+            ChildrenMutation::Replace { prev, next: node } => {
+                prev.is_some_and(previous) || node.is_some_and(next)
+            },
+            ChildrenMutation::ReplaceAll => false,
+            ChildrenMutation::ChangeText => self
+                .upcast::<Node>()
+                .children_unrooted(no_gc)
+                .filter(|node| counts(node))
+                .nth(1)
+                .is_some(),
+        };
+        if has_other_content {
+            return;
+        }
+
+        self.restyle_subtree(no_gc);
+        self.note_relative_selector_structure_change(no_gc, StructureChange::Emptiness);
+        let node = self.upcast::<Node>();
+        let Some(parent) = node.GetParentNode() else {
+            return;
+        };
+        let parent = match parent.downcast::<ShadowRoot>() {
+            Some(shadow_root) => shadow_root.Host(),
+            None => match DomRoot::downcast::<Element>(parent) {
+                Some(parent) => parent,
+                None => return,
+            },
+        };
+        let parent_flags = parent.get_selector_flags();
+        if parent_flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF) {
+            parent.restyle_subtree(no_gc);
+        } else if parent_flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
+            Self::restyle_siblings_from(no_gc, node);
         }
     }
 
@@ -5765,6 +5906,11 @@ impl VirtualMethods for Element {
 
         self.register_current_id_and_name_attribute(cx);
 
+        // Cambio local de Oxido.
+        if self.has_attribute(&local_name!("autofocus")) {
+            DocumentFocusHandler::queue_autofocus(self);
+        }
+
         // Cambio local de Oxido: retoma las animaciones que se quedaron esperando.
         if self.rare_data().as_ref().is_some_and(|data| !data.script_animations.is_empty()) {
             let document = self.owner_document();
@@ -5860,26 +6006,8 @@ impl VirtualMethods for Element {
             s.children_changed(cx, mutation);
         }
 
-        let flags = self.get_selector_flags();
-        if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
-            // All children of this node need to be restyled when any child changes.
-            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
-        } else {
-            if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
-                let Some(next_child) = mutation.next_child()
-            {
-                for child in next_child.inclusively_following_siblings_unrooted(cx.no_gc()) {
-                    if child.is::<Element>() {
-                        child.dirty(cx.no_gc(), NodeDamage::Other);
-                    }
-                }
-            }
-            if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) &&
-                let Some(child) = mutation.modified_edge_element(cx.no_gc())
-            {
-                child.dirty(cx.no_gc(), NodeDamage::Other);
-            }
-        }
+        self.restyle_for_children_mutation(cx.no_gc(), mutation);
+        self.restyle_for_empty_mutation(cx.no_gc(), mutation);
     }
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {

@@ -567,6 +567,8 @@ pub enum SyncOperation {
     GetDatabases(
         GenericCallback<BackendResult<Vec<DatabaseInfo>>>,
         ImmutableOrigin,
+        // Cambio local de Oxido: para encontrar las que no están abiertas.
+        StorageProxyMap,
     ),
     /// Upgrades the version of the database
     UpgradeVersion(

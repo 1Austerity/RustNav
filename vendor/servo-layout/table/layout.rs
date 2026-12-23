@@ -1071,6 +1071,68 @@ impl<'a> TableLayout<'a> {
 
     /// This is an implementation of *Row layout (first pass)* from
     /// <https://drafts.csswg.org/css-tables/#row-layout>.
+    /// Cambio local de Oxido: maqueta el contenido de una celda. `block_size` es la altura contra la
+    /// que se resuelven los porcentajes de sus hijos, si ya se conoce.
+    fn layout_cell(
+        &self,
+        layout_context: &LayoutContext,
+        cell: &TableSlotCell,
+        coordinate: TableSlotCoordinates,
+        containing_block_for_table: &ContainingBlock,
+        block_size: SizeConstraint,
+    ) -> CellLayout {
+        let area = LogicalSides {
+            inline_start: coordinate.x,
+            inline_end: coordinate.x + cell.colspan,
+            block_start: coordinate.y,
+            block_end: coordinate.y + cell.rowspan,
+        };
+        let layout_style = cell.context.layout_style();
+        let border = self
+            .get_collapsed_border_widths_for_area(area)
+            .unwrap_or_else(|| {
+                layout_style.border_width(containing_block_for_table.style.writing_mode)
+            });
+        let padding: LogicalSides<Au> = layout_style
+            .padding(containing_block_for_table.style.writing_mode)
+            .percentages_relative_to(self.basis_for_cell_padding_percentage);
+        let padding_border_sums = LogicalVec2 {
+            inline: padding.inline_sum() + border.inline_sum(),
+            block: padding.block_sum() + border.block_sum(),
+        };
+        let border_spacing_spanned = self.table.border_spacing().inline * (cell.colspan - 1) as i32;
+
+        let mut total_cell_width = (coordinate.x..coordinate.x + cell.colspan)
+            .map(|column_index| self.distributed_column_widths[column_index])
+            .sum::<Au>() -
+            padding_border_sums.inline +
+            border_spacing_spanned;
+        total_cell_width = total_cell_width.max(Au::zero());
+
+        let preferred_aspect_ratio = cell.context.preferred_aspect_ratio(&padding_border_sums);
+        let containing_block_for_children = ContainingBlock {
+            size: ContainingBlockSize::new(total_cell_width, block_size),
+            style: &cell.context.base.style,
+        };
+
+        let mut positioning_context = PositioningContext::default();
+        let layout = cell.context.layout(
+            layout_context,
+            &mut positioning_context,
+            &containing_block_for_children,
+            containing_block_for_table,
+            preferred_aspect_ratio,
+            &LazySize::intrinsic(),
+        );
+
+        CellLayout {
+            layout,
+            padding,
+            border,
+            positioning_context,
+        }
+    }
+
     fn layout_cells_in_row(
         &mut self,
         layout_context: &LayoutContext,
@@ -1080,62 +1142,13 @@ impl<'a> TableLayout<'a> {
             let TableSlot::Cell(cell) = slot else {
                 return None;
             };
-
-            let cell = cell.borrow();
-            let area = LogicalSides {
-                inline_start: coordinate.x,
-                inline_end: coordinate.x + cell.colspan,
-                block_start: coordinate.y,
-                block_end: coordinate.y + cell.rowspan,
-            };
-            let layout_style = cell.context.layout_style();
-            let border = self
-                .get_collapsed_border_widths_for_area(area)
-                .unwrap_or_else(|| {
-                    layout_style.border_width(containing_block_for_table.style.writing_mode)
-                });
-            let padding: LogicalSides<Au> = layout_style
-                .padding(containing_block_for_table.style.writing_mode)
-                .percentages_relative_to(self.basis_for_cell_padding_percentage);
-            let padding_border_sums = LogicalVec2 {
-                inline: padding.inline_sum() + border.inline_sum(),
-                block: padding.block_sum() + border.block_sum(),
-            };
-            let border_spacing_spanned =
-                self.table.border_spacing().inline * (cell.colspan - 1) as i32;
-
-            let mut total_cell_width = (coordinate.x..coordinate.x + cell.colspan)
-                .map(|column_index| self.distributed_column_widths[column_index])
-                .sum::<Au>() -
-                padding_border_sums.inline +
-                border_spacing_spanned;
-            total_cell_width = total_cell_width.max(Au::zero());
-
-            let preferred_aspect_ratio = cell.context.preferred_aspect_ratio(&padding_border_sums);
-            let containing_block_for_children = ContainingBlock {
-                size: ContainingBlockSize::new(
-                    total_cell_width,          /* inline_size */
-                    SizeConstraint::default(), /* block_size */
-                ),
-                style: &cell.context.base.style,
-            };
-
-            let mut positioning_context = PositioningContext::default();
-            let layout = cell.context.layout(
+            Some(self.layout_cell(
                 layout_context,
-                &mut positioning_context,
-                &containing_block_for_children,
+                &cell.borrow(),
+                coordinate,
                 containing_block_for_table,
-                preferred_aspect_ratio,
-                &LazySize::intrinsic(),
-            );
-
-            Some(CellLayout {
-                layout,
-                padding,
-                border,
-                positioning_context,
-            })
+                SizeConstraint::default(),
+            ))
         };
 
         let job_sizes = self
@@ -1862,6 +1875,8 @@ impl<'a> TableLayout<'a> {
             row_fragment_layout.fragments.reserve(self.table.size.width);
             for column_index in column_indices {
                 self.do_final_cell_layout(
+                    layout_context,
+                    containing_block_for_children,
                     row_index,
                     column_index,
                     &table_and_track_dimensions,
@@ -1990,6 +2005,8 @@ impl<'a> TableLayout<'a> {
     #[expect(clippy::too_many_arguments)]
     fn do_final_cell_layout(
         &mut self,
+        layout_context: &LayoutContext,
+        containing_block_for_table: &ContainingBlock,
         row_index: usize,
         column_index: usize,
         dimensions: &TableAndTrackDimensions,
@@ -2009,7 +2026,7 @@ impl<'a> TableLayout<'a> {
             .or(row_group_positioning_context)
             .unwrap_or(positioning_context_for_table);
 
-        let layout = match self.cells_laid_out[row_index][column_index].take() {
+        let mut layout = match self.cells_laid_out[row_index][column_index].take() {
             Some(layout) => layout,
             None => {
                 return;
@@ -2040,9 +2057,39 @@ impl<'a> TableLayout<'a> {
             cell.colspan,
         );
         row_relative_cell_rect.start_corner -= row_fragment_layout.rect.start_corner;
-        let row_relative_cell_content_rect =
+        let mut row_relative_cell_content_rect =
             row_relative_cell_rect.deflate(&(layout.padding + layout.border));
+
+        // Cambio local de Oxido: las alturas en porcentaje de los hijos se resuelven contra la altura
+        // final de la celda, que hasta ahora no se conocía, si la celda o la tabla tienen una. Es lo
+        // que hacen los demás navegadores.
+        // https://drafts.csswg.org/css-tables/#row-layout
+        let has_block_size = |style: &ComputedValues| {
+            !style
+                .box_size(containing_block_for_table.style.writing_mode)
+                .block
+                .is_initial()
+        };
+        if layout.layout.depends_on_block_constraints &&
+            !is_collapsed &&
+            (has_block_size(cell.context.style()) || has_block_size(&self.table.style))
+        {
+            layout = self.layout_cell(
+                layout_context,
+                &cell,
+                TableSlotCoordinates::new(column_index, row_index),
+                containing_block_for_table,
+                SizeConstraint::Definite(row_relative_cell_content_rect.size.block),
+            );
+        }
+
+        if cell.context.style().get_box().position == Position::Relative {
+            row_relative_cell_content_rect.start_corner +=
+                relative_adjustement(cell.context.style(), containing_block_for_table);
+        }
+
         let mut fragment = cell.create_fragment(
+            layout_context,
             layout,
             row_relative_cell_content_rect,
             row_baseline,
@@ -2877,6 +2924,7 @@ impl TableSlotCell {
     #[expect(clippy::too_many_arguments)]
     fn create_fragment(
         &self,
+        layout_context: &LayoutContext,
         mut layout: CellLayout,
         cell_content_rect: LogicalRect<Au>,
         cell_baseline: Au,
@@ -2891,7 +2939,9 @@ impl TableSlotCell {
         let cell_style = self.context.style();
         let content_block_size = layout.layout.content_block_size;
         let align_offset = self.content_alignment().resolve_offset(
-            || cell_content_rect.size.block - content_block_size,
+            // Cambio local de Oxido: con hijos de altura en porcentaje el contenido puede no caber, y
+            // entonces empieza arriba.
+            || (cell_content_rect.size.block - content_block_size).max(Au::zero()),
             || {
                 cell_baseline -
                     (layout.padding.block_start + layout.border.block_start) -
@@ -2930,27 +2980,11 @@ impl TableSlotCell {
             false, /* is_line_box */
         );
 
-        // Adjust the static position of all absolute children based on the
-        // final content rect of this fragment. Note that we are not shifting by the position of the
-        // Anonymous fragment we use to shift content to the baseline.
-        //
-        // TODO(mrobinson): This is correct for absolutes that are direct children of the table
-        // cell, but wrong for absolute fragments that are more deeply nested in the hierarchy of
-        // fragments.
-        layout
-            .positioning_context
-            .adjust_static_position_of_hoisted_fragments(
-                &cell_content_rect,
-                containing_block.style.writing_mode,
-                PositioningContextLength::zero(),
-            );
-        positioning_context.append(layout.positioning_context);
-
         let specific_layout_info = (table_style.get_inherited_table().border_collapse ==
             BorderCollapse::Collapse)
             .then_some(SpecificLayoutInfo::TableCellWithCollapsedBorders);
 
-        BoxFragment::new(
+        let mut fragment = BoxFragment::new(
             base_fragment_info,
             cell_style.clone(),
             FragmentChildren::Logical(vec![FragmentAndLogicalRect::new(
@@ -2966,7 +3000,40 @@ impl TableSlotCell {
             ),
             specific_layout_info,
         )
-        .with_baselines(layout.layout.baselines)
+        .with_baselines(layout.layout.baselines);
+
+        // Cambio local de Oxido: los hijos absolutos sin posición quedan donde estaría su contenido,
+        // que `vertical-align` mueve, y una celda con `position: relative` contiene a los suyos.
+        layout
+            .positioning_context
+            .adjust_static_position_of_hoisted_fragments(
+                &align_fragment_rect,
+                containing_block.style.writing_mode,
+                PositioningContextLength::zero(),
+            );
+        if cell_style.establishes_containing_block_for_absolute_descendants(base_fragment_info.flags)
+        {
+            layout
+                .positioning_context
+                .layout_collected_children(layout_context, &mut fragment);
+        }
+
+        // Adjust the static position of all absolute children based on the
+        // final content rect of this fragment.
+        //
+        // TODO(mrobinson): This is correct for absolutes that are direct children of the table
+        // cell, but wrong for absolute fragments that are more deeply nested in the hierarchy of
+        // fragments.
+        layout
+            .positioning_context
+            .adjust_static_position_of_hoisted_fragments(
+                &cell_content_rect,
+                containing_block.style.writing_mode,
+                PositioningContextLength::zero(),
+            );
+        positioning_context.append(layout.positioning_context);
+
+        fragment
     }
 }
 

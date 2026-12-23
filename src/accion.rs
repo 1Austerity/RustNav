@@ -2,6 +2,7 @@
 
 use url::Url;
 
+use crate::descargas::Oferta;
 use crate::pestana::Contenido;
 
 pub enum Accion {
@@ -14,6 +15,8 @@ pub enum Accion {
     ReabrirCerrada(usize),
     Fijar(u64),
     BuscarPestanas,
+    /// Baja ahora las listas de filtros.
+    ActualizarFiltros,
     AlternarVerticales,
     Seleccionar(u64),
     SeleccionarIndice(usize),
@@ -44,11 +47,13 @@ pub enum Accion {
     BuscarSiguiente(i32),
     CerrarBusqueda,
     CapturaPantalla,
+    Imprimir,
+    CancelarImpresion,
     VerCodigo,
     GuardarPagina,
     Descargar(Url),
-    /// El usuario aceptó descargar un programa.
-    DescargaConfirmada(Url),
+    /// El usuario aceptó una descarga que necesitaba su permiso.
+    DescargaConfirmada(Oferta),
     BorrarDatos { historial: bool, cookies: bool, cache: bool },
     NuevaVentana,
     VentanaPrivada,

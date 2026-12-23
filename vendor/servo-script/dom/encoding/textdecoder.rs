@@ -109,6 +109,7 @@ impl TextDecoderMethods<crate::DomTypeHolder> for TextDecoder {
     fn Decode(
         &self,
         cx: &mut JSContext,
+        // Cambio local de Oxido: acepta memoria compartida.
         input: Option<MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer>,
         options: &TextDecodeOptions,
     ) -> Fallible<USVString> {

@@ -26,6 +26,7 @@ use crate::panner_node::{PannerNodeMessage, PannerNodeOptions};
 use crate::param::{Param, ParamRate, ParamType, UserAutomationEvent};
 use crate::stereo_panner::StereoPannerOptions;
 use crate::wave_shaper_node::{WaveShaperNodeMessage, WaveShaperNodeOptions};
+use crate::worklet_node::AudioWorkletNodeOptions;
 
 /// Information required to construct an audio node
 #[derive(MallocSizeOf)]
@@ -34,6 +35,7 @@ pub enum AudioNodeInit {
     BiquadFilterNode(BiquadFilterNodeOptions),
     AudioBuffer,
     AudioBufferSourceNode(AudioBufferSourceNodeOptions),
+    AudioWorkletNode(AudioWorkletNodeOptions),
     ChannelMergerNode(ChannelNodeOptions),
     ChannelSplitterNode,
     ConstantSourceNode(ConstantSourceNodeOptions),
@@ -62,6 +64,7 @@ pub enum AudioNodeType {
     BiquadFilterNode,
     AudioBuffer,
     AudioBufferSourceNode,
+    AudioWorkletNode,
     ChannelMergerNode,
     ChannelSplitterNode,
     ConstantSourceNode,
@@ -199,6 +202,14 @@ pub(crate) trait AudioNodeEngine: Send + AudioNodeCommon {
     fn is_finished(&self) -> bool {
         false
     }
+
+    /// Cambio local de Oxido: suena por su cuenta, aunque no le llegue nada.
+    fn is_active(&self) -> bool {
+        false
+    }
+
+    /// Cambio local de Oxido: si hay algo conectado a esa entrada durante este bloque.
+    fn set_input_connected(&mut self, _input: usize, _connected: bool) {}
 
     fn input_count(&self) -> u32 {
         1

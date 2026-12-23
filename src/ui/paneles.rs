@@ -265,11 +265,7 @@ pub fn sitio(ui: &mut Ui, c: &mut Contexto, p: &Paleta, visible: &str) {
     let Some(sitio) = direccion::sitio(&url) else {
         return;
     };
-    // Los permisos se guardan por anfitrión completo, con su «www.».
-    let anfitrion = url::Url::parse(&url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_default();
+    let origen = direccion::origen(&url).unwrap_or_default();
     panel(&respuesta, 320.0, RectAlign::BOTTOM_START, |ui| {
         relleno(ui, |ui| {
             titulo(ui, &sitio);
@@ -290,7 +286,7 @@ pub fn sitio(ui: &mut Ui, c: &mut Contexto, p: &Paleta, visible: &str) {
             ui.label(RichText::new(estado).color(color));
             ui.add(egui::Label::new(RichText::new(detalle).small().color(p.tenue)).wrap());
 
-            let prefijo = format!("{anfitrion}|");
+            let prefijo = format!("{origen}|");
             let mut permisos: Vec<String> = c
                 .almacen
                 .ajustes
@@ -593,6 +589,7 @@ pub fn menu_principal(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
             es_web,
             Accion::CapturaPantalla,
         );
+        entrada(ui, Icono::Imprimir, "Imprimir", "Ctrl+P", es_web, Accion::Imprimir);
         entrada(ui, Icono::Guardar, "Guardar la página", "Ctrl+S", es_web, Accion::GuardarPagina);
         entrada(ui, Icono::Codigo, "Ver el código", "Ctrl+U", es_web, Accion::VerCodigo);
         iconos::separador(ui, p);

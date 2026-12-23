@@ -99,6 +99,9 @@ package = "servo-storage-traits"
 [dependencies.tempfile]
 version = "3"
 
+[dependencies.url]
+version = "2.5"
+
 [dependencies.uuid]
 version = "1.23.3"
 features = [
@@ -106,16 +109,8 @@ features = [
     "v5",
 ]
 
-[dev-dependencies.profile]
-version = "=0.9.0"
-package = "servo-profile"
-
-[dev-dependencies.servo-default-resources]
-version = "=0.9.0"
-
-[dev-dependencies.url]
-version = "2.5"
-
+# Cambio local de Oxido: sin las dependencias de tests/ (servo-profile y servo-default-resources),
+# que impiden ejecutar desde aquí las pruebas de la propia librería: cargo test -p servo-storage --lib
 [lints.clippy]
 manual_string_new = "warn"
 

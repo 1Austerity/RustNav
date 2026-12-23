@@ -12,7 +12,7 @@ use windows::core::{Error, Interface, Result};
 use crate::Libre;
 
 pub(crate) struct Grafica {
-    dispositivo: ID3D11Device,
+    pub dispositivo: ID3D11Device,
     contexto: ID3D11DeviceContext,
     pub gestor: IMFDXGIDeviceManager,
     texturas: Option<(u32, u32, ID3D11Texture2D, ID3D11Texture2D)>,

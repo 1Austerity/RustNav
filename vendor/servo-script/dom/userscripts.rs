@@ -11,6 +11,11 @@ use crate::realms::enter_auto_realm;
 
 pub(crate) fn load_script(head: &HTMLHeadElement) {
     let doc = head.owner_document();
+    // Cambio local de Oxido: la página vacía con la que nace un marco casi nunca se usa, y las webs
+    // crean muchos. Se ejecutan con lo que se escriba o se cargue después en ella.
+    if doc.is_initial_about_blank() && !doc.window().is_top_level() {
+        return;
+    }
     let userscripts = doc.window().userscripts().to_owned();
     if userscripts.is_empty() {
         return;

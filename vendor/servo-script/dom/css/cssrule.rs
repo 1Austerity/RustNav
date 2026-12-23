@@ -22,6 +22,8 @@ use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
 use super::csspropertyrule::CSSPropertyRule;
+use super::cssscoperule::CSSScopeRule;
+use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
 use super::csscontainerrule::CSSContainerRule;
@@ -88,6 +90,10 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSCounterStyleRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
             rule as &dyn SpecificCSSRule
         } else {
             unreachable!()
@@ -192,6 +198,20 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
+            StyleCssRule::Scope(s) => DomRoot::upcast(CSSScopeRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::StartingStyle(s) => DomRoot::upcast(CSSStartingStyleRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             // Cambio local de Oxido: ninguna regla puede hacer fallar a la página.
             rule => DomRoot::upcast(CSSCounterStyleRule::new(
                 cx,
@@ -238,7 +258,7 @@ impl CSSRule {
         match style_rule {
             StyleCssRule::Import(s) => {
                 if let Some(rule) = self.downcast::<CSSImportRule>() {
-                    rule.update_rule(s.clone());
+                    rule.update_rule(s.clone(), guard);
                 }
             },
             StyleCssRule::Style(s) => {
@@ -293,6 +313,16 @@ impl CSSRule {
             },
             StyleCssRule::NestedDeclarations(s) => {
                 if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
+            StyleCssRule::Scope(s) => {
+                if let Some(rule) = self.downcast::<CSSScopeRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
+            StyleCssRule::StartingStyle(s) => {
+                if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
                     rule.update_rule(s.clone(), guard);
                 }
             },

@@ -19,6 +19,7 @@ use http::StatusCode;
 use http::header::HeaderMap;
 use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
+use medios::claves::OyenteCifrado;
 use layout_api::MediaFrame;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{Destination, RequestId};
@@ -38,6 +39,7 @@ use servo_media::player::video::{VideoFrame, VideoFrameRenderer};
 use servo_media::player::{PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, StreamType};
 use servo_media::{ClientContextId, ServoMedia, SupportsMediaType};
 use servo_url::ServoUrl;
+use style::computed_values::object_fit::T as ObjectFit;
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
@@ -74,7 +76,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom, UnrootedDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::blob::Blob;
 use crate::dom::csp::{GlobalCspReporting, Violation};
-use crate::dom::document::Document;
+use crate::dom::document::{Document, fullscreen_frames};
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{
     AttributeMutation, Element, cors_setting_for_element, reflect_cross_origin_attribute,
@@ -91,6 +93,8 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::mediaerror::MediaError;
 use crate::dom::mediafragmentparser::MediaFragmentParser;
 use crate::dom::medialist::MediaList;
+use crate::dom::mediaencryptedevent::MediaEncryptedEvent;
+use crate::dom::mediakeys::MediaKeys;
 use crate::dom::mediasource::MediaSource;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::node::virtualmethods::VirtualMethods;
@@ -116,6 +120,7 @@ use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::realms::enter_auto_realm;
+use crate::tasks::task_source::SendableTaskSource;
 use crate::runtime::job_queue::MicrotaskRunnable;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
@@ -304,6 +309,8 @@ pub(crate) struct HTMLMediaElement {
     aplazada: DomRefCell<Option<ServoUrl>>,
     /// Cambio local de Oxido: este vídeo mantiene la pantalla encendida.
     keeps_screen_on: Cell<bool>,
+    /// Cambio local de Oxido: <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    media_keys: MutNullableDom<MediaKeys>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -476,6 +483,7 @@ impl HTMLMediaElement {
             fuente: Default::default(),
             aplazada: Default::default(),
             keeps_screen_on: Default::default(),
+            media_keys: Default::default(),
         }
     }
 
@@ -1755,6 +1763,68 @@ impl HTMLMediaElement {
         }
     }
 
+    /// Cambio local de Oxido: dice a Windows dónde dibujar el vídeo protegido (ver medios/).
+    pub(crate) fn place_protected_video(&self, cx: &mut JSContext) {
+        let Some(id) = self.player_id().filter(|id| medios::protegido::es_protegido(*id)) else {
+            return;
+        };
+        if medios::protegido::situar(id, self.protected_video_place(cx)) {
+            // La aplicación lo coloca al dibujar.
+            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+        }
+    }
+
+    fn protected_video_place(&self, cx: &mut JSContext) -> Option<medios::protegido::Sitio> {
+        let video = self.downcast::<HTMLVideoElement>()?;
+        let document = self.owner_document();
+        let (x, y) = fullscreen_frames::corner_of(&document)?;
+        let content = self.upcast::<Node>().content_box(cx)?;
+        let style = self.upcast::<Element>().style(cx)?;
+        let scale = document.window().device_pixel_ratio().get();
+        let (width, height) = (
+            content.size.width.to_f32_px() * scale,
+            content.size.height.to_f32_px() * scale,
+        );
+        let (natural_width, natural_height) =
+            (video.get_video_width()? as f32, video.get_video_height()? as f32);
+        if width <= 0. || height <= 0. || natural_width <= 0. || natural_height <= 0. {
+            return None;
+        }
+        // Windows conserva la proporción. Lo que sobresalga lo tapa la página, que es opaca.
+        let (to_width, to_height) = (width / natural_width, height / natural_height);
+        let ratio = match style.get_position().object_fit {
+            ObjectFit::Cover => to_width.max(to_height),
+            _ => to_width.min(to_height),
+        };
+        let (video_width, video_height) = (natural_width * ratio, natural_height * ratio);
+        Some(medios::protegido::Sitio {
+            vista: document.webview_id().to_string(),
+            x: x + content.origin.x.to_f32_px() * scale + (width - video_width) / 2.,
+            y: y + content.origin.y.to_f32_px() * scale + (height - video_height) / 2.,
+            ancho: video_width,
+            alto: video_height,
+        })
+    }
+
+    /// Cambio local de Oxido: avisa a la página cuando lo que se abre está cifrado.
+    /// <https://w3c.github.io/encrypted-media/#initdata-encountered>
+    fn escuchar_cifrado(&self, reproductor: usize) {
+        let Some(destino) = self.event_handler.borrow().as_ref().map(Arc::downgrade) else {
+            return;
+        };
+        let avisos = AvisosCifrado {
+            destino,
+            reproductor,
+            tareas: Mutex::new(
+                self.owner_global()
+                    .task_manager()
+                    .media_element_task_source()
+                    .to_sendable(),
+            ),
+        };
+        medios::escuchar_cifrado(reproductor, Arc::new(avisos));
+    }
+
     fn empezar_descarga(&self, cx: &JSContext, resource: Resource) {
         if let Err(e) = self.create_media_player(&resource) {
             error!("Create media player error {:?}", e);
@@ -2457,6 +2527,12 @@ impl HTMLMediaElement {
 
         *self.player.borrow_mut() = Some(player);
 
+        // Cambio local de Oxido: contenido protegido.
+        self.escuchar_cifrado(player_id);
+        if let Some(claves) = self.media_keys.get() {
+            medios::poner_claves(player_id, claves.claves());
+        }
+
         let task_source = self
             .owner_global()
             .task_manager()
@@ -2941,6 +3017,11 @@ impl HTMLMediaElement {
             return;
         }
 
+        // Cambio local de Oxido: el fotograma es solo el hueco del vídeo.
+        if self.player_id().is_some_and(medios::protegido::es_protegido) {
+            self.owner_document().set_protected_video(self);
+        }
+
         if let Some(frame) = self.video_renderer.lock().unwrap().current_frame() {
             // Cambio local de Oxido: los vídeos muy grandes llegan ya reducidos, pero la página
             // tiene que seguir viendo su tamaño real.
@@ -3024,6 +3105,8 @@ impl HTMLMediaElement {
             .add(self.current_playback_position.get(), position);
         self.current_playback_position.set(position);
         self.official_playback_position.set(position);
+        // Cambio local de Oxido: por si se ha movido el marco que contiene la página.
+        self.place_protected_video(cx);
         // https://html.spec.whatwg.org/multipage/#playing-the-media-resource
         // > When the current playback position of a media element changes (e.g. due to playback or seeking),
         // > the user agent must run the time marches on steps.
@@ -3418,6 +3501,35 @@ impl HTMLMediaElement {
 }
 
 impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+    // Cambio local de Oxido: contenido protegido.
+    event_handler!(encrypted, GetOnencrypted, SetOnencrypted);
+    event_handler!(waitingforkey, GetOnwaitingforkey, SetOnwaitingforkey);
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-mediakeys>
+    fn GetMediaKeys(&self) -> Option<DomRoot<MediaKeys>> {
+        self.media_keys.get()
+    }
+
+    /// <https://w3c.github.io/encrypted-media/#dom-htmlmediaelement-setmediakeys>
+    fn SetMediaKeys(&self, cx: &mut CurrentRealm, claves: Option<&MediaKeys>) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        if self.media_keys.get().as_deref() != claves {
+            let puestas = self.player_id().is_none_or(|reproductor| {
+                medios::poner_claves(reproductor, claves.and_then(MediaKeys::claves))
+            });
+            if !puestas {
+                promise.reject_error(
+                    cx,
+                    Error::InvalidState(Some("The keys cannot be changed now".to_owned())),
+                );
+                return promise;
+            }
+            self.media_keys.set(claves);
+        }
+        promise.resolve_native(cx, &());
+        promise
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
     fn NetworkState(&self) -> u16 {
         self.network_state.get() as u16
@@ -4510,6 +4622,51 @@ impl MediaElementWeakRef {
             Self::Audio(audio) => audio.root().map(DomRoot::upcast),
             Self::Video(video) => video.root().map(DomRoot::upcast),
         }
+    }
+}
+
+/// Cambio local de Oxido: los avisos de contenido cifrado, que llegan de hilos de Windows.
+struct AvisosCifrado {
+    destino: std::sync::Weak<Mutex<HTMLMediaElementEventHandler>>,
+    reproductor: usize,
+    tareas: Mutex<SendableTaskSource>,
+}
+
+impl AvisosCifrado {
+    fn avisar(&self, hacer: impl FnOnce(&mut JSContext, &HTMLMediaElement) + Send + 'static) {
+        let destino = self.destino.clone();
+        let reproductor = self.reproductor;
+        self.tareas
+            .lock()
+            .unwrap()
+            .queue(task!(aviso_de_cifrado: move |cx| {
+                let Some(destino) = destino.upgrade() else {
+                    return;
+                };
+                let elemento = destino.lock().unwrap().element.root();
+                if let Some(elemento) = elemento.filter(|uno| uno.player_id() == Some(reproductor)) {
+                    hacer(cx, &elemento);
+                }
+            }));
+    }
+}
+
+impl OyenteCifrado for AvisosCifrado {
+    fn cifrado(&self, tipo: String, datos: Vec<u8>) {
+        self.avisar(move |cx, elemento| {
+            let datos = elemento.origin_is_clean().then_some(&*datos);
+            let suceso =
+                MediaEncryptedEvent::new(cx, &elemento.global(), tipo, datos);
+            suceso.upcast::<Event>().fire(cx, elemento.upcast());
+        });
+    }
+
+    fn espera_clave(&self) {
+        self.avisar(|cx, elemento| {
+            elemento
+                .upcast::<EventTarget>()
+                .fire_event(cx, Atom::from("waitingforkey"));
+        });
     }
 }
 

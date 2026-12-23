@@ -550,9 +550,16 @@ trait PrivateMatchMethods: TElement {
         use crate::animation::AnimationSetKey;
         use crate::dom::TDocument;
 
+        let starting_style = self.starting_style(
+            context,
+            old_styles.primary.as_deref(),
+            new_resolved_styles.primary_style(),
+            /* pseudo_element = */ None,
+        );
         let style_changed = self.process_animations_for_style(
             context,
             &mut old_styles.primary,
+            starting_style,
             new_resolved_styles.primary_style_mut(),
             /* pseudo_element = */ None,
         );
@@ -639,9 +646,16 @@ trait PrivateMatchMethods: TElement {
         };
 
         let old_style = old_styles.pseudos.get(&pseudo_element).cloned();
+        let starting_style = self.starting_style(
+            context,
+            old_style.as_deref(),
+            &style,
+            Some((pseudo_element.clone(), &new_resolved_styles.primary)),
+        );
         self.process_animations_for_style(
             context,
             &old_style,
+            starting_style,
             &style,
             Some(pseudo_element.clone()),
         );
@@ -701,11 +715,46 @@ trait PrivateMatchMethods: TElement {
             .set(&pseudo_element, new_style.0);
     }
 
+    /// Cambio local de Oxido: lo que dice `@starting-style`, cuando el elemento acaba de aparecer.
+    /// Es desde donde empiezan sus transiciones.
+    #[cfg(feature = "servo")]
+    fn starting_style(
+        &self,
+        context: &mut StyleContext<Self>,
+        old_values: Option<&ComputedValues>,
+        new_values: &Arc<ComputedValues>,
+        pseudo_element: Option<(PseudoElement, &crate::style_resolver::PrimaryStyle)>,
+    ) -> Option<Arc<ComputedValues>> {
+        let was_displayed = old_values.is_some_and(|style| !style.get_box().display.is_none());
+        if was_displayed
+            || new_values.get_box().display.is_none()
+            || !new_values.get_ui().specifies_transitions()
+        {
+            return None;
+        }
+        let mut resolver = StyleResolverForElement::new(
+            *self,
+            context,
+            RuleInclusion::All,
+            PseudoElementResolution::IfApplicable,
+        );
+        let style = match pseudo_element {
+            None => resolver.resolve_starting_style(new_values)?,
+            Some((pseudo_element, primary)) => resolver.resolve_starting_style_for_pseudo(
+                new_values,
+                &pseudo_element,
+                primary,
+            )?,
+        };
+        (!style.style().get_box().display.is_none()).then_some(style.0)
+    }
+
     #[cfg(feature = "servo")]
     fn process_animations_for_style(
         &self,
         context: &mut StyleContext<Self>,
         old_values: &Option<Arc<ComputedValues>>,
+        starting_style: Option<Arc<ComputedValues>>,
         new_values: &Arc<ComputedValues>,
         pseudo_element: Option<PseudoElement>,
     ) -> bool {
@@ -720,12 +769,17 @@ trait PrivateMatchMethods: TElement {
             pseudo_element,
         );
 
-        let might_need_transitions_update = self.might_need_transitions_update(
-            context,
-            old_values.as_deref(),
-            new_values,
-            pseudo_element,
-        );
+        // Cambio local de Oxido: al pasar al papel nada cambia poco a poco.
+        let is_printing =
+            context.shared.stylist.device().media_type() == crate::media_queries::MediaType::print();
+        let before_change_style = starting_style.as_ref().or(old_values.as_ref());
+        let might_need_transitions_update = !is_printing
+            && self.might_need_transitions_update(
+                context,
+                before_change_style.map(|style| &**style),
+                new_values,
+                pseudo_element,
+            );
 
         if !needs_animations_update && !might_need_transitions_update && !self.may_have_animations()
         {
@@ -768,7 +822,7 @@ trait PrivateMatchMethods: TElement {
         animation_set.update_transitions_for_new_style(
             might_need_transitions_update,
             &shared_context,
-            old_values.as_ref(),
+            before_change_style,
             after_change_style.as_ref().unwrap_or(new_values),
             &|property| pseudo_element.is_none() && self.is_animated_by_script(property),
         );

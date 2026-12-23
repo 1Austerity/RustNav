@@ -40,10 +40,22 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 rfd = { version = "0.17", default-features = false }
+# Imprimir (ver impresora.rs).
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_UI_Controls_Dialogs",
+] }
 arboard = { version = "3", default-features = false }
 ureq = "3"
 open = "5"
 log = "0.4"
+
+# Listas de filtros (EasyList y compañía), con el motor de reglas de Brave.
+adblock = { version = "0.13.7", default-features = false, features = ["full-regex-handling"] }
+servo-net-traits = "=0.9.0"
 
 # Vídeo y sonido con el reproductor de Windows (ver src/video.rs)
 medios = { path = "medios" }
@@ -57,6 +69,8 @@ servo-media-dummy = "=0.9.0"
 [features]
 # Para las pruebas automáticas: vídeos en silencio, consultas en JavaScript y fallos provocados.
 pruebas = ["servo/testbinding"]
+# Estudio del aislamiento: una página por proceso. No se distribuye (ver CLAUDE.md, apartado 14).
+procesos = ["servo/multiprocess", "windows/Win32_Security", "windows/Win32_System_Threading"]
 
 [[test]]
 name = "fallos"
@@ -139,14 +153,23 @@ servo-media-audio = { path = "vendor/servo-media-audio" }
 servo-canvas = { path = "vendor/servo-canvas" }
 # Texturas 3D y subidas desde un búfer (ver webgl2renderingcontext.rs de servo-script).
 servo-canvas-traits = { path = "vendor/servo-canvas-traits" }
+# Animaciones de `transform` y `opacity` sin rehacer el dibujo (ver composited.rs de servo-layout).
+servo-paint = { path = "vendor/servo-paint" }
+servo-paint-api = { path = "vendor/servo-paint-api" }
 servo-webgl = { path = "vendor/servo-webgl" }
 # Declara MediaSource y lo demás que se añade a servo-script.
 servo-script-bindings = { path = "vendor/servo-script-bindings" }
 # Pedir otra dirección cancela la que aún está cargando, y una página que falla se recupera
 # sola (ver constellation.rs).
 servo-constellation = { path = "vendor/servo-constellation" }
+# Mensajes para imprimir (ver printing.rs de servo-script).
+servo-embedder-traits = { path = "vendor/servo-embedder-traits" }
+servo-constellation-traits = { path = "vendor/servo-constellation-traits" }
+servo-script-traits = { path = "vendor/servo-script-traits" }
 # Píxeles de un dibujo vectorial para los lienzos (ver image_cache.rs).
 servo-net-traits = { path = "vendor/servo-net-traits" }
+# Entrega las descargas a la ventana (ver download.rs de servo-net).
+servo = { path = "vendor/servo" }
 # SVG, máscaras, columnas, listas, flex y tamaño de los campos (ver README.md).
 servo-layout = { path = "vendor/servo-layout" }
 # Avisos entre documento y maquetación para `:has()` (ver has_invalidation.rs).

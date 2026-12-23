@@ -30,6 +30,7 @@ interface HTMLImageElement : HTMLElement {
   readonly attribute USVString currentSrc;
   [CEReactions]
            attribute DOMString referrerPolicy;
+  // Cambio local de Oxido: imágenes que esperan a estar cerca de la pantalla.
   [CEReactions]
            attribute DOMString loading;
 

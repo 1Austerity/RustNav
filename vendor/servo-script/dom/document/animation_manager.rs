@@ -838,6 +838,11 @@ impl AnimationManager {
             .sum()
     }
 
+    /// Cambio local de Oxido: si hay que seguir dando fotogramas, también por las de script.
+    pub(crate) fn needs_animation_ticks(&self) -> bool {
+        !self.script_animations.borrow().is_empty() || self.running_animation_count() != 0
+    }
+
     /// Walk through the list of pending animations and start all of the ones that
     /// have left the delay phase.
     fn start_pending_animations(

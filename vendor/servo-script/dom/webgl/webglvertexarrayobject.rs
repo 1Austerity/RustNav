@@ -111,6 +111,7 @@ impl WebGLVertexArrayObject {
         active_attribs: &[ActiveAttribInfo],
     ) -> WebGLResult<()> {
         self.array_object
+            // Cambio local de Oxido: cada versión comprueba los atributos a su manera.
             .validate_for_draw(required_len, instance_count, active_attribs, WebGLVersion::WebGL2)
     }
 }

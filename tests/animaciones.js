@@ -292,4 +292,88 @@ const casos = {
     CSS.registerProperty({ name: "--pulgada", syntax: "<length>", inherits: false, initialValue: "1in" });
     igual(de(hijo, "--pulgada"), "96px");
   },
+  async "al quitar una, todo vuelve a su sitio"() {
+    const estilo = document.createElement("style");
+    estilo.textContent = `
+      @keyframes q-mueve { from { transform: translateX(0px) } to { transform: translateX(100px) } }
+      @keyframes q-apaga { from { opacity: 1 } to { opacity: 0 } }
+      .q-las-dos, .q-pseudo::before { animation: 1s linear -0.5s infinite paused; animation-name: q-mueve, q-apaga }
+      .q-otra { animation: q-apaga 1s linear -0.5s infinite paused }
+      .q-llena { animation: q-apaga 1s linear -5s forwards }
+      .q-texto::before { content: "x"; display: block }
+    `;
+    document.head.append(estilo);
+    const ver = (caja, pseudo) => [de(caja, "transform", pseudo), de(caja, "opacity", pseudo)];
+    const medio = ["matrix(1, 0, 0, 1, 50, 0)", "0.5"];
+    const caja = nuevo("width: 20px; height: 20px", "q-las-dos");
+    igual(ver(caja), medio);
+    caja.className = "q-otra";
+    igual([ver(caja), caja.getAnimations().length], [["none", "0.5"], 1]);
+    caja.className = "";
+    igual([ver(caja), caja.getAnimations().length], [["none", "1"], 0]);
+    // También desde el atributo `style`, y con una que ya había terminado.
+    caja.style.animation = "q-mueve 1s linear -0.5s infinite paused";
+    igual(ver(caja), [medio[0], "1"]);
+    caja.style.animation = "";
+    igual(ver(caja), ["none", "1"]);
+    caja.className = "q-llena";
+    await espera(60);
+    igual(ver(caja), ["none", "0"]);
+    caja.className = "";
+    igual(ver(caja), ["none", "1"]);
+    const otra = nuevo("width: 20px; height: 20px", "q-texto q-pseudo");
+    igual(ver(otra, "::before"), medio);
+    otra.className = "q-texto";
+    igual(ver(otra, "::before"), ["none", "1"]);
+  },
+  async "lo que solo se mueve no rehace el dibujo"() {
+    const caja = nuevo("position: relative; width: 200px; height: 100px; overflow: hidden");
+    const punto = document.createElement("div");
+    punto.style.cssText = "position: absolute; left: 0; top: 0; width: 20px; height: 20px";
+    caja.append(punto);
+    const hijo = document.createElement("div");
+    hijo.style.cssText = "width: 10px; height: 10px";
+    punto.append(hijo);
+    const { left, top } = caja.getBoundingClientRect();
+    const fases = () => ServoTestUtils.forceLayout().phases.join();
+    const mueve = (x, opacidad) => {
+      punto.style.transform = `translateX(${x}px)`;
+      punto.style.opacity = opacidad;
+      return fases();
+    };
+    const completo = "BuiltStackingContextTree,BuiltDisplayList";
+    const ligero = "UpdatedCompositedContent";
+    fases();
+    // El primer cambio pone la transformación donde no la había.
+    igual(mueve(1, 0.9).endsWith(completo), true);
+    igual([mueve(2, 0.8), mueve(3, 0.7)], [completo, completo]);
+    igual([mueve(4, 0.6), mueve(50, 0.5)], [ligero, ligero]);
+    // Otro valor que lo deja donde estaba no manda nada.
+    punto.style.transform = "translateX(25px) translateX(25px)";
+    igual(fases(), "");
+    // Lo que se mide está al día, también dentro de lo que se mueve.
+    igual([punto, hijo].map((e) => e.getBoundingClientRect().left - left), [50, 50]);
+    igual([caja.scrollWidth, document.elementFromPoint(left + 55, top + 5) === hijo], [200, true]);
+    // Salirse de la caja cambia cuánto se puede desplazar.
+    igual([mueve(300, 0.5), caja.scrollWidth], [ligero, 320]);
+    caja.scrollLeft = 1000;
+    igual([caja.scrollLeft, punto.getBoundingClientRect().left - left], [120, 180]);
+    // Con la caja desplazada, encoger el contenido la devuelve a su sitio.
+    igual([mueve(100, 0.5), caja.scrollLeft], [completo, 0]);
+    igual(mueve(110, 0.5), ligero);
+    // Lo demás sí rehace el dibujo: otra propiedad, dejar de ser opaco o aplastarse del todo.
+    punto.style.backgroundColor = "red";
+    igual(mueve(120, 0.4), completo);
+    igual([mueve(130, 1).includes("BuiltDisplayList"), mueve(130, 0.4).includes("BuiltDisplayList")], [true, true]);
+    igual(mueve(140, 0.4), ligero);
+    punto.style.transform = "scale(0)";
+    igual([fases(), punto.getBoundingClientRect().width], [completo, 0]);
+    punto.style.opacity = 0.3;
+    igual(fases(), "");
+    // Cuando se para, se dibuja una vez más sin animación.
+    igual([mueve(150, 0.4), mueve(160, 0.4)], [completo, ligero]);
+    await espera(400);
+    igual(mueve(170, 0.4), completo);
+    caja.remove();
+  },
 };

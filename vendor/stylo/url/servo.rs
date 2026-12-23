@@ -117,6 +117,14 @@ impl CssUrl {
         }
     }
 
+    /// Cambio local de Oxido: la dirección como está escrita en la hoja de estilo.
+    pub fn as_specified_str(&self) -> &str {
+        match self.original {
+            Some(ref original) => original,
+            None => self.as_str(),
+        }
+    }
+
     /// Creates an already specified url value from an already resolved URL
     /// for insertion in the cascade.
     pub fn for_cascade(url: Arc<::url::Url>) -> Self {

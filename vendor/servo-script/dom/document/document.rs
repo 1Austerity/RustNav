@@ -88,6 +88,7 @@ use style::selector_parser::Snapshot;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
+use style::stylesheets::scope_rule::ImplicitScopeRoot;
 use style::stylesheets::{Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
 use stylo_atoms::Atom;
@@ -103,6 +104,7 @@ use crate::dom::beforeunloadevent::BeforeUnloadEvent;
 use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::BeforeUnloadEventBinding::BeforeUnloadEvent_Binding::BeforeUnloadEventMethods;
+use crate::dom::bindings::codegen::Bindings::CaretPositionBinding::CaretPositionFromPointOptions;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, DocumentVisibilityState, ElementCreationOptions,
     NamedPropertyValue,
@@ -142,6 +144,7 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
 use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::bindings::xmlname::matches_name_production;
+use crate::dom::caretposition::CaretPosition;
 use crate::dom::cdatasection::CDATASection;
 use crate::dom::comment::Comment;
 use crate::dom::compositionevent::CompositionEvent;
@@ -152,8 +155,10 @@ use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElemen
 use crate::dom::customevent::CustomEvent;
 use crate::dom::document::accessibility_data::AccessibilityData;
 use crate::dom::document::animation_manager::AnimationManager;
+use crate::dom::document::fullscreen_frames;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::iframe_collection::IFrameCollection;
+use crate::dom::document::permissions_policy::PermissionsPolicy;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::document::websocket::WebSocket;
 use crate::dom::document_embedder_controls::DocumentEmbedderControls;
@@ -690,6 +695,13 @@ pub(crate) struct Document {
     inherited_insecure_requests_policy: Cell<Option<InsecureRequestsPolicy>>,
     /// <https://w3c.github.io/webappsec-mixed-content/#categorize-settings-object>
     has_trustworthy_ancestor_origin: Cell<bool>,
+    /// Cambio local de Oxido.
+    /// <https://w3c.github.io/webappsec-permissions-policy/#permissions-policy>
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small, and shared with its frames"]
+    permissions_policy: RefCell<StdArc<PermissionsPolicy>>,
+    /// Cambio local de Oxido: el último vídeo protegido que se ha enseñado.
+    protected_video: MutNullableDom<HTMLMediaElement>,
     /// <https://w3c.github.io/IntersectionObserver/#document-intersectionobservertaskqueued>
     intersection_observer_task_queued: Cell<bool>,
     /// Active intersection observers that should be processed by this document in
@@ -706,6 +718,8 @@ pub(crate) struct Document {
     intersection_observers: DomRefCell<Vec<Dom<IntersectionObserver>>>,
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
     lazy_load_intersection_observer: MutNullableDom<IntersectionObserver>,
+    /// Cambio local de Oxido: <https://html.spec.whatwg.org/multipage/#print-when-loaded>
+    print_when_loaded: Cell<bool>,
     /// The node that is currently highlighted by the devtools
     highlighted_dom_node: MutNullableDom<Node>,
     /// Resolved LCP candidate elements, keyed by their [LCPCandidateID].
@@ -1094,6 +1108,29 @@ impl Document {
         }
 
         self.set_dirty_root(no_gc, Some(&*new_dirty_root));
+    }
+
+    /// Cambio local de Oxido: como `note_dirty_element`, para cuando el motor de estilos ya ha
+    /// marcado por su cuenta parte del camino. Esas marcas sueltas harían creer que el resto del
+    /// camino también lo está, así que se marca entero y se empieza por el elemento raíz.
+    pub(crate) fn note_dirty_element_up_to_the_top(&self, no_gc: &NoGC, element: &Element) {
+        let Some(document_element) = self.GetDocumentElement() else {
+            return;
+        };
+        let old_dirty_root = self.dirty_root.get();
+        for element in [Some(element), old_dirty_root.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for ancestor in element
+                .upcast::<Node>()
+                .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+                .filter(|node| node.is::<Element>())
+            {
+                ancestor.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, true);
+            }
+        }
+        self.set_dirty_root(no_gc, Some(&document_element));
     }
 
     fn set_dirty_root(&self, no_gc: &NoGC, new_dirty_root: Option<&Element>) {
@@ -1549,6 +1586,16 @@ impl Document {
         }
         // Step 11. Return null.
         None
+    }
+
+    /// Cambio local de Oxido: el elemento `:target` al ir a otra entrada del historial, sin mover la
+    /// página.
+    pub(crate) fn update_target_element(&self, cx: &mut JSContext, fragment: Option<&str>) {
+        let target = fragment.and_then(|fragment| self.select_indicated_part(cx, fragment));
+        self.set_target_element(
+            cx.no_gc(),
+            target.as_ref().and_then(|target| target.downcast::<Element>()),
+        );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#scroll-to-the-fragment-identifier>
@@ -2167,7 +2214,12 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
     pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut CurrentRealm) {
         self.running_animation_callbacks.set(true);
-        let timing = self.global().performance(cx).Now();
+        // Cambio local de Oxido: es la misma hora que la de las animaciones, no una posterior.
+        let timing = if self.layout_animations_test_enabled {
+            self.global().performance(cx).Now()
+        } else {
+            Finite::wrap(self.current_animation_timeline_value() * 1000.)
+        };
 
         let num_callbacks = self.animation_frame_list.borrow().len();
         for _ in 0..num_callbacks {
@@ -2388,6 +2440,7 @@ impl Document {
     /// <https://html.spec.whatwg.org/multipage/#update-document-for-history-step-application>
     pub(crate) fn update_document_for_history_step_application(
         &self,
+        cx: &mut JSContext,
         old_url: &ServoUrl,
         new_url: &ServoUrl,
     ) {
@@ -2411,7 +2464,10 @@ impl Document {
         // Step 6.4.3. Fire an event named popstate at document's relevant global object, using PopStateEvent,
         // with the state attribute initialized to document's history object's state and hasUAVisualTransition
         // initialized to true if a visual transition, to display a cached rendered state of the latest entry, was done by the user agent.
-        // TODO
+        //
+        // Cambio local de Oxido.
+        let window = DomRoot::from_ref(self.owner_window().deref());
+        window.History(cx).fire_popstate(cx);
         // Step 6.4.4. Restore persisted state given entry.
         // TODO
 
@@ -2774,6 +2830,11 @@ impl Document {
 
                 // Step 9.12. Completely finish loading the Document.
                 document.completely_finish_loading();
+
+                // Cambio local de Oxido.
+                if document.print_when_loaded.take() {
+                    window.request_printing();
+                }
 
                 // Step 9.13. Queue the navigation timing entry for the Document.
                 document.global().performance(cx).queue_navigation_entry();
@@ -3496,6 +3557,13 @@ impl Document {
         if !self.is_fully_active() {
             return false;
         }
+        // Cambio local de Oxido: ver printing.rs.
+        if self.window().is_frozen_for_printing() {
+            return false;
+        }
+        if self.window().can_finish_print_layout(no_gc) {
+            return true;
+        }
         if !self.window().layout_blocked() &&
             (!self.restyle_reason(no_gc).is_empty() ||
                 self.window().layout().needs_new_display_list() ||
@@ -3507,6 +3575,10 @@ impl Document {
             return true;
         }
         if self.event_handler.has_pending_input_events() {
+            return true;
+        }
+        // Cambio local de Oxido.
+        if self.focus_handler().has_autofocus_candidates() {
             return true;
         }
         if self.has_pending_scroll_events() {
@@ -3581,7 +3653,11 @@ impl Document {
             .dirty_canvases
             .borrow_mut()
             .drain(..)
-            .filter_map(|canvas| canvas.update_rendering(current_rendering_epoch))
+            .filter_map(|canvas| {
+                // Cambio local de Oxido: antes de presentarlo, que WebGL puede borrarlo después.
+                canvas.notify_capture_tracks();
+                canvas.update_rendering(current_rendering_epoch)
+            })
             .collect();
 
         // The renderer should wait to display the frame until all canvas images are
@@ -3831,8 +3907,32 @@ impl Document {
             .map(ServoUrl::from)
     }
 
+    pub(crate) fn set_protected_video(&self, video: &HTMLMediaElement) {
+        self.protected_video.set(Some(video));
+    }
+
+    /// Cambio local de Oxido: con la página recién colocada, dice dónde quedan los marcos y el
+    /// vídeo protegido, que dibuja Windows. Si no hay ninguno, no hace nada.
+    pub(crate) fn place_protected_videos(&self, cx: &mut JSContext) {
+        if !medios::protegido::alguno() {
+            return;
+        }
+        fullscreen_frames::place_children(cx, self);
+        if let Some(video) = self.protected_video.get() {
+            video.place_protected_video(cx);
+        }
+    }
+
+    pub(crate) fn permissions_policy(&self) -> StdArc<PermissionsPolicy> {
+        self.permissions_policy.borrow().clone()
+    }
+
+    pub(crate) fn set_permissions_policy(&self, policy: StdArc<PermissionsPolicy>) {
+        *self.permissions_policy.borrow_mut() = policy;
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
-    pub(crate) fn allowed_to_use_feature(&self, _feature: PermissionName) -> bool {
+    pub(crate) fn allowed_to_use_feature(&self, feature: PermissionName) -> bool {
         // Step 1. If document's browsing context is null, then return false.
         if !self.has_browsing_context {
             return false;
@@ -3846,9 +3946,9 @@ impl Document {
         // Step 3. If the result of running is feature enabled in document for origin on
         // feature, document, and document's origin is "Enabled", then return true.
         // Step 4. Return false.
-        // TODO: All features are currently enabled for `Document`s because we do not
-        // implement the Permissions Policy specification.
-        true
+        self.permissions_policy
+            .borrow()
+            .allows_permission(feature, self.origin().immutable())
     }
 
     /// Add an [`IntersectionObserver`] to the [`Document`], to be processed in the [`Document`]'s event loop.
@@ -3896,6 +3996,18 @@ impl Document {
         if let Some(observer) = self.lazy_load_intersection_observer.get() {
             observer.Unobserve(no_gc, element);
         }
+    }
+
+    /// Cambio local de Oxido: lo que está fuera de la pantalla también sale en el papel.
+    pub(crate) fn load_lazy_elements(&self, cx: &mut JSContext) {
+        if let Some(observer) = self.lazy_load_intersection_observer.get() {
+            observer.load_all_lazy_elements(cx);
+        }
+    }
+
+    /// Cambio local de Oxido: <https://html.spec.whatwg.org/multipage/#print-when-loaded>
+    pub(crate) fn set_print_when_loaded(&self) {
+        self.print_when_loaded.set(true);
     }
 
     /// <https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo>
@@ -4607,9 +4719,12 @@ impl Document {
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
             inherited_insecure_requests_policy: Cell::new(inherited_insecure_requests_policy),
             has_trustworthy_ancestor_origin: Cell::new(has_trustworthy_ancestor_origin),
+            permissions_policy: Default::default(),
+            protected_video: Default::default(),
             intersection_observer_task_queued: Cell::new(false),
             intersection_observers: Default::default(),
             lazy_load_intersection_observer: Default::default(),
+            print_when_loaded: Default::default(),
             highlighted_dom_node: Default::default(),
             lcp_candidates: DomRefCell::new(Default::default()),
             paint_timing_info: Cell::new(PaintTimingInfo::now()),
@@ -5176,6 +5291,11 @@ impl Document {
         self.policy_container.borrow().get_referrer_policy()
     }
 
+    /// Cambio local de Oxido: si la dirección señala un elemento de esta página.
+    pub(crate) fn has_target_element(&self) -> bool {
+        self.target_element.get().is_some()
+    }
+
     pub(crate) fn set_target_element(&self, no_gc: &NoGC, node: Option<&Element>) {
         if let Some(ref element) = self.target_element.get() {
             element.set_target_state(no_gc, false);
@@ -5306,6 +5426,13 @@ impl Document {
                 .cloned()
         };
 
+        // Cambio local de Oxido: un `@scope` sin selector vale para el elemento que contiene
+        // la hoja.
+        *sheet.implicit_scope_root.borrow_mut() = owner_node
+            .upcast::<Node>()
+            .GetParentElement()
+            .map(|parent| ImplicitScopeRoot::InLightTree(parent.to_opaque_element()));
+
         if self.has_browsing_context() {
             self.add_stylesheet_to_stylist(
                 sheet.clone(),
@@ -5331,6 +5458,7 @@ impl Document {
         debug_assert!(cssom_stylesheet.is_constructed());
 
         let sheet = cssom_stylesheet.style_stylesheet().clone();
+        *sheet.implicit_scope_root.borrow_mut() = Some(ImplicitScopeRoot::Constructed);
 
         if self.has_browsing_context() {
             self.add_stylesheet_to_stylist(sheet.clone(), None);
@@ -7343,6 +7471,18 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             self.GetDocumentElement(),
             self.has_browsing_context,
         )
+    }
+
+    /// Cambio local de Oxido.
+    /// <https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint>
+    fn CaretPositionFromPoint(
+        &self,
+        cx: &mut JSContext,
+        x: Finite<f64>,
+        y: Finite<f64>,
+        options: &CaretPositionFromPointOptions,
+    ) -> Option<DomRoot<CaretPosition>> {
+        CaretPosition::from_point(cx, self, *x, *y, options)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint>

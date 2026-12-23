@@ -216,6 +216,10 @@ pub(crate) struct AspectRatio {
     box_sizing_adjustment: LogicalVec2<Au>,
     /// The ratio itself (inline over block).
     i_over_b: CSSFloat,
+    /// Cambio local de Oxido: si la caja crece cuando lo que hay dentro no cabe en la medida que
+    /// sale de la proporción.
+    /// <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-minimum>
+    pub has_automatic_minimum: bool,
 }
 
 impl AspectRatio {
@@ -244,6 +248,7 @@ impl AspectRatio {
         Self {
             box_sizing_adjustment: LogicalVec2::zero(),
             i_over_b,
+            has_automatic_minimum: false,
         }
     }
 }
@@ -1073,6 +1078,11 @@ impl ComputedValuesExt for ComputedValues {
     ) -> Option<AspectRatio> {
         if pref!(layout_css_aspect_ratio_enabled) {
             self.preferred_aspect_ratio(None, padding_border_sums)
+                .map(|ratio| AspectRatio {
+                    has_automatic_minimum: !self
+                        .establishes_scroll_container(FragmentFlags::empty()),
+                    ..ratio
+                })
         } else {
             None
         }
@@ -1141,6 +1151,7 @@ impl ComputedValuesExt for ComputedValues {
                 Some(AspectRatio {
                     i_over_b: to_logical_ratio((preferred_ratio.0).0 / (preferred_ratio.1).0),
                     box_sizing_adjustment,
+                    has_automatic_minimum: false,
                 })
             },
         }

@@ -64,3 +64,12 @@ interface HTMLMediaElement : HTMLElement {
   readonly attribute TextTrackList textTracks;
   TextTrack addTextTrack(TextTrackKind kind, optional DOMString label = "", optional DOMString language = "");
 };
+
+// Cambio local de Oxido.
+// https://w3c.github.io/encrypted-media/#htmlmediaelement-extensions
+partial interface HTMLMediaElement {
+  [SecureContext] readonly attribute MediaKeys? mediaKeys;
+  attribute EventHandler onencrypted;
+  attribute EventHandler onwaitingforkey;
+  [SecureContext] Promise<undefined> setMediaKeys(MediaKeys? mediaKeys);
+};

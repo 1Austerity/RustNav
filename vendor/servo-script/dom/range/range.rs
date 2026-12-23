@@ -4,7 +4,6 @@
 
 use std::cell::LazyCell;
 use std::cmp::Ordering;
-use std::iter;
 use std::rc::Rc;
 
 use app_units::Au;
@@ -13,9 +12,11 @@ use euclid::Rect;
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSTracer;
 use js::rust::HandleObject;
+use num_traits::Zero;
 use script_bindings::cell::DomRefCell;
 use script_bindings::dom::{MutDom, UnrootedDom};
 use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
+use servo_base::text::{RangeAny, Utf16CodeUnits};
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
 
@@ -376,8 +377,6 @@ impl Range {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
     fn client_rects(&self, cx: &mut JSContext) -> Vec<Rect<Au, CSSPixel>> {
-        // FIXME: For text nodes that are only partially selected, this should return the client
-        // rect of the selected part, not the whole text node.
         let start = self.start_container();
         let end = self.end_container();
         // > The getClientRects() method, when invoked, must return an empty DOMRectList
@@ -386,35 +385,77 @@ impl Range {
             return vec![];
         }
 
-        // Per the spec, only Text nodes contribute rects when the range is collapsed
-        // (including when the boundary points are identical).
-        if self.collapsed() {
-            if start.is::<CharacterData>() {
-                return start.border_boxes(cx);
-            } else {
-                return vec![];
-            }
-        }
-
-        let document = start.owner_doc();
-        let nodes: Vec<DomRoot<Node>> = {
-            let unrooted_end = end.as_unrooted(cx.no_gc());
-            start
-                .following_nodes_unrooted(
-                    cx.no_gc(),
-                    document.upcast::<Node>(),
-                    ShadowIncluding::No,
-                )
-                .take_while(|node| *node != *end)
-                .chain(iter::once(unrooted_end))
-                .map(|node| node.as_rooted())
-                .collect()
+        // Cambio local de Oxido: cada texto da los rectángulos de la parte elegida, y cada elemento
+        // elegido entero los suyos, salvo que ya lo esté su padre. Antes no se medía el texto y, si
+        // el rango empezaba y acababa en el mismo nodo, se recorría el resto del documento.
+        //
+        // > For each element selected by the range, whose parent is not selected by the range,
+        // > include the list of DOMRect objects that would result from invoking getClientRects()
+        // > on the element.
+        // > For each Text node selected or partially selected by the range (including when the
+        // > boundary-points are identical), include a DOMRect object (for the part that is
+        // > selected, not the whole line box).
+        let start_offset = self.start_offset();
+        let end_offset = self.end_offset();
+        let window = start.owner_window();
+        let text_areas = |cx: &mut JSContext, node: &Node, text: &Text| {
+            let offset = |offset| {
+                Utf16CodeUnits(offset)
+                    .to_utf32_code_units_in(&text.upcast::<CharacterData>().data())
+            };
+            let range = RangeAny::new(
+                (*node == *start).then(|| offset(start_offset)),
+                (*node == *end).then(|| offset(end_offset)),
+            );
+            window.text_areas_query(cx, node, range)
         };
 
-        nodes
-            .iter()
-            .flat_map(move |node| node.border_boxes(cx))
-            .collect()
+        if self.collapsed() || (start == end && start.is::<CharacterData>()) {
+            return match start.downcast::<Text>() {
+                Some(text) => text_areas(cx, &start, text),
+                None => vec![],
+            };
+        }
+
+        let root = start.GetRootNode(&Default::default());
+        let after = |node: &Node| {
+            node.following_nodes(&root, ShadowIncluding::No)
+                .next_skipping_children()
+        };
+        let first = match start.children().nth(start_offset as usize) {
+            _ if start.is::<CharacterData>() => Some(start.clone()),
+            Some(child) => Some(child),
+            None => after(&start),
+        };
+        let past_last = match end.children().nth(end_offset as usize) {
+            _ if end.is::<CharacterData>() => after(&end),
+            Some(child) => Some(child),
+            None => after(&end),
+        };
+
+        let mut rects = Vec::new();
+        let mut current = first;
+        // El primer nodo que ya no está dentro del último elemento elegido entero.
+        let mut past_selected_element: Option<Option<DomRoot<Node>>> = None;
+        while let Some(node) = current {
+            if past_last.as_ref() == Some(&node) {
+                break;
+            }
+            if past_selected_element.as_ref() == Some(&Some(node.clone())) {
+                past_selected_element = None;
+            }
+            if let Some(text) = node.downcast::<Text>() {
+                rects.extend(text_areas(cx, &node, text));
+            } else if past_selected_element.is_none() &&
+                node.is::<Element>() &&
+                !node.is_inclusive_ancestor_of(&end)
+            {
+                rects.extend(node.border_boxes(cx));
+                past_selected_element = Some(after(&node));
+            }
+            current = node.following_nodes(&root, ShadowIncluding::No).next();
+        }
+        rects
     }
 
     /// <https://dom.spec.whatwg.org/#concept-range-bp-set>
@@ -1419,9 +1460,17 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 3. If all rectangles in list have zero width or height, return the first rectangle in list.
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
+        let first = list.first().copied().unwrap_or_default();
         let bounding_rect = list
             .into_iter()
-            .fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+            .filter(|rect| !rect.width().is_zero() || !rect.height().is_zero())
+            .reduce(|acc, rect| {
+                // `Rect::union` pasa por alto los que no tienen superficie, y una raya cuenta.
+                let min = acc.min().min(rect.min());
+                let max = acc.max().max(rect.max());
+                euclid::Box2D::new(min, max).to_rect()
+            })
+            .unwrap_or(first);
 
         DOMRect::new(
             cx,

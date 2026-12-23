@@ -17,6 +17,7 @@ interface TextDecoder {
   [Throws] constructor(optional DOMString label = "utf-8", optional TextDecoderOptions options = {});
 
   [Throws]
+  // Cambio local de Oxido: acepta memoria compartida.
   USVString decode(optional AllowSharedBufferSource input, optional TextDecodeOptions options = {});
 };
 TextDecoder includes TextDecoderCommon;

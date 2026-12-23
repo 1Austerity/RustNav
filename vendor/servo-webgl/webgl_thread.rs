@@ -1297,6 +1297,55 @@ impl WebGLImpl {
                     .send((GenericSharedMemory::from_vec(pixels), alpha_mode))
                     .unwrap();
             },
+            WebGLCommand::ReadDrawingBuffer(size, ref sender) => {
+                let stride = size.width as usize * 4;
+                let mut pixels = vec![0; stride * size.height as usize];
+                let is_webgl2 = state.webgl_version == WebGLVersion::WebGL2;
+                let (target, binding) = if is_webgl2 {
+                    (gl::READ_FRAMEBUFFER, gl::READ_FRAMEBUFFER_BINDING)
+                } else {
+                    (gl::FRAMEBUFFER, gl::FRAMEBUFFER_BINDING)
+                };
+                let drawing_buffer = device
+                    .context_surface_info(ctx)
+                    .expect("WebGL commands run with their context current")
+                    .expect("WebGL contexts are created with a surface attached")
+                    .framebuffer_object;
+                unsafe {
+                    let framebuffer = gl.get_parameter_framebuffer(binding);
+                    let pack_buffer = is_webgl2
+                        .then(|| gl.get_parameter_buffer(gl::PIXEL_PACK_BUFFER_BINDING))
+                        .flatten();
+                    gl.bind_framebuffer(target, drawing_buffer);
+                    if pack_buffer.is_some() {
+                        gl.bind_buffer(gl::PIXEL_PACK_BUFFER, None);
+                    }
+                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                    gl.read_pixels(
+                        0,
+                        0,
+                        size.width as i32,
+                        size.height as i32,
+                        gl::RGBA,
+                        gl::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut pixels)),
+                    );
+                    if pack_buffer.is_some() {
+                        gl.bind_buffer(gl::PIXEL_PACK_BUFFER, pack_buffer);
+                    }
+                    gl.bind_framebuffer(target, framebuffer);
+                }
+                // OpenGL empieza por la fila de abajo.
+                for row in 0..size.height as usize / 2 {
+                    let (above, below) = pixels.split_at_mut((size.height as usize - 1 - row) * stride);
+                    above[row * stride..][..stride].swap_with_slice(&mut below[..stride]);
+                }
+                let alpha_mode = match (attributes.alpha, attributes.premultiplied_alpha) {
+                    (true, premultiplied) => SnapshotAlphaMode::Transparent { premultiplied },
+                    (false, _) => SnapshotAlphaMode::Opaque,
+                };
+                let _ = sender.send((GenericSharedMemory::from_vec(pixels), alpha_mode));
+            },
             WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => unsafe {
                 gl.read_pixels(
                     rect.origin.x,

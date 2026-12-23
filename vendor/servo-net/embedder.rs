@@ -15,6 +15,8 @@ use servo_url::ServoUrl;
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::sync::oneshot::Sender as TokioOneshotSender;
 
+use crate::download::Download;
+
 /// Messages sent from the network threads to the embedder.
 pub enum NetToEmbedderMsg {
     /// Open file dialog to select files. Set boolean flag to true allows to select multiple files.
@@ -39,4 +41,6 @@ pub enum NetToEmbedderMsg {
     EmbedderCookieOperationResponseWithCookies(CookieOperationId, Vec<Cookie<'static>>),
     /// Response to an asynchronous request from SiteDataManager.
     EmbedderCookieOperationResponse(CookieOperationId),
+    /// Cambio local de Oxido: una respuesta que se guarda en vez de enseñarse (ver download.rs).
+    Download(Option<WebViewId>, Download),
 }

@@ -9,7 +9,8 @@ interface MediaStream : EventTarget {
     [Throws] constructor();
     [Throws] constructor(MediaStream stream);
     [Throws] constructor(sequence<MediaStreamTrack> tracks);
-    // readonly        attribute DOMString id;
+    // Cambio local de Oxido.
+    readonly        attribute DOMString id;
     sequence<MediaStreamTrack> getAudioTracks();
     sequence<MediaStreamTrack> getVideoTracks();
     sequence<MediaStreamTrack> getTracks();
@@ -17,7 +18,8 @@ interface MediaStream : EventTarget {
     undefined addTrack(MediaStreamTrack track);
     undefined removeTrack(MediaStreamTrack track);
     MediaStream clone();
-    // readonly        attribute boolean active;
-    //                 attribute EventHandler onaddtrack;
-    //                 attribute EventHandler onremovetrack;
+    // Cambio local de Oxido. Los dos avisos solo hacen falta para lo que cambia el navegador por su cuenta.
+    readonly        attribute boolean active;
+                    attribute EventHandler onaddtrack;
+                    attribute EventHandler onremovetrack;
 };

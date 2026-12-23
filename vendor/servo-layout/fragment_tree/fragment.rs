@@ -494,6 +494,110 @@ impl TextFragment {
         ));
     }
 
+    /// Cambio local de Oxido: dónde empiezan y acaban, desde el principio del fragmento, los
+    /// caracteres de `range`, que cuenta como [`Self::character_range_in_dom_node`].
+    pub(crate) fn advances_of_character_range(&self, range: &Range<Utf32CodeUnits>) -> (Au, Au) {
+        if self.is_right_to_left() {
+            return self.advances_of_right_to_left_characters(range);
+        }
+
+        let mut current_character_index = self.character_range_in_dom_node.start;
+        let mut current_advance = Au::zero();
+        let mut start_advance = None;
+        let mut end_advance = None;
+        for glyph_store in self.glyphs.iter() {
+            let glyph_store_character_count = glyph_store.character_count();
+            if current_character_index + glyph_store_character_count < range.start {
+                current_advance += glyph_store.total_advance() +
+                    (self.justification_adjustment * glyph_store.total_word_separators() as i32);
+                current_character_index += glyph_store_character_count;
+                continue;
+            }
+
+            if current_character_index >= range.end {
+                break;
+            }
+
+            for glyph in glyph_store.glyphs() {
+                if current_character_index >= range.start {
+                    start_advance = start_advance.or(Some(current_advance));
+                }
+
+                current_character_index += glyph.character_count();
+                current_advance += glyph.advance();
+                if glyph.char_is_word_separator() {
+                    current_advance += self.justification_adjustment;
+                }
+
+                if current_character_index <= range.end {
+                    end_advance = Some(current_advance);
+                }
+            }
+        }
+
+        (
+            start_advance.unwrap_or(current_advance),
+            end_advance.unwrap_or(current_advance),
+        )
+    }
+
+    /// Cambio local de Oxido: el rectángulo, desde el origen del fragmento, que ocupan los
+    /// caracteres de `range`, o `None` si no hay ninguno aquí. Un rango vacío da una raya sin
+    /// anchura en su posición.
+    /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
+    pub(crate) fn rect_of_character_range(
+        &self,
+        range: &Range<Utf32CodeUnits>,
+    ) -> Option<PhysicalRect<Au>> {
+        let own = &self.character_range_in_dom_node;
+        let start = range.start.max(own.start);
+        let end = range.end.min(own.end);
+        let size = self.base.rect().size;
+        if start > end || (start == end && range.start != range.end) {
+            return None;
+        }
+        let (start_x, end_x) = self.advances_of_character_range(&(start..end));
+        Some(PhysicalRect::new(
+            Point2D::new(start_x, Au::zero()),
+            euclid::Size2D::new(end_x - start_x, size.height),
+        ))
+    }
+
+    /// Cambio local de Oxido: como [`Self::advances_of_character_range`], para un fragmento que se
+    /// escribe entero de derecha a izquierda: el primer carácter está en el borde derecho.
+    fn advances_of_right_to_left_characters(
+        &self,
+        range: &Range<Utf32CodeUnits>,
+    ) -> (Au, Au) {
+        let mut current_character_index = self.character_range_in_dom_node.start;
+        // La distancia desde el borde derecho.
+        let mut current_advance = Au::zero();
+        let mut start_advance = Au::zero();
+        let mut end_advance = Au::zero();
+        for glyph in self.glyphs.iter().flat_map(|slice| slice.glyphs().rev()) {
+            if current_character_index >= range.end {
+                break;
+            }
+            current_character_index += glyph.character_count();
+            current_advance += glyph.advance();
+            if glyph.char_is_word_separator() {
+                current_advance += self.justification_adjustment;
+            }
+            if current_character_index <= range.start {
+                start_advance = current_advance;
+            }
+            end_advance = current_advance;
+        }
+        let width = self.base.rect().width();
+        (width - end_advance.max(start_advance), width - start_advance)
+    }
+
+    /// Cambio local de Oxido: si este fragmento se escribe de derecha a izquierda. Cada fragmento
+    /// tiene una sola dirección.
+    fn is_right_to_left(&self) -> bool {
+        self.glyphs.first().is_some_and(|slice| slice.is_rtl())
+    }
+
     /// Whether or not the given point is within the vertical boundaries of this
     /// [`TextFragment`].
     pub(crate) fn point_is_within_vertical_boundaries(
@@ -563,6 +667,24 @@ impl TextFragment {
         // does not currently make a fragment for all selection indices.
         if point_in_fragment.y > self.base.rect().max_y() + max_vertical_offset {
             return None;
+        }
+
+        // Cambio local de Oxido: de derecha a izquierda, lo primero que se ve es el final.
+        if self.is_right_to_left() {
+            let mut current_character = self.character_range_in_dom_node.end;
+            let mut current_offset = Au::zero();
+            for glyph in self.glyphs.iter().rev().flat_map(|slice| slice.glyphs()) {
+                let mut advance = glyph.advance();
+                if glyph.char_is_word_separator() {
+                    advance += self.justification_adjustment;
+                }
+                if current_offset + advance.scale_by(0.5) >= point_in_fragment.x {
+                    break;
+                }
+                current_offset += advance;
+                current_character = current_character - glyph.character_count();
+            }
+            return Some(current_character);
         }
 
         let mut current_character = self.character_range_in_dom_node.start;

@@ -27,6 +27,7 @@ class NativeWindow11Win32 : public NativeWindow11
     bool initialize() override;
     bool getClientRect(LPRECT rect) const override;
     bool isIconic() const override;
+    bool wantsTransparency() const override;
 
     HRESULT createSwapChain(ID3D11Device *device,
                             IDXGIFactory *factory,
@@ -43,6 +44,8 @@ class NativeWindow11Win32 : public NativeWindow11
   private:
     bool mDirectComposition;
     bool mHasAlpha;
+    // Cambio local de Oxido.
+    bool mTransparencyFailed = false;
     IDCompositionDevice *mDevice;
     IDCompositionTarget *mCompositionTarget;
     IDCompositionVisual *mVisual;

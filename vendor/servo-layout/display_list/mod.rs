@@ -36,7 +36,7 @@ use style::properties::style_structs::Border;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
 use style::values::computed::{
     BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
-    NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
+    NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle, PrintColorAdjust,
 };
 use style::values::generics::NonNegative;
 use style::values::generics::color::ColorOrAuto;
@@ -68,11 +68,13 @@ use crate::fragment_tree::{
 use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
 };
+use crate::printing;
 use crate::replaced::NaturalSizes;
 use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
 
 mod background;
 mod clip;
+pub(crate) mod composited;
 mod conversions;
 mod gradient;
 mod hit_test;
@@ -151,6 +153,13 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// The background color used for the shell.
     shell_background_color: AbsoluteColor,
 
+    /// Cambio local de Oxido: se imprime sin los fondos que no pidan salir en el papel.
+    omit_backgrounds: bool,
+    is_printing: bool,
+
+    /// Cambio local de Oxido: lo que lleva clave en vez de valor (ver composited.rs).
+    composited: &'a composited::CompositedElements,
+
     /// Whether or not the `WebView` this display list is being rendered for has system focus
     /// and is the focused frame in the frame tree.
     frame_focused: bool,
@@ -204,6 +213,22 @@ impl InspectorHighlight {
 }
 
 impl DisplayListBuilder<'_> {
+    /// Cambio local de Oxido: <https://drafts.csswg.org/css-color-adjust/#print-color-adjust>
+    fn omits_background(&self, style: &ComputedValues) -> bool {
+        self.omit_backgrounds &&
+            style.get_inherited_box().print_color_adjust == PrintColorAdjust::Economy
+    }
+
+    /// The color of the glyphs, which is darker if their background is not going to be printed.
+    fn text_color(&self, style: &ComputedValues) -> AbsoluteColor {
+        let color = style.resolve_color(style.get__webkit_text_fill_color());
+        if self.omits_background(style) {
+            printing::text_color_for_paper(color)
+        } else {
+            color
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn build(
         stacking_context_tree: &mut StackingContextTree,
@@ -215,6 +240,7 @@ impl DisplayListBuilder<'_> {
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
+        omit_backgrounds: bool,
         mask_images: &mut MaskImageCache,
         paint_api: &CrossProcessPaintApi,
         webview_id: WebViewId,
@@ -223,6 +249,7 @@ impl DisplayListBuilder<'_> {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
         let pipeline_id = paint_info.pipeline_id;
+        stacking_context_tree.composited.renew_keys(pipeline_id);
         let mut webrender_display_list_builder =
             webrender_api::DisplayListBuilder::new(pipeline_id);
         webrender_display_list_builder.begin();
@@ -263,6 +290,9 @@ impl DisplayListBuilder<'_> {
             largest_contentful_paint_enabled: pref!(largest_contentful_paint_enabled),
             container_timing_enabled: pref!(container_timing_enabled),
             shell_background_color,
+            omit_backgrounds,
+            is_printing: stacking_context_tree.is_printing,
+            composited: &stacking_context_tree.composited,
             frame_focused,
             glyph_buffer: Vec::new(),
             mask_images,
@@ -338,7 +368,7 @@ impl DisplayListBuilder<'_> {
         mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
         mapping.push(SpatialId::root_scroll_node(self.pipeline_id()));
 
-        for node in scroll_tree.nodes.iter().skip(2) {
+        for (index, node) in scroll_tree.nodes.iter().enumerate().skip(2) {
             let parent_scroll_node_id = node
                 .parent
                 .expect("Should have already added root reference frame");
@@ -348,11 +378,15 @@ impl DisplayListBuilder<'_> {
 
             mapping.push(match &node.info {
                 SpatialTreeNodeInfo::ReferenceFrame(info) => {
+                    // Cambio local de Oxido: ver composited.rs.
+                    let transform = self
+                        .composited
+                        .transform_binding(index, *info.transform.to_transform());
                     let spatial_id = self.wr().push_reference_frame(
                         info.origin,
                         *parent_spatial_node_id,
                         info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
+                        transform,
                         info.kind,
                     );
                     self.wr().pop_reference_frame();
@@ -552,7 +586,8 @@ impl DisplayListBuilder<'_> {
                     .collect();
                 if effects.opacity != 1.0 {
                     filters.push(wr::FilterOp::Opacity(
-                        effects.opacity.into(),
+                        // Cambio local de Oxido: ver composited.rs.
+                        self.composited.opacity_binding(fragment, effects.opacity),
                         effects.opacity,
                     ));
                 }
@@ -1118,11 +1153,13 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         // If the document is smaller than the viewport (and doesn’t scroll),
         // we still want to paint the rest of the viewport.
         // If it’s larger, we also want to paint areas reachable after scrolling.
-        let painting_area = self
-            .fragment_tree
-            .initial_containing_block
-            .union(&self.fragment_tree.scrollable_overflow())
-            .to_webrender();
+        let painting_area =
+            printing::scroll_area(&self.fragment_tree, self.is_printing).to_webrender();
+
+        // Cambio local de Oxido.
+        if self.omits_background(&source_style) {
+            return;
+        }
 
         let background_color =
             source_style.resolve_color(&source_style.get_background().background_color);
@@ -1313,8 +1350,7 @@ impl Fragment {
 
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
         // See <https://compat.spec.whatwg.org/#the-webkit-text-fill-color>.
-        let glyph_fill_color =
-            parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
+        let glyph_fill_color = builder.text_color(&parent_style);
 
         builder.webrender_display_list_builder.push_text(
             &common,
@@ -1406,7 +1442,7 @@ impl Fragment {
         .inflate(ellipsis.advance, Au::zero())
         .to_webrender();
         let common = builder.common_properties(state, bounds, &style);
-        let color = style.resolve_color(style.get__webkit_text_fill_color());
+        let color = builder.text_color(&style);
         builder.webrender_display_list_builder.push_text(
             &common,
             bounds,
@@ -1624,45 +1660,8 @@ impl Fragment {
             return;
         }
 
-        let mut current_character_index = fragment.character_range_in_dom_node.start;
-        let mut current_advance = Au::zero();
-        let mut start_advance = None;
-        let mut end_advance = None;
-        for glyph_store in fragment.glyphs.iter() {
-            let glyph_store_character_count = glyph_store.character_count();
-            if current_character_index + glyph_store_character_count <
-                selection_character_range.start
-            {
-                current_advance += glyph_store.total_advance() +
-                    (fragment.justification_adjustment *
-                        glyph_store.total_word_separators() as i32);
-                current_character_index += glyph_store_character_count;
-                continue;
-            }
-
-            if current_character_index >= selection_character_range.end {
-                break;
-            }
-
-            for glyph in glyph_store.glyphs() {
-                if current_character_index >= selection_character_range.start {
-                    start_advance = start_advance.or(Some(current_advance));
-                }
-
-                current_character_index += glyph.character_count();
-                current_advance += glyph.advance();
-                if glyph.char_is_word_separator() {
-                    current_advance += fragment.justification_adjustment;
-                }
-
-                if current_character_index <= selection_character_range.end {
-                    end_advance = Some(current_advance);
-                }
-            }
-        }
-
-        let start_x = start_advance.unwrap_or(current_advance);
-        let end_x = end_advance.unwrap_or(current_advance);
+        // Cambio local de Oxido: la cuenta está en `TextFragment`, porque `Range` también la usa.
+        let (start_x, end_x) = fragment.advances_of_character_range(&selection_character_range);
 
         let fragment_rect = fragment.base.rect();
         let fragment_origin =
@@ -1969,6 +1968,11 @@ impl<'a> BuilderForBoxFragment<'a> {
         state: &TraversalState,
         painter: &BackgroundPainter,
     ) {
+        // Cambio local de Oxido.
+        if builder.omits_background(painter.style) {
+            return;
+        }
+
         let b = painter.style.get_background();
         let background_color = painter.style.resolve_color(&b.background_color);
         if background_color.alpha > 0.0 &&
@@ -2191,8 +2195,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                 ResolvedImage::Image { image, size, url } => {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                     let dppx = 1.0;
-                    let intrinsic =
-                        NaturalSizes::from_width_and_height(size.width / dppx, size.height / dppx);
+                    let intrinsic = NaturalSizes::of_image(&image, size / dppx);
                     let layer =
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 

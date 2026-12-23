@@ -30,6 +30,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "adblock"
+version = "0.13.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "077325d1b404c72c591c405af2df106a2c293f1d85cf896cfaa87b4f6beb5182"
+dependencies = [
+ "arrayvec",
+ "base64 0.23.1",
+ "bitflags 2.13.2",
+ "flatbuffers",
+ "idna",
+ "itertools 0.14.0",
+ "memchr",
+ "percent-encoding",
+ "regex",
+ "rustc-hash 2.1.5",
+ "seahash",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2150,6 +2172,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
+name = "flatbuffers"
+version = "25.12.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
+dependencies = [
+ "bitflags 2.13.2",
+ "rustc_version",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3971,6 +4003,7 @@ dependencies = [
  "log",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -4399,6 +4432,7 @@ dependencies = [
 name = "navegador"
 version = "0.2.0"
 dependencies = [
+ "adblock",
  "arboard",
  "chrono",
  "cifrado",
@@ -4423,9 +4457,11 @@ dependencies = [
  "servo-malloc-size-of",
  "servo-media",
  "servo-media-dummy",
+ "servo-net-traits",
  "stylo_static_prefs",
  "ureq",
  "url",
+ "windows",
  "winit",
  "winresource",
 ]
@@ -6391,6 +6427,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "seahash"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
+
+[[package]]
 name = "sec1"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6582,8 +6624,6 @@ dependencies = [
 [[package]]
 name = "servo"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5de0c1cc3153484a47e50d950e9e03c2b9137e38bb18914005bdb0b141973e4f"
 dependencies = [
  "accesskit",
  "arboard",
@@ -6830,8 +6870,6 @@ dependencies = [
 [[package]]
 name = "servo-constellation-traits"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cba3350c51ef6ad4a11556194dd0f51b9386c2d5699d02c6dde061344d512bd4"
 dependencies = [
  "accesskit",
  "base64 0.23.1",
@@ -6948,8 +6986,6 @@ dependencies = [
 [[package]]
 name = "servo-embedder-traits"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b54dbe0a750b1ec1306e9350521d71f3223f28c22294840de4184835707a9e7"
 dependencies = [
  "accesskit",
  "bitflags 2.13.2",
@@ -7158,6 +7194,7 @@ dependencies = [
  "strum",
  "stylo",
  "stylo_atoms",
+ "stylo_dom",
  "stylo_traits",
  "taffy",
  "unicode-bidi",
@@ -7564,8 +7601,6 @@ dependencies = [
 [[package]]
 name = "servo-paint"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3064ec11d6b5f140d12acfc96b5eee186ec23a1c59b8b3c13a23df59354c11d8"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -7602,8 +7637,6 @@ dependencies = [
 [[package]]
 name = "servo-paint-api"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a28fc8cde8cb0e5fab88cda84bdc0b94ab0d3127decf91af9ecd6b8755dfbbf5"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -7852,8 +7885,6 @@ dependencies = [
 [[package]]
 name = "servo-script-traits"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "161a7013b2f3da2a37bf41bcac35a3ccef1ac208e746436969f4c56fe19fbc2a"
 dependencies = [
  "accesskit",
  "bitflags 2.13.2",
@@ -7994,6 +8025,7 @@ dependencies = [
  "servo-storage-traits",
  "servo-url",
  "tempfile",
+ "url",
  "uuid",
 ]
 
@@ -8001,6 +8033,7 @@ dependencies = [
 name = "servo-storage-traits"
 version = "0.9.0"
 dependencies = [
+ "log",
  "malloc_size_of_derive",
  "serde",
  "servo-base",

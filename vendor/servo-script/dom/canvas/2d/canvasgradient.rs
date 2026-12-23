@@ -33,6 +33,7 @@ pub(crate) struct CanvasGradient {
 pub(crate) enum CanvasGradientStyle {
     Linear(#[no_trace] LinearGradientStyle),
     Radial(#[no_trace] RadialGradientStyle),
+    // Cambio local de Oxido: degradados cónicos.
     Conic(#[no_trace] ConicGradientStyle),
 }
 

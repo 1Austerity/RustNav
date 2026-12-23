@@ -216,6 +216,7 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createradialgradient>
+    // Cambio local de Oxido: lo mismo que en `canvasrenderingcontext2d.rs`.
     fn CreateConicGradient(
         &self,
         cx: &mut JSContext,

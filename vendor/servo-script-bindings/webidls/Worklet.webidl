@@ -3,11 +3,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://drafts.css-houdini.org/worklets/#worklet
-[Pref="dom_worklet_enabled", Exposed=(Window)]
+// Cambio local de Oxido: sin preferencia, porque lo necesita AudioWorklet, y con las credenciales de la norma.
+[Exposed=(Window)]
 interface Worklet {
     [NewObject] Promise<undefined> addModule(USVString moduleURL, optional WorkletOptions options = {});
 };
 
 dictionary WorkletOptions {
-    RequestCredentials credentials = "omit";
+    RequestCredentials credentials = "same-origin";
 };

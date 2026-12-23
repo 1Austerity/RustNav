@@ -20,7 +20,7 @@ use mime::Mime;
 use net_traits::image_cache::{
     FontResolver, Image, ImageCache, ImageCacheFactory, ImageCacheResponseCallback,
     ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
-    ImageResponse, PendingImageId, RasterizationCompleteResponse, RasterizationResult, VectorImage,
+    ImageResponse, PendingImageId, RasterizationCompleteResponse, RasterizationResult, VectorImage, VectorNaturalSize,
 };
 use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
@@ -200,16 +200,47 @@ mod pruebas_de_color {
     }
 }
 
+/// Cambio local de Oxido: se lee aquí el XML, y no en `usvg`, para saber qué dice la raíz de su
+/// tamaño y de su proporción.
 fn parse_svg_document_in_memory(
     bytes: &[u8],
+    cors_status: CorsStatus,
     usvg_options: Arc<usvg::Options>,
-) -> Result<usvg::Tree, &'static str> {
-    let bytes = &*colores_a_srgb(bytes);
-    usvg::Tree::from_data(bytes, &usvg_options)
-        .inspect_err(|error| {
-            warn!("Error when parsing SVG data: {error}");
+) -> Result<VectorImageData, &'static str> {
+    let parse = || {
+        let decompressed = bytes
+            .starts_with(&[0x1f, 0x8b])
+            .then(|| usvg::decompress_svgz(bytes))
+            .transpose()?;
+        let bytes = colores_a_srgb(decompressed.as_deref().unwrap_or(bytes));
+        let text = std::str::from_utf8(&bytes).map_err(|_| usvg::Error::NotAnUtf8Str)?;
+        let options = usvg::roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        };
+        let document = usvg::roxmltree::Document::parse_with_options(text, options)
+            .map_err(usvg::Error::ParsingFailed)?;
+        let svg_tree = usvg::Tree::from_xmltree(&document, &usvg_options)?;
+        let root = document.root_element();
+        let natural_size = tamano_declarado(root).unwrap_or_else(|| {
+            let (width, height) = (svg_tree.size().width(), svg_tree.size().height());
+            VectorNaturalSize {
+                width: Some(width),
+                height: Some(height),
+                ratio: Some(width / height),
+            }
+        });
+        Ok(VectorImageData {
+            svg_tree: Arc::new(svg_tree),
+            cors_status,
+            encaje: Encaje::de_la_raiz(root),
+            natural_size,
         })
-        .map_err(|_| "Not a valid SVG document")
+    };
+    parse().map_err(|error: usvg::Error| {
+        warn!("Error when parsing SVG data: {error}");
+        "Not a valid SVG document"
+    })
 }
 
 fn decode_bytes_sync(
@@ -228,15 +259,9 @@ fn decode_bytes_sync(
     });
 
     let image = if is_svg_document {
-        parse_svg_document_in_memory(bytes, usvg_options)
+        parse_svg_document_in_memory(bytes, cors, usvg_options)
             .ok()
-            .map(|svg_tree| {
-                DecodedImage::Vector(VectorImageData {
-                    svg_tree: Arc::new(svg_tree),
-                    cors_status: cors,
-                    encaje: Encaje::de_documento(bytes),
-                })
-            })
+            .map(DecodedImage::Vector)
     } else {
         load_from_memory(bytes, cors).map(DecodedImage::Raster)
     };
@@ -372,6 +397,8 @@ struct VectorImageData {
     cors_status: CorsStatus,
     /// Cambio local de Oxido: cómo encaja el dibujo si su caja tiene otra proporción.
     encaje: Encaje,
+    #[ignore_malloc_size_of = "No reserva memoria"]
+    natural_size: VectorNaturalSize,
 }
 
 /// Cambio local de Oxido: `preserveAspectRatio` de la raíz del SVG.
@@ -383,28 +410,69 @@ enum Encaje {
 }
 
 impl Encaje {
-    fn de_documento(bytes: &[u8]) -> Self {
-        let inicio = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
-        let raiz = inicio
-            .find("<svg")
-            .and_then(|i| inicio[i..].split('>').next())
-            .unwrap_or_default();
-        match raiz.split_once("preserveAspectRatio") {
-            Some((_, valor)) => {
-                let valor = valor.split(['"', '\'']).nth(1).unwrap_or_default();
-                if valor.contains("none") {
-                    Encaje::Estirar
-                } else if valor.contains("slice") {
-                    Encaje::Cubrir
-                } else {
-                    Encaje::Contener
-                }
-            },
+    fn de_la_raiz(raiz: usvg::roxmltree::Node<'_, '_>) -> Self {
+        match raiz.attribute("preserveAspectRatio") {
+            Some(valor) if valor.contains("none") => Encaje::Estirar,
+            Some(valor) if valor.contains("slice") => Encaje::Cubrir,
+            Some(_) => Encaje::Contener,
             // Sin `viewBox` no hay proporción que respetar.
-            None if !raiz.contains("viewBox") => Encaje::Estirar,
+            None if !raiz.has_attribute("viewBox") => Encaje::Estirar,
             None => Encaje::Contener,
         }
     }
+}
+
+/// Cambio local de Oxido: el tamaño que declara la raíz del SVG. Nada si no declara `viewBox` y le
+/// falta alguna medida: entonces vale lo que ocupe el dibujo.
+/// <https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS>
+fn tamano_declarado(raiz: usvg::roxmltree::Node<'_, '_>) -> Option<VectorNaturalSize> {
+    let medida = |nombre| {
+        let valor = raiz.attribute(nombre)?.trim();
+        let unidades = [
+            ("px", 1.),
+            ("pt", 96. / 72.),
+            ("pc", 16.),
+            ("in", 96.),
+            ("cm", 96. / 2.54),
+            ("mm", 96. / 25.4),
+            ("rem", 16.),
+            ("em", 16.),
+            ("ex", 8.),
+        ];
+        let (numero, unidad) = unidades
+            .into_iter()
+            .find_map(|(sufijo, unidad)| Some((valor.strip_suffix(sufijo)?, unidad)))
+            .unwrap_or((valor, 1.));
+        let medida = numero.trim_end().parse::<f32>().ok()? * unidad;
+        (medida.is_finite() && medida >= 0.).then_some(medida)
+    };
+    let (width, height) = (medida("width"), medida("height"));
+    let proporcion = |ancho: f32, alto: f32| {
+        Some(ancho / alto).filter(|proporcion| proporcion.is_normal() && *proporcion > 0.)
+    };
+    if let (Some(ancho), Some(alto)) = (width, height) {
+        return Some(VectorNaturalSize {
+            width,
+            height,
+            ratio: proporcion(ancho, alto),
+        });
+    }
+    let caja: Vec<f32> = raiz
+        .attribute("viewBox")?
+        .split(|letra: char| letra == ',' || letra.is_whitespace())
+        .filter(|trozo| !trozo.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let &[_, _, ancho, alto] = caja.as_slice() else {
+        return None;
+    };
+    let ratio = proporcion(ancho, alto)?;
+    Some(VectorNaturalSize {
+        width,
+        height,
+        ratio: (Encaje::de_la_raiz(raiz) != Encaje::Estirar).then_some(ratio),
+    })
 }
 
 /// Cambio local de Oxido: hasta este tamaño, un `<svg>` de la página se dibuja en el acto.
@@ -913,11 +981,19 @@ impl ImageCacheStore {
                 .unwrap_or_default()
         };
 
+        Self::notify_rasterization_listeners(listeners, pending_image_id, requested_size);
+    }
+
+    fn notify_rasterization_listeners(
+        listeners: Vec<(PipelineId, ImageCacheResponseCallback)>,
+        image_id: PendingImageId,
+        requested_size: DeviceIntSize,
+    ) {
         for (pipeline_id, callback) in listeners {
             callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
                 RasterizationCompleteResponse {
                     pipeline_id,
-                    image_id: pending_image_id,
+                    image_id,
                     requested_size,
                 },
             ));
@@ -940,16 +1016,18 @@ impl ImageCacheStore {
             },
             LoadResult::LoadedVectorImage(vector_image) => {
                 self.vector_images.insert(key, vector_image.clone());
-                let natural_dimensions = vector_image.svg_tree.size().to_int_size();
+                // Cambio local de Oxido: el tamaño que declara, no el de su `viewBox`.
+                let (width, height) = vector_image.natural_size.concrete_size();
                 let metadata = ImageMetadata {
-                    width: natural_dimensions.width(),
-                    height: natural_dimensions.height(),
+                    width: width.round().max(1.) as u32,
+                    height: height.round().max(1.) as u32,
                 };
 
                 let vector_image = VectorImage {
                     id: key,
                     svg_id: None,
                     metadata,
+                    natural_size: vector_image.natural_size,
                     cors_status: vector_image.cors_status,
                     load_time: pending_load.response_end,
                 };
@@ -1014,6 +1092,9 @@ impl ImageCacheStore {
                 // self.store.key_cache.pending_image_keys. Either way, we need to notify the
                 // KeyCache that it was evicted.
                 self.evict_image_from_keycache(image_id, device_size);
+                // Cambio local de Oxido: quien lo esperaba no se enteraba, y la página pasaba por
+                // no estar lista (al imprimir o capturar) hasta que se cerraba.
+                Self::notify_rasterization_listeners(entry.listeners, *image_id, *device_size);
             }
         } else {
             // If there is no corresponding rasterized_vector_image result,
@@ -1266,15 +1347,13 @@ impl ImageCache for ImageCacheImpl {
                 pending_load.final_url = Some(url.clone());
                 pending_load.response_end = Some(CrossProcessInstant::now());
                 drop(store);
-                let image = parse_svg_document_in_memory(&bytes, self.usvg_options.clone())
-                    .ok()
-                    .map(|svg_tree| {
-                        DecodedImage::Vector(VectorImageData {
-                            svg_tree: Arc::new(svg_tree),
-                            cors_status: CorsStatus::Safe,
-                            encaje: Encaje::de_documento(&bytes),
-                        })
-                    });
+                let image = parse_svg_document_in_memory(
+                    &bytes,
+                    CorsStatus::Safe,
+                    self.usvg_options.clone(),
+                )
+                .ok()
+                .map(DecodedImage::Vector);
                 let mut store = self.store.lock();
                 store.handle_decoder(DecoderMsg { key, image });
                 match store.get_completed_image_if_available(url, origin.clone(), cors_setting) {

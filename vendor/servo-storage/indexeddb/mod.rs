@@ -1031,6 +1031,29 @@ struct IndexedDBManager {
     connections: HashMap<IndexedDBDescription, HashMap<Uuid, Connection>>,
 }
 
+/// Cambio local de Oxido: si la base de datos existe, aunque nadie la haya abierto desde que arrancó
+/// el navegador.
+fn is_stored(key: &IndexedDBDescription, proxy_map: &StorageProxyMap) -> bool {
+    let names = proxy_map.handle.database_names(proxy_map.bottle_id).recv();
+    matches!(names, Ok(Ok(names)) if names.contains(&key.name))
+}
+
+/// Cambio local de Oxido: la versión de una base de datos que existe y no está abierta.
+fn stored_version(
+    key: &IndexedDBDescription,
+    proxy_map: &StorageProxyMap,
+    thread_pool: &Arc<ThreadPool>,
+) -> Result<u64, RusqliteError> {
+    let path = proxy_map
+        .handle
+        .create_database(proxy_map.bottle_id, key.name.clone())
+        .recv();
+    let Ok(Ok((path, is_new))) = path else {
+        return Err(RusqliteError::InvalidQuery);
+    };
+    SqliteEngine::new(path, is_new, key, thread_pool.clone())?.version()
+}
+
 impl IndexedDBManager {
     fn new(
         port: GenericReceiver<IndexedDBThreadMsg>,
@@ -2058,7 +2081,7 @@ impl IndexedDBManager {
         };
 
         // Step 4: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
-        let version = if let Some(db) = self.databases.remove(&key) {
+        let open_version = self.databases.remove(&key).map(|db| {
             // Step 5: Let openConnections be the set of all connections associated with db.
             // Step6: For each entry of openConnections that does not have its close pending flag set to true,
             // queue a database task to fire a version change event named versionchange
@@ -2071,47 +2094,35 @@ impl IndexedDBManager {
             // TODO: implement connections.
 
             // Step 10: Let version be db’s version.
-            let res = db.version();
-            let Ok(version) = res else {
-                *processed = true;
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(
-                        res.unwrap_err().to_string(),
-                    )))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
-            };
-
-            // Note: ensure db is dropped before deleting directory,
-            // to get around windows file locks.
-            drop(db);
+            // Note: db is dropped here, before deleting the directory, to get around windows file
+            // locks.
+            db.version()
+        });
+        // Cambio local de Oxido: también puede estar guardada desde otra visita.
+        let version = open_version.or_else(|| {
+            is_stored(&key, proxy_map).then(|| stored_version(&key, proxy_map, &self.thread_pool))
+        });
+        let version = if let Some(version) = version {
+            // Una que no se puede leer también se borra.
+            let version = version.unwrap_or_default();
 
             // Step 11: Delete db.
             // If this fails for any reason,
             // return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
-            let Ok(response) = proxy_map
+            let response = proxy_map
                 .handle
                 .delete_database(proxy_map.bottle_id, db_name.clone())
-                .recv()
-            else {
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(
-                        "Failed to communicate with client storage.".to_string(),
-                    )))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
+                .recv();
+            let error = match response {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(format!("Client storage error: {error:?}")),
+                Err(_) => Some("Failed to communicate with client storage.".to_string()),
             };
-            if let Err(err) = response {
+            if let Some(error) = error {
+                // Cambio local de Oxido: ya está atendida. Si no, atascaría las que esperan detrás.
+                *processed = true;
                 if sender
-                    .send(BackendResult::Err(BackendError::DbErr(format!(
-                        "Client storage error: {err:?}"
-                    ))))
+                    .send(BackendResult::Err(BackendError::DbErr(error)))
                     .is_err()
                 {
                     debug!("Script went away during pending database delete.");
@@ -2208,43 +2219,40 @@ impl IndexedDBManager {
 
     fn handle_sync_operation(&mut self, operation: SyncOperation) {
         match operation {
-            SyncOperation::GetDatabases(sender, origin) => {
+            SyncOperation::GetDatabases(sender, origin, proxy_map) => {
                 // The in-parallel steps of https://www.w3.org/TR/IndexedDB/#dom-idbfactory-databases
 
                 // Step 4.1 Let databases be the set of databases in storageKey.
                 // If this cannot be determined for any reason,
                 // then queue a database task to reject p with an appropriate error
                 // (e.g. an "UnknownError" DOMException) and terminate these steps.
-                // TODO: separate database and connection concepts.
-                // For now using `self.databases`, which track connections.
+                // Cambio local de Oxido: todas las guardadas, no solo las que se han abierto desde
+                // que arrancó el navegador.
+                let names = proxy_map.handle.database_names(proxy_map.bottle_id).recv();
+                let names = names.ok().and_then(Result::ok).unwrap_or_default();
 
                 // Step 4.2: Let result be a new list.
-                let info_list: Vec<DatabaseInfo> = self
-                    .databases
-                    .iter()
-                    .filter_map(|(description, info)| {
+                let info_list: Vec<DatabaseInfo> = names
+                    .into_iter()
+                    .filter_map(|name| {
                         // Step 4.3: For each db of databases:
-                        if let Ok(version) = info.version() {
-                            // Step 4.3.4: If db’s version is 0, then continue.
-                            if version == 0 {
-                                None
-                            } else {
-                                // Step 4.3.5: Let info be a new IDBDatabaseInfo dictionary.
-                                // Step 4.3.6: Set info’s name dictionary member to db’s name.
-                                // Step 4.3.7: Set info’s version dictionary member to db’s version.
-                                // Step 4.3.8: Append info to result.
-                                if description.origin == origin {
-                                    Some(DatabaseInfo {
-                                        name: description.name.clone(),
-                                        version,
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
+                        let key = IndexedDBDescription {
+                            origin: origin.clone(),
+                            name,
+                        };
+                        let version = match self.databases.get(&key) {
+                            Some(db) => db.version(),
+                            None => stored_version(&key, &proxy_map, &self.thread_pool),
+                        };
+                        // Step 4.3.4: If db’s version is 0, then continue.
+                        // Step 4.3.5: Let info be a new IDBDatabaseInfo dictionary.
+                        // Step 4.3.6: Set info’s name dictionary member to db’s name.
+                        // Step 4.3.7: Set info’s version dictionary member to db’s version.
+                        // Step 4.3.8: Append info to result.
+                        version.ok().filter(|version| *version != 0).map(|version| DatabaseInfo {
+                            name: key.name,
+                            version,
+                        })
                     })
                     .collect();
 

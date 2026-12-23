@@ -21,7 +21,7 @@ use selectors::bloom::{BLOOM_HASH_MASK, BloomFilter};
 use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
 use selectors::sink::Push;
 use servo_arc::{Arc, ArcBorrow};
-use style::CaseSensitivityExt;
+use style::{CaseSensitivityExt, thread_state};
 use style::animation::AnimationSetKey;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::AttrValue;
@@ -983,20 +983,34 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         // Handle flags that apply to the element.
         let self_flags = flags.for_self();
         if !self_flags.is_empty() {
-            self.element.insert_selector_flags(flags);
+            self.element.insert_selector_flags(self_flags);
         }
 
         // Handle flags that apply to the parent.
         let parent_flags = flags.for_parent();
-        if !parent_flags.is_empty() &&
-            let Some(p) = self.as_node().parent_element()
+        if parent_flags.is_empty() {
+            return;
+        }
+        if let Some(p) = self.as_node().parent_element() {
+            p.element.insert_selector_flags(parent_flags);
+        } else if self.parent_node_is_shadow_root() &&
+            let Some(host) = self.containing_shadow_host()
         {
-            p.element.insert_selector_flags(flags);
+            // Cambio local de Oxido: los hijos de un shadow root lo apuntan en su anfitrión, que
+            // antes no lo sabía nadie. Ver `ShadowRoot::children_changed`.
+            host.element.insert_selector_flags(parent_flags);
         }
     }
 
     fn add_element_unique_hashes(&self, filter: &mut BloomFilter) -> bool {
         each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
+        // Cambio local de Oxido: con este filtro se descarta un `:has()` sin recorrer lo que hay
+        // dentro, y entonces nadie apuntaba que un cambio aquí puede hacer que se cumpla.
+        if thread_state::get().is_layout() {
+            self.element.insert_selector_flags(
+                ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+            );
+        }
         true
     }
 

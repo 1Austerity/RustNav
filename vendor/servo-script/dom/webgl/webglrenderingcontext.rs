@@ -11,7 +11,7 @@ use std::{cmp, ptr};
 use backtrace::Backtrace;
 use bitflags::bitflags;
 use dom_struct::dom_struct;
-use euclid::default::{Point2D, Rect, Size2D};
+use euclid::default::{Point2D, Size2D};
 use js::context::{JSContext, NoGC};
 use js::conversions::ToJSValConvertible;
 use js::jsapi::{JSObject, Type};
@@ -834,13 +834,13 @@ impl WebGLRenderingContext {
                 )
             },
             TexImageSource::HTMLImageElement(image) => {
-                let document = match self.canvas {
+                // Cambio local de Oxido: también si el lienzo es un OffscreenCanvas.
+                let origin = match self.canvas {
                     HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(ref canvas) => {
-                        canvas.owner_document()
+                        canvas.owner_document().origin().clone()
                     },
-                    HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(ref _canvas) => {
-                        // TODO: Support retrieving image pixels here for OffscreenCanvas
-                        return Ok(None);
+                    HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(ref canvas) => {
+                        canvas.global().origin().clone()
                     },
                 };
                 // `same_origin` is false for an image that has not loaded yet.
@@ -848,7 +848,7 @@ impl WebGLRenderingContext {
                     return Ok(None);
                 }
 
-                if !image.same_origin(&document.origin()) {
+                if !image.same_origin(&origin) {
                     return Err(Error::Security(None));
                 }
 
@@ -877,15 +877,22 @@ impl WebGLRenderingContext {
                     y_axis_treatment,
                 )
             },
-            // TODO(emilio): Getting canvas data is implemented in CanvasRenderingContext2D,
-            // but we need to refactor it moving it to `HTMLCanvasElement` and support
-            // WebGLContext (probably via GetPixels()).
-            TexImageSource::HTMLCanvasElement(canvas) => {
-                if !canvas.origin_is_clean() {
+            // Cambio local de Oxido: OffscreenCanvas.
+            TexImageSource::HTMLCanvasElement(_) | TexImageSource::OffscreenCanvas(_) => {
+                let (origin_is_clean, snapshot) = match &source {
+                    TexImageSource::HTMLCanvasElement(canvas) => {
+                        (canvas.origin_is_clean(), canvas.get_image_data())
+                    },
+                    TexImageSource::OffscreenCanvas(canvas) => {
+                        (canvas.origin_is_clean(), canvas.get_image_data())
+                    },
+                    _ => unreachable!(),
+                };
+                if !origin_is_clean {
                     return Err(Error::Security(None));
                 }
 
-                let Some(snapshot) = canvas.get_image_data() else {
+                let Some(snapshot) = snapshot else {
                     return Ok(None);
                 };
 
@@ -2336,30 +2343,15 @@ impl CanvasContext for WebGLRenderingContext {
     // can fail and that it is UB what happens in that case.
     //
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#2.2>
+    /// Cambio local de Oxido: copia lo que se ve, y no el búfer que tenga enlazado la página.
     fn get_image_data(&self) -> Option<Snapshot> {
-        if let Err(error) = self.validate_read_framebuffer() {
-            self.webgl_error(error);
-            return None;
-        }
-
-        let mut size = self.size().cast();
-
-        let Some((fb_width, fb_height)) = self.get_current_framebuffer_size() else {
-            self.webgl_error(InvalidOperation);
-            return None;
-        };
-
-        size.width = cmp::min(size.width, fb_width as u32);
-        size.height = cmp::min(size.height, fb_height as u32);
+        let mut size: Size2D<u32> = self.size().cast();
+        size.width = cmp::min(size.width, self.DrawingBufferWidth() as u32);
+        size.height = cmp::min(size.height, self.DrawingBufferHeight() as u32);
 
         let (sender, receiver) = generic_channel::channel().unwrap();
-        self.send_command(WebGLCommand::ReadPixels(
-            Rect::from_size(size),
-            constants::RGBA,
-            constants::UNSIGNED_BYTE,
-            sender,
-        ));
-        let (data, alpha_mode) = receiver.recv().unwrap();
+        self.send_command(WebGLCommand::ReadDrawingBuffer(size, sender));
+        let (data, alpha_mode) = receiver.recv().ok()?;
         Some(Snapshot::from_vec(
             size.cast(),
             SnapshotPixelFormat::RGBA,

@@ -58,7 +58,8 @@ partial interface mixin WindowOrWorkerGlobalScope {
 
 // https://w3c.github.io/ServiceWorker/#global-caches-attribute
 partial interface mixin WindowOrWorkerGlobalScope {
-  [Pref="dom_serviceworker_enabled", SecureContext, SameObject] readonly attribute CacheStorage caches;
+  // Cambio local de Oxido: `caches` sin service workers (ver Cache.webidl).
+  [Pref="dom_storage_manager_api_enabled", SecureContext, SameObject] readonly attribute CacheStorage caches;
 };
 
 Window includes WindowOrWorkerGlobalScope;

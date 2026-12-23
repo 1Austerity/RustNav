@@ -17,6 +17,7 @@ use style::traversal::{DomTraversal, recalc_style_at};
 use crate::BoxTree;
 use crate::context::LayoutContext;
 use crate::counters::style_uses_counters;
+use crate::display_list::composited::push_box_fragments;
 use crate::dom::{DOMLayoutData, NodeExt};
 use crate::layout_root::LayoutRoot;
 
@@ -239,7 +240,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         return damage_from_parent;
     };
 
-    let (element_damage, is_display_none) = {
+    let (mut element_damage, is_display_none) = {
         let mut element_data = element.element_data_mut();
         (
             LayoutDamage::from(std::mem::take(&mut element_data.damage)),
@@ -249,8 +250,19 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     // Cambio local de Oxido: si cambia el estilo de algo dentro de un `<svg>` (por
     // ejemplo el color al pasar el ratón), hay que volver a preparar el dibujo.
+    // Que solo se mueva o se transparente el `<svg>` entero no cambia el dibujo.
+    let only_composited = element_damage == LayoutDamage::Composited;
     if !element_damage.is_empty() && !is_display_none {
-        avisar_cambio_en_svg(layout_context, node);
+        avisar_cambio_en_svg(layout_context, node, only_composited);
+    }
+
+    // Cambio local de Oxido: ver composited.rs.
+    if element_damage.contains(LayoutDamage::Composited) {
+        element_damage.remove(LayoutDamage::Composited);
+        element_damage.insert(LayoutDamage::RecalculateOverflow);
+    }
+    if !element_damage.is_empty() && !(only_composited && !is_display_none) {
+        layout_context.composited_damage.add_other_damage();
     }
 
     let has_dirty_descendants;
@@ -288,12 +300,28 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
-    damage_set.apply_damage(layout_context, layout_roots)
+    let damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
+
+    if only_composited {
+        let mut fragments = Vec::new();
+        node.with_layout_box_base_including_pseudos(|base| {
+            push_box_fragments(base, &mut fragments);
+        });
+        layout_context
+            .composited_damage
+            .add_element(node.opaque(), fragments);
+    }
+
+    damage_for_parent
 }
 
 /// Cambio local de Oxido: ver `compute_damage_and_rebuild_box_tree_below_dirty_root`.
 #[expect(unsafe_code)]
-fn avisar_cambio_en_svg<'dom>(layout_context: &LayoutContext, node: ServoLayoutNode<'dom>) {
+fn avisar_cambio_en_svg<'dom>(
+    layout_context: &LayoutContext,
+    node: ServoLayoutNode<'dom>,
+    only_composited: bool,
+) {
     let mut exterior = None;
     let mut actual = Some(node);
     while let Some(nodo) = actual {
@@ -309,7 +337,8 @@ fn avisar_cambio_en_svg<'dom>(layout_context: &LayoutContext, node: ServoLayoutN
         actual = unsafe { nodo.dangerous_flat_tree_parent() };
     }
     if let Some((nodo, datos)) = exterior &&
-        datos.source.is_some()
+        datos.source.is_some() &&
+        !(only_composited && nodo.opaque() == node.opaque())
     {
         layout_context
             .image_resolver

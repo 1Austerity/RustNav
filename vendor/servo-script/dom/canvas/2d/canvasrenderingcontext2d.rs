@@ -463,6 +463,7 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         self.canvas_state.set_direction(value)
     }
 
+    // Cambio local de Oxido: estilos de texto, filtros, degradados cónicos e `isPointInStroke`. Lo hace `canvas_state.rs`.
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
     fn LetterSpacing(&self) -> DOMString {
         self.canvas_state.letter_spacing()

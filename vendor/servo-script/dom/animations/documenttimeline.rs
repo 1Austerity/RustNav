@@ -71,8 +71,11 @@ impl DocumentTimeline {
     pub(crate) fn update(&self, window: &Window) {
         let duration_since_time_origin =
             CrossProcessInstant::now() - window.navigation_start() - self.origin_offset;
+        // Cambio local de Oxido: con la misma precisión que `performance.now()`, para que coincida
+        // con lo que reciben las funciones de `requestAnimationFrame`.
+        let microseconds = duration_since_time_origin.whole_microseconds() as i64;
         self.animation_timeline
-            .set_current_time(duration_since_time_origin);
+            .set_current_time(Duration::microseconds(microseconds.div_euclid(10) * 10));
     }
 
     /// Increments the current value of the timeline by a specific number of seconds.

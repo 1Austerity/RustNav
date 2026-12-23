@@ -7,7 +7,8 @@
 interface CSSStyleSheet : StyleSheet {
   constructor(optional CSSStyleSheetInit options = {});
 
-  // readonly attribute CSSRule? ownerRule;
+  // Cambio local de Oxido: la regla `@import` que trae la hoja.
+  readonly attribute CSSRule? ownerRule;
   [Throws, SameObject] readonly attribute CSSRuleList cssRules;
   [Throws] unsigned long insertRule(DOMString rule, optional unsigned long index = 0);
   [Throws] undefined deleteRule(unsigned long index);

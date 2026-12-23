@@ -372,6 +372,7 @@ impl GenericDrawTarget for VelloDrawTarget {
         })
     }
 
+    // Cambio local de Oxido: este dibujante no se usa; solo sigue a los cambios de `GenericDrawTarget`.
     fn apply_filters(
         &self,
         _surface: Vec<u8>,

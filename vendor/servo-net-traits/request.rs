@@ -147,6 +147,23 @@ pub enum InternalRequest {
     No,
 }
 
+/// Cambio local de Oxido: qué se hace si la respuesta es un archivo y no una página.
+#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum DownloadPolicy {
+    /// No es una navegación: la respuesta es siempre para quien la pidió.
+    #[default]
+    Never,
+    /// Una navegación: se guarda lo que no se puede enseñar.
+    IfNotDisplayable { requested_by_user: bool },
+    /// Un enlace con `download`: se guarda sea lo que sea.
+    Always {
+        suggested_name: String,
+        requested_by_user: bool,
+    },
+    /// Una navegación desde un marco sin permiso para descargar.
+    Forbidden,
+}
+
 /// <https://html.spec.whatwg.org/multipage/#preload-key>
 #[derive(Clone, Debug, Eq, Hash, Deserialize, MallocSizeOf, Serialize, PartialEq)]
 pub struct PreloadKey {
@@ -534,6 +551,7 @@ pub struct RequestBuilder {
     pub crash: Option<String>,
     /// Servo internal: whether this request originates from Servo internal implementation
     pub is_internal_request: InternalRequest,
+    pub download: DownloadPolicy,
 }
 
 impl RequestBuilder {
@@ -578,7 +596,13 @@ impl RequestBuilder {
             response_tainting: ResponseTainting::Basic,
             is_internal_request: Default::default(),
             crash: None,
+            download: DownloadPolicy::Never,
         }
+    }
+
+    pub fn download(mut self, download: DownloadPolicy) -> RequestBuilder {
+        self.download = download;
+        self
     }
 
     pub fn preload_id(mut self, preload_id: PreloadId) -> RequestBuilder {
@@ -793,6 +817,7 @@ impl RequestBuilder {
         request.user_activation = self.user_activation;
         request.policy_container = self.policy_container;
         request.is_internal_request = self.is_internal_request;
+        request.download = self.download;
         request
     }
 
@@ -883,6 +908,7 @@ pub struct Request {
     pub crash: Option<String>,
     /// Servo internal: whether this request originates from Servo internal implementation
     pub is_internal_request: InternalRequest,
+    pub download: DownloadPolicy,
 }
 
 impl Request {
@@ -930,6 +956,7 @@ impl Request {
             redirect_count: 0,
             response_tainting: ResponseTainting::Basic,
             policy_container: RequestPolicyContainer::Client,
+            download: DownloadPolicy::Never,
             is_internal_request: Default::default(),
             crash: None,
         }

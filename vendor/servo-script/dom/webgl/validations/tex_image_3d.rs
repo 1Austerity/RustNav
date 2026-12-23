@@ -138,6 +138,7 @@ pub(crate) struct TexImage3DValidator<'a> {
     common_validator: CommonTexImage3DValidator<'a>,
     format: u32,
     data_type: u32,
+    // Cambio local de Oxido: memoria compartida y `Uint8ClampedArray`.
     data: Option<&'a MaybeSharedArrayBufferView>,
 }
 

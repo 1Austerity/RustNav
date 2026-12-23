@@ -9,6 +9,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::{ServoDangerousStyleElement, ServoLayoutNode};
 use servo_arc::Arc;
 use style::context::SharedStyleContext;
+use style::Zero;
 use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
@@ -31,7 +32,7 @@ use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
     SizeConstraint,
 };
-use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
+use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
 use crate::table::Table;
 use crate::taffy::TaffyContainer;
 use crate::{ArcRefCell, PropagatedBoxTreeData};
@@ -325,7 +326,54 @@ impl IndependentFormattingContext {
         self.base.base_fragment_info
     }
 
+    /// Cambio local de Oxido: con `aspect-ratio` y una altura conocida, el ancho del contenido es
+    /// el que sale de la proporción.
+    /// <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-intrinsic>
     pub(crate) fn inline_content_sizes(
+        &self,
+        layout_context: &LayoutContext,
+        constraint_space: &ConstraintSpace,
+    ) -> InlineContentSizesResult {
+        let mut result = self.inline_content_sizes_without_ratio(layout_context, constraint_space);
+        let Some(ratio) = constraint_space
+            .preferred_aspect_ratio
+            .filter(|_| !constraint_space.has_quirky_block_size.0 && !self.is_replaced())
+        else {
+            return result;
+        };
+        let transfer = |block_size| {
+            ratio
+                .compute_dependent_size(LogicalAxis::Inline, block_size)
+                .max(Au::zero())
+        };
+        match constraint_space.maybe_quirky_block_size {
+            // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-size-transfers>
+            SizeConstraint::MinMax(min, max) => {
+                let (min, max) = (transfer(min), max.map(transfer));
+                result.sizes = result
+                    .sizes
+                    .map(|size| size.clamp_between_extremums(min, max));
+            },
+            SizeConstraint::Definite(block_size) => {
+                // Lo que hay dentro no se sale, salvo que se pida.
+                // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-minimum>
+                let style = self.style();
+                let automatic_minimum = if ratio.has_automatic_minimum &&
+                    style.min_box_size(style.writing_mode).inline.is_initial()
+                {
+                    result.sizes.min_content
+                } else {
+                    Au::zero()
+                };
+                result.sizes = transfer(block_size).max(automatic_minimum).into();
+            },
+        }
+        result.depends_on_block_constraints = true;
+        result
+    }
+
+    /// Cambio local de Oxido: el ancho de lo que hay dentro, sin contar con `aspect-ratio`.
+    pub(crate) fn inline_content_sizes_without_ratio(
         &self,
         layout_context: &LayoutContext,
         constraint_space: &ConstraintSpace,
@@ -391,6 +439,29 @@ impl IndependentFormattingContext {
             },
             _ => None,
         }
+    }
+
+    /// Cambio local de Oxido: los tamaños de un elemento reemplazado que tiene proporción pero no
+    /// medidas propias, como un `<svg viewBox>` sin `width` ni `height`. Llena el ancho disponible
+    /// y puede encoger hasta desaparecer.
+    /// <https://drafts.csswg.org/css2/#inline-replaced-width>
+    pub(crate) fn stretched_replaced_inline_content_sizes(
+        &self,
+        preferred_aspect_ratio: Option<AspectRatio>,
+        inline_stretch_size: Option<Au>,
+    ) -> Option<ContentSizes> {
+        let IndependentFormattingContextContents::Replaced(contents, _) = &self.contents else {
+            return None;
+        };
+        preferred_aspect_ratio?;
+        let natural_sizes = contents.logical_natural_sizes(self.style().writing_mode);
+        if natural_sizes.inline.is_some() || natural_sizes.block.is_some() {
+            return None;
+        }
+        Some(ContentSizes {
+            min_content: Au::zero(),
+            max_content: inline_stretch_size.unwrap_or_default().max(Au::zero()),
+        })
     }
 
     pub(crate) fn outer_inline_content_sizes(

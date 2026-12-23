@@ -13,7 +13,8 @@ use crate::computed_values::transform_style::T as TransformStyle;
 use crate::dom::TElement;
 use crate::matching::{StyleChange, StyleDifference};
 use crate::properties::{
-    ComputedValues, all_inherited_style_structs_equal, restyle_damage_rebuild_box,
+    ComputedValues, all_inherited_style_structs_equal, restyle_damage_composited,
+    restyle_damage_not_composited, restyle_damage_rebuild_box,
     restyle_damage_rebuild_stacking_context, restyle_damage_recalculate_overflow,
     restyle_damage_repaint, style_structs,
 };
@@ -28,7 +29,7 @@ bitflags! {
     /// for users of the crate to add their own custom types of damage that correspond to the
     /// layout system they are implementing.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct ServoRestyleDamage: u16 {
+    pub struct ServoRestyleDamage: u32 {
         /// Repaint the node itself.
         ///
         /// Propagates both up and down the flow tree.
@@ -48,6 +49,11 @@ bitflags! {
         ///
         /// Propagates both up and down the flow tree.
         const RELAYOUT = 0b1111;
+
+        /// Cambio local de Oxido: solo ha cambiado el valor de `transform` (y los que hacen lo
+        /// mismo) o de `opacity`. Va sin las demás marcas: quien no la conozca debe tratarla como
+        /// `RECALCULATE_OVERFLOW`.
+        const COMPOSITED = 1 << 16;
     }
 }
 
@@ -132,6 +138,7 @@ impl fmt::Display for ServoRestyleDamage {
                 "Recalculate overflow",
             ),
             (ServoRestyleDamage::RELAYOUT, "Relayout"),
+            (ServoRestyleDamage::COMPOSITED, "Composited"),
         ];
 
         for &(damage, damage_str) in &to_iter {
@@ -169,11 +176,20 @@ fn augmented_restyle_damage_rebuild_stacking_context(
         || old.guarantees_stacking_context() != new.guarantees_stacking_context()
 }
 
+/// Cambio local de Oxido: ver `ServoRestyleDamage::COMPOSITED`.
+fn only_composited_properties_changed(old: &ComputedValues, new: &ComputedValues) -> bool {
+    restyle_damage_composited(old, new)
+        && !restyle_damage_not_composited(old, new)
+        && old.guarantees_stacking_context() == new.guarantees_stacking_context()
+}
+
 fn compute_damage(old: &ComputedValues, new: &ComputedValues) -> ServoRestyleDamage {
     // Damage flags higher up the if-else chain imply damage flags lower down the if-else chain,
     // so we can skip the diffing process for later flags if an earlier flag is true
     if augmented_restyle_damage_rebuild_box(old, new) {
         ServoRestyleDamage::RELAYOUT
+    } else if only_composited_properties_changed(old, new) {
+        ServoRestyleDamage::COMPOSITED
     } else if restyle_damage_recalculate_overflow(old, new) {
         ServoRestyleDamage::RECALCULATE_OVERFLOW
     } else if augmented_restyle_damage_rebuild_stacking_context(old, new) {

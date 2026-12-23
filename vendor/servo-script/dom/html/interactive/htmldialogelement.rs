@@ -27,6 +27,7 @@ use crate::dom::closewatcher::internalclosewatcher::{
     InternalCloseWatcher, InternalCloseWatcherOwner,
 };
 use crate::dom::document::Document;
+use crate::dom::document::focus::DocumentFocusHandler;
 use crate::dom::element::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
@@ -470,10 +471,9 @@ impl HTMLDialogElement {
                 .focus(cx, &control.take().unwrap(), FocusTrigger::Script);
         }
 
-        // TODO: Step 7. Let topDocument be control's node navigable's top-level traversable's active document.
-        // TODO: Step 8. If control's node document's origin is not the same as the origin of topDocument, then return.
-        // TODO: Step 9. Empty topDocument's autofocus candidates.
-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
+        // Steps 7-10.
+        // Cambio local de Oxido.
+        DocumentFocusHandler::finish_autofocus_for(&self.owner_document());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dialog-setup-steps>

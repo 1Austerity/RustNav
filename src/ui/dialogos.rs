@@ -1,6 +1,8 @@
 //! Lo que la página (o el navegador) pregunta al usuario: diálogos de JavaScript,
 //! permisos, contraseñas, listas desplegables, colores y menú contextual.
 
+use std::time::Duration;
+
 use egui::{
     Align, Frame, Id, Key, Layout, Margin, Pos2, Rect, RichText, ScrollArea, TextEdit, vec2,
 };
@@ -9,7 +11,7 @@ use servo::{
     SelectElementOption, SelectElementOptionOrOptgroup, SimpleDialog,
 };
 
-use super::Contexto;
+use super::{AvanceImpresion, Contexto};
 use super::iconos::{self, Icono};
 use super::tema::{self, Paleta};
 use crate::accion::Accion;
@@ -18,13 +20,14 @@ use crate::pestana::Pendiente;
 pub fn dibujar(ctx: &egui::Context, c: &mut Contexto, p: &Paleta) {
     borrar_datos(ctx, c, p);
     confirmar_descarga(ctx, c, p);
+    imprimiendo(ctx, c);
     let activa = c.activa;
     let Some(pendiente) = c.pestanas[activa].pendientes.pop_front() else {
         return;
     };
     let restante = match pendiente {
         Pendiente::Control(control) => control_de_pagina(ctx, c, p, control).map(Pendiente::Control),
-        Pendiente::Permiso { peticion, sitio } => {
+        Pendiente::Permiso { peticion, sitio, clave } => {
             // Escape lo bloquea solo por esta vez.
             let descartado = ctx.input(|i| i.key_pressed(Key::Escape));
             let mut eleccion = descartado.then_some(false);
@@ -33,7 +36,9 @@ pub fn dibujar(ctx: &egui::Context, c: &mut Contexto, p: &Paleta) {
                 ctx.data_mut(|d| d.get_temp(clave_recordar).unwrap_or(false));
             modal(ctx, "permiso", 380.0, |ui| {
                 titulo(ui, &format!("{sitio} quiere {}", describir(peticion.feature())));
-                iconos::fila_interruptor(ui, p, "Recordar para este sitio", &mut recordar);
+                if clave.is_some() {
+                    iconos::fila_interruptor(ui, p, "Recordar para este sitio", &mut recordar);
+                }
                 botones(ui, |ui| {
                     if iconos::boton_principal(ui, p, "Permitir", true).clicked() {
                         eleccion = Some(true);
@@ -46,8 +51,7 @@ pub fn dibujar(ctx: &egui::Context, c: &mut Contexto, p: &Paleta) {
             ctx.data_mut(|d| d.insert_temp(clave_recordar, recordar));
             match eleccion {
                 Some(permitir) => {
-                    if recordar && !descartado {
-                        let clave = format!("{sitio}|{:?}", peticion.feature());
+                    if let Some(clave) = clave.filter(|_| recordar && !descartado) {
                         c.almacen.ajustes.permisos.insert(clave, permitir);
                         c.almacen.marcar_ajustes();
                     }
@@ -58,7 +62,7 @@ pub fn dibujar(ctx: &egui::Context, c: &mut Contexto, p: &Paleta) {
                     }
                     None
                 },
-                None => Some(Pendiente::Permiso { peticion, sitio }),
+                None => Some(Pendiente::Permiso { peticion, sitio, clave }),
             }
         },
         Pendiente::Autenticacion {
@@ -473,31 +477,55 @@ fn dialogo_javascript(
     }
 }
 
-fn confirmar_descarga(ctx: &egui::Context, c: &mut Contexto, p: &Paleta) {
-    let Some(url) = c.estado.confirmar_descarga.clone() else {
+fn imprimiendo(ctx: &egui::Context, c: &mut Contexto) {
+    let Some(avance) = c.estado.imprimiendo else {
         return;
     };
+    let mut cancelar = ctx.input(|i| i.key_pressed(Key::Escape));
+    modal(ctx, "imprimiendo", 340.0, |ui| {
+        titulo(ui, "Imprimiendo la página");
+        ui.label(match avance {
+            AvanceImpresion::Preparando => "Preparando las hojas…".to_owned(),
+            AvanceImpresion::Hoja { numero, total } => format!("Hoja {numero} de {total}"),
+        });
+        botones(ui, |ui| cancelar |= iconos::boton_texto(ui, "Cancelar").clicked());
+    });
+    if cancelar {
+        c.acciones.push(Accion::CancelarImpresion);
+    }
+    // Para notar que una página no termina de cargar.
+    ctx.request_repaint_after(Duration::from_millis(250));
+}
+
+fn confirmar_descarga(ctx: &egui::Context, c: &mut Contexto, p: &Paleta) {
+    let Some(oferta) = c.estado.confirmar_descarga.take() else {
+        return;
+    };
+    let programa = oferta.es_programa();
     let mut descargar = false;
     let mut cerrar = ctx.input(|i| i.key_pressed(Key::Escape));
     modal(ctx, "confirmar-descarga", 420.0, |ui| {
-        titulo(ui, "Este archivo es un programa");
-        let origen = url.host_str().unwrap_or("origen desconocido");
-        let texto = format!(
-            "Puede dañar tu equipo. Descárgalo solo si confías en {origen}."
-        );
+        let origen = oferta.origen();
+        let texto = if programa {
+            titulo(ui, "Este archivo es un programa");
+            format!("Puede dañar tu equipo. Descárgalo solo si confías en {origen}.")
+        } else {
+            titulo(ui, "La página quiere descargar un archivo");
+            format!("Viene de {origen}. Si no lo has pedido, cancélalo.")
+        };
         ui.add(egui::Label::new(texto).wrap());
-        ui.add(egui::Label::new(RichText::new(url.as_str()).small().color(p.tenue)).wrap());
+        ui.add(egui::Label::new(RichText::new(oferta.nombre()).small().color(p.tenue)).wrap());
         botones(ui, |ui| {
             // Lo prudente es lo destacado.
             cerrar |= iconos::boton_principal(ui, p, "Cancelar", true).clicked();
-            descargar = iconos::boton_texto(ui, "Descargar de todos modos").clicked();
+            descargar = iconos::boton_texto(ui, if programa { "Descargar de todos modos" } else { "Descargar" })
+                .clicked();
         });
     });
     if descargar {
-        c.acciones.push(Accion::DescargaConfirmada(url));
-    }
-    if descargar || cerrar {
-        c.estado.confirmar_descarga = None;
+        c.acciones.push(Accion::DescargaConfirmada(oferta));
+    } else if !cerrar {
+        c.estado.confirmar_descarga = Some(oferta);
     }
 }
 

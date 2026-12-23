@@ -11,7 +11,8 @@ interface HTMLIFrameElement : HTMLElement {
   [CEReactions, SetterThrows] attribute (TrustedHTML or DOMString) srcdoc;
   [CEReactions] attribute DOMString name;
   [SameObject, PutForwards=value] readonly attribute DOMTokenList sandbox;
-  // [CEReactions, Reflect] attribute DOMString allow;
+  // Cambio local de Oxido: allow, align, scrolling, marginHeight y marginWidth.
+  [CEReactions] attribute DOMString allow;
   [CEReactions] attribute boolean allowFullscreen;
   [CEReactions] attribute DOMString width;
   [CEReactions] attribute DOMString height;
@@ -26,17 +27,15 @@ interface HTMLIFrameElement : HTMLElement {
 
 // https://html.spec.whatwg.org/multipage/#HTMLIFrameElement-partial
 partial interface HTMLIFrameElement {
-  // [CEReactions]
-  //         attribute DOMString align;
-  // [CEReactions]
-  //         attribute DOMString scrolling;
+  [CEReactions]
+           attribute DOMString align;
+  [CEReactions]
+           attribute DOMString scrolling;
   [CEReactions]
            attribute DOMString frameBorder;
   [CEReactions]
   attribute USVString longDesc;
 
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString marginHeight;
-  // [CEReactions, LegacyNullToEmptyString]
-  // attribute DOMString marginWidth;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString marginHeight;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString marginWidth;
 };

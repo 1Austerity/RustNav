@@ -281,6 +281,7 @@ impl MathMLElementMethods<crate::DomTypeHolder> for MathMLElement {
             };
             self.upcast::<Element>().scroll_into_view_with_options(
                 cx,
+                // Cambio local de Oxido: al enfocar se salta sin animación, como en los demás elementos.
                 ScrollBehavior::Auto,
                 scroll_axis,
                 scroll_axis,

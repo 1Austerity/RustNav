@@ -24,7 +24,8 @@ use winit::dpi::PhysicalSize;
 
 use crate::accion::Accion;
 use crate::almacen::{Almacen, PestanaGuardada};
-use crate::descargas::Descarga;
+use crate::bloqueador::Bloqueador;
+use crate::descargas::{Descarga, Oferta};
 use crate::pestana::{Contenido, Pestana};
 use self::tema::Paleta;
 
@@ -40,6 +41,12 @@ struct BarraBusqueda {
 }
 
 /// Estado propio de la interfaz, separado del de las pestañas.
+#[derive(Clone, Copy)]
+pub enum AvanceImpresion {
+    Preparando,
+    Hoja { numero: usize, total: usize },
+}
+
 pub struct EstadoUi {
     /// Zona que ocupa la página web, en puntos de egui.
     pub zona_web: Rect,
@@ -63,10 +70,12 @@ pub struct EstadoUi {
     pub(crate) busqueda_inicio: String,
     pub(crate) filtro: String,
     pub(crate) url_descarga: String,
-    /// Programa que espera confirmación antes de descargarse.
-    pub(crate) confirmar_descarga: Option<url::Url>,
+    /// Descarga que espera el permiso del usuario.
+    pub(crate) confirmar_descarga: Option<Oferta>,
     pub(crate) marcador_editado: Option<(usize, String, String)>,
     pub(crate) borrar_datos: Option<(bool, bool, bool)>,
+    /// La página está preparada para el papel: hay que dibujarla, pero no se puede enseñar.
+    pub(crate) imprimiendo: Option<AvanceImpresion>,
 
     aviso: Option<(String, Instant)>,
     ayuda: Option<(EmbedderControlId, String)>,
@@ -97,6 +106,7 @@ impl Default for EstadoUi {
             confirmar_descarga: None,
             marcador_editado: None,
             borrar_datos: None,
+            imprimiendo: None,
             aviso: None,
             ayuda: None,
             entrada: None,
@@ -110,6 +120,7 @@ impl EstadoUi {
         self.confirmar_descarga.is_some()
             || self.marcador_editado.is_some()
             || self.borrar_datos.is_some()
+            || self.imprimiendo.is_some()
     }
 
     pub fn avisar(&mut self, texto: impl Into<String>) {
@@ -205,6 +216,7 @@ pub struct Contexto<'a> {
     pub activa: usize,
     pub estado: &'a mut EstadoUi,
     pub almacen: &'a mut Almacen,
+    pub bloqueador: &'a Bloqueador,
     pub descargas: &'a mut Vec<Arc<Descarga>>,
     pub lienzo: &'a Rc<OffscreenRenderingContext>,
     pub oscuro: bool,
@@ -268,7 +280,8 @@ pub fn dibujar(ui: &mut Ui, c: &mut Contexto) {
             c.estado.zona_web = zona;
             let es_web = c.pestana().contenido == Contenido::Web;
             // Blanco bajo una web que aún no ha dibujado nada: es lo que mostrará.
-            let fondo = if es_web { Color32::WHITE } else { paleta.fondo };
+            let blanco = es_web && c.estado.imprimiendo.is_none();
+            let fondo = if blanco { Color32::WHITE } else { paleta.fondo };
             ui.painter().rect_filled(zona, radios, fondo);
             if es_web {
                 pagina_web(ui, c, zona);
@@ -345,6 +358,10 @@ fn pagina_web(ui: &mut Ui, c: &mut Contexto, zona: Rect) {
     let Some(vista) = c.pestana().vista.clone() else {
         return;
     };
+    if c.estado.imprimiendo.is_some() {
+        vista.paint();
+        return;
+    }
     let ancho = (zona.width() * ppp).round().max(1.0) as u32;
     let alto = (zona.height() * ppp).round().max(1.0) as u32;
     let actual = c.lienzo.size();

@@ -6,85 +6,32 @@
 //!
 //! Un documento no puede tocar el elemento `<iframe>` que lo contiene si es de otro sitio,
 //! porque vive en otro hilo. Los portales de juegos van siempre así. Aquí se guarda lo que
-//! la página concede a cada marco y cómo avisar al hilo de cada lado.
+//! la página concede a cada marco y cómo avisar al hilo de cada lado. También dónde está cada
+//! marco, para colocar en la ventana el vídeo protegido que haya dentro.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use servo_base::id::{BrowsingContextId, PipelineId};
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ImmutableOrigin;
 use style::Atom;
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::document::{Document, LocalDescendantNavigablesIterator};
+use crate::dom::document::permissions_policy::{ContainerPolicy, PermissionsPolicy};
 use crate::dom::element::element::Element;
 use crate::dom::html::embedded_content::htmliframeelement::HTMLIFrameElement;
-use crate::dom::node::NodeTraits;
+use crate::dom::node::{Node, NodeTraits};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
 use crate::tasks::task_source::SendableTaskSource;
 use js::context::JSContext;
 
-/// A quién se concede la pantalla completa dentro de un marco.
-/// <https://w3c.github.io/webappsec-permissions-policy/#iframe-allow-attribute>
-#[derive(Default)]
-struct Allowlist {
-    everyone: bool,
-    /// Se concedió a lo que indica `src`. Cuenta para los marcos aislados, cuyo origen es opaco.
-    src: bool,
-    origins: Vec<ImmutableOrigin>,
-}
-
-impl Allowlist {
-    fn new(
-        allow: Option<&str>,
-        allowfullscreen: bool,
-        parent: &ImmutableOrigin,
-        src: &ImmutableOrigin,
-    ) -> Self {
-        let directive = allow.into_iter().flat_map(|allow| allow.split(';')).find_map(|directive| {
-            let mut tokens = directive.split_ascii_whitespace();
-            tokens
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case("fullscreen"))
-                .then(|| tokens.collect::<Vec<_>>())
-        });
-        let mut list = Self::default();
-        // Lo que diga `allow` manda sobre `allowfullscreen`.
-        let Some(tokens) = directive else {
-            list.everyone = allowfullscreen;
-            list.origins.push(parent.clone());
-            return list;
-        };
-        if tokens.is_empty() {
-            list.src = true;
-        }
-        for token in tokens {
-            if token == "*" {
-                list.everyone = true;
-            } else if token.eq_ignore_ascii_case("'src'") {
-                list.src = true;
-            } else if token.eq_ignore_ascii_case("'self'") {
-                list.origins.push(parent.clone());
-            } else if let Ok(url) = ServoUrl::parse(token) {
-                list.origins.push(url.origin());
-            }
-        }
-        if list.src {
-            list.origins.push(src.clone());
-        }
-        list
-    }
-
-    fn allows(&self, origin: &ImmutableOrigin) -> bool {
-        self.everyone || self.origins.contains(origin) || (self.src && !origin.is_tuple())
-    }
-}
-
 struct Frame {
-    allowlist: Allowlist,
+    container_policy: ContainerPolicy,
+    parent_policy: Arc<PermissionsPolicy>,
     parent: PipelineId,
     parent_origin: ImmutableOrigin,
     /// `None` si el marco está directamente en la página principal.
@@ -92,6 +39,8 @@ struct Frame {
     parent_tasks: SendableTaskSource,
     /// El documento de otro sitio que está a pantalla completa dentro del marco.
     fullscreen_child: Option<(PipelineId, SendableTaskSource)>,
+    /// Esquina del contenido en la ventana de la página contenedora, en píxeles de la pantalla.
+    corner: Option<(f32, f32)>,
 }
 
 static FRAMES: LazyLock<Mutex<FxHashMap<BrowsingContextId, Frame>>> = LazyLock::new(Default::default);
@@ -124,7 +73,7 @@ pub(crate) fn register(iframe: &HTMLIFrameElement) {
         .and_then(|src| document.encoding_parse_a_url(&src).ok())
         .filter(|url| url.scheme() != "about")
         .map_or_else(|| parent_origin.clone(), |url| url.origin());
-    let allowlist = Allowlist::new(
+    let container_policy = ContainerPolicy::new(
         attribute("allow").as_deref(),
         attribute("allowfullscreen").is_some(),
         &parent_origin,
@@ -133,46 +82,91 @@ pub(crate) fn register(iframe: &HTMLIFrameElement) {
     let mut frames = FRAMES.lock();
     // Las páginas que se cierran no quitan sus marcos uno a uno.
     frames.retain(|_, frame| !frame.parent_tasks.canceller.cancelled());
-    let fullscreen_child = frames
+    let (fullscreen_child, corner) = frames
         .remove(&context)
-        .and_then(|frame| frame.fullscreen_child);
+        .map_or((None, None), |frame| (frame.fullscreen_child, frame.corner));
     frames.insert(
         context,
         Frame {
-            allowlist,
+            container_policy,
+            parent_policy: document.permissions_policy(),
             parent: document.pipeline_id(),
             parent_origin,
             parent_context: (!window.is_top_level())
                 .then(|| window.window_proxy().browsing_context_id()),
             parent_tasks: tasks_of(&document),
             fullscreen_child,
+            corner,
         },
     );
+}
+
+/// Apunta dónde están los marcos de `document`, recién colocados.
+pub(crate) fn place_children(cx: &mut JSContext, document: &Document) {
+    let iframes: Vec<_> = document
+        .iframes()
+        .iter()
+        .map(|iframe| DomRoot::from_ref(&*iframe))
+        .collect();
+    let scale = document.window().device_pixel_ratio().get();
+    for iframe in iframes {
+        let Some(context) = iframe.browsing_context_id() else {
+            continue;
+        };
+        let corner = iframe.upcast::<Node>().content_box(cx).map(|content| {
+            (
+                content.origin.x.to_f32_px() * scale,
+                content.origin.y.to_f32_px() * scale,
+            )
+        });
+        if let Some(frame) = FRAMES.lock().get_mut(&context) {
+            frame.corner = corner;
+        }
+    }
+}
+
+/// Dónde empieza `document` dentro de la página principal, en píxeles de la pantalla.
+pub(crate) fn corner_of(document: &Document) -> Option<(f32, f32)> {
+    let window = document.window();
+    let (mut x, mut y) = (0., 0.);
+    let mut context = (!window.is_top_level()).then(|| window.window_proxy().browsing_context_id());
+    let frames = FRAMES.lock();
+    while let Some(inner) = context {
+        let frame = frames.get(&inner)?;
+        let Some(corner) = frame.corner else {
+            // Una página quieta no lo ha dicho aún: se le pregunta, y vale para la próxima vez.
+            let parent = frame.parent;
+            frame.parent_tasks.queue(task!(place_the_frames: move |cx| {
+                if let Some(document) = ScriptThread::find_document(parent) {
+                    place_children(cx, &document);
+                }
+            }));
+            return None;
+        };
+        x += corner.0;
+        y += corner.1;
+        context = frame.parent_context;
+    }
+    Some((x, y))
 }
 
 pub(crate) fn unregister(context: BrowsingContextId) {
     FRAMES.lock().remove(&context);
 }
 
-/// El documento de un marco solo puede si se lo conceden todas las páginas que lo contienen.
-pub(crate) fn is_allowed(document: &Document) -> bool {
-    let frames = FRAMES.lock();
-    let mut context = document.window().window_proxy().browsing_context_id();
-    let mut origin = document.origin().immutable().clone();
-    for _ in 0..frames.len() {
-        let Some(frame) = frames.get(&context) else {
-            return false;
-        };
-        if !frame.allowlist.allows(&origin) {
-            return false;
-        }
-        let Some(parent) = frame.parent_context else {
-            return true;
-        };
-        context = parent;
-        origin = frame.parent_origin.clone();
-    }
-    false
+/// Lo que puede usar un documento nuevo que se va a mostrar en el marco `context`.
+pub(crate) fn policy_for(context: BrowsingContextId, origin: &ImmutableOrigin) -> PermissionsPolicy {
+    FRAMES
+        .lock()
+        .get(&context)
+        .map_or_else(PermissionsPolicy::nothing, |frame| {
+            PermissionsPolicy::for_frame(
+                &frame.parent_policy,
+                &frame.parent_origin,
+                &frame.container_policy,
+                origin,
+            )
+        })
 }
 
 /// El marco que contiene a `document`, si es de una página de otro sitio.

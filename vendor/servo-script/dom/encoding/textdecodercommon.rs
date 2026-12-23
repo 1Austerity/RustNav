@@ -109,6 +109,7 @@ impl TextDecoderCommon {
         let mut io_queue = self.io_queue.borrow_mut();
         let input = match input {
             Some(input) => {
+                // Cambio local de Oxido: acepta memoria compartida, que se copia porque otro hilo puede cambiarla.
                 let bytes = get_maybe_shared_buffer_source(input, no_gc).read();
                 if io_queue.is_empty() {
                     bytes

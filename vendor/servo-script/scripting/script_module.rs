@@ -55,6 +55,7 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
 use crate::dom::bindings::codegen::UnionTypes::MediaListOrString;
 use crate::dom::bindings::error::{ErrorToJsval, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
+// Cambio local de Oxido: un fallo de Rust no puede atravesar C++; se aparta y se retoma al volver.
 use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::{DOMString, USVString};

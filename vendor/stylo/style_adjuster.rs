@@ -886,6 +886,15 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         let Some(element) = element.filter(|element| is(element, &legend)) else {
             return;
         };
+        // https://html.spec.whatwg.org/multipage/#the-fieldset-and-legend-elements
+        // Como en los otros motores, aunque no esté dentro de un `<fieldset>`.
+        let display = *self.style.get_box().get_display();
+        let blockified = display.equivalent_block_display(false);
+        if display != blockified {
+            self.style
+                .mutate_box()
+                .set_adjusted_display(blockified, false);
+        }
         if !element
             .traversal_parent()
             .is_some_and(|parent| is(&parent, &crate::LocalName::from("fieldset")))

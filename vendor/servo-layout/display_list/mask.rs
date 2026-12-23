@@ -890,7 +890,7 @@ fn resolve_layer(
             ))
         },
         ResolvedImage::Image { image, size, .. } => {
-            let tiling = tiling(NaturalSizes::from_width_and_height(size.width, size.height))?;
+            let tiling = tiling(NaturalSizes::of_image(&image, size))?;
             let tile_pixels = DeviceIntSize::new(
                 ((tiling.tile_size.width * scale).round() as i32).clamp(1, MAX_MASK_SIDE as i32),
                 ((tiling.tile_size.height * scale).round() as i32).clamp(1, MAX_MASK_SIDE as i32),

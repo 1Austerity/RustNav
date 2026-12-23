@@ -16,6 +16,7 @@ use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::str::DOMString;
 use servo_url::ServoUrl;
+use storage_traits::cache_storage::{CachedResponse, CachedResponseType};
 use url::Position;
 
 use crate::dom::RootedPromise;
@@ -30,7 +31,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{ByteString, USVString, serialize_jsval_to_json_utf8};
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::headers::{Guard, Headers, is_obs_text, is_vchar};
+use crate::dom::headers::{Guard, Headers, headers_from_cache, is_obs_text, is_vchar};
 use crate::dom::stream::readablestream::ReadableStream;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
 use crate::fetch::body::{
@@ -110,6 +111,68 @@ impl Response {
             global,
             None,
         )
+    }
+
+    /// Cambio local de Oxido: una respuesta guardada en `caches`.
+    pub(crate) fn from_cache(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+        cached: CachedResponse,
+    ) -> Fallible<DomRoot<Response>> {
+        let body = match cached.body {
+            Some(body) => Some(ReadableStream::new_from_bytes_with_byte_reading_support(
+                cx, global, body,
+            )?),
+            None => None,
+        };
+        let response = Response::new(cx, global);
+        response.body_stream.set(body.as_deref());
+        if (100..600).contains(&cached.status) {
+            response.set_status(&HttpStatus::new_raw(cached.status, cached.status_text));
+        }
+        *response.url.borrow_mut() = cached.url;
+        response.set_redirected(cached.redirected);
+        let headers = response.Headers(cx);
+        headers.set_headers(headers_from_cache(cached.headers));
+        headers.set_guard(Guard::Immutable);
+        // Las opacas pierden aquí lo que la página no puede ver.
+        response.set_type(
+            cx,
+            match cached.response_type {
+                CachedResponseType::Basic => DOMResponseType::Basic,
+                CachedResponseType::Cors => DOMResponseType::Cors,
+                CachedResponseType::Default => DOMResponseType::Default,
+                CachedResponseType::Error => DOMResponseType::Error,
+                CachedResponseType::Opaque => DOMResponseType::Opaque,
+                CachedResponseType::OpaqueRedirect => DOMResponseType::Opaqueredirect,
+            },
+        );
+        Ok(response)
+    }
+
+    /// Cambio local de Oxido: lo que se guarda en `caches`, a falta del cuerpo.
+    pub(crate) fn to_cache(&self, cx: &mut js::context::JSContext) -> CachedResponse {
+        let headers = self.Headers(cx).get_headers_list();
+        let status = self.status.borrow();
+        CachedResponse {
+            response_type: match *self.response_type.borrow() {
+                DOMResponseType::Basic => CachedResponseType::Basic,
+                DOMResponseType::Cors => CachedResponseType::Cors,
+                DOMResponseType::Default => CachedResponseType::Default,
+                DOMResponseType::Error => CachedResponseType::Error,
+                DOMResponseType::Opaque => CachedResponseType::Opaque,
+                DOMResponseType::Opaqueredirect => CachedResponseType::OpaqueRedirect,
+            },
+            url: self.url.borrow().clone(),
+            redirected: self.redirected.get(),
+            status: status.raw_code(),
+            status_text: status.message().to_vec(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+                .collect(),
+            body: None,
+        }
     }
 
     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {

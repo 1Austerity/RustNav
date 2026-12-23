@@ -9,7 +9,8 @@ interface StyleSheet {
   readonly attribute DOMString? href;
 
   readonly attribute Element? ownerNode;
-  // readonly attribute StyleSheet? parentStyleSheet;
+  // Cambio local de Oxido: la hoja que importa a esta.
+  readonly attribute CSSStyleSheet? parentStyleSheet;
   readonly attribute DOMString? title;
 
   [SameObject, PutForwards=mediaText] readonly attribute MediaList media;

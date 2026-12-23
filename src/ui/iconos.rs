@@ -36,6 +36,7 @@ pub enum Icono {
     Editar = 0xE70F,
     Copiar = 0xE8C8,
     Camara = 0xE722,
+    Imprimir = 0xE749,
     Guardar = 0xE74E,
     Codigo = 0xE943,
     PantallaCompleta = 0xE740,

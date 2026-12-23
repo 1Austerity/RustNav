@@ -29,6 +29,8 @@ pub enum ParamType {
     Ratio,
     Attack,
     Release,
+    // Cambio local de Oxido: los que declara el procesador de un AudioWorkletNode.
+    Worklet(u32),
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, MallocSizeOf)]

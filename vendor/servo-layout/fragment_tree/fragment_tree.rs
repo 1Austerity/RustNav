@@ -134,6 +134,26 @@ impl FragmentTree {
             .find_map(|child| child.find(&self.initial_containing_block, 0, &mut process_func))
     }
 
+    /// Cambio local de Oxido: recorre todo lo que se desplaza con el documento.
+    pub(crate) fn find_in_flow(
+        &self,
+        mut process_func: impl FnMut(&Fragment, &PhysicalRect<Au>),
+    ) {
+        for root in &self.root_fragments {
+            if root
+                .retrieve_box_fragment()
+                .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
+            {
+                continue;
+            }
+            let _: Option<()> =
+                root.find(&self.initial_containing_block, 0, &mut |fragment, _, rect| {
+                    process_func(fragment, rect);
+                    None
+                });
+        }
+    }
+
     /// Find the `<body>` element's [`Fragment`], if it exists in this [`FragmentTree`].
     pub(crate) fn body_fragment(&self) -> Option<Arc<BoxFragment>> {
         fn find_body_from_box_fragment(

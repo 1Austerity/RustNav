@@ -26,6 +26,7 @@ interface URL {
            attribute USVString hash;
 
   // https://w3c.github.io/FileAPI/#creating-revoking
+  // Cambio local de Oxido: vídeo por fragmentos.
   static DOMString createObjectURL((Blob or MediaSource) obj);
   static undefined revokeObjectURL(DOMString url);
 

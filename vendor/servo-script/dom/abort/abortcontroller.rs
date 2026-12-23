@@ -24,6 +24,7 @@ pub(crate) struct AbortController {
 
 impl AbortController {
     /// <https://dom.spec.whatwg.org/#dom-abortcontroller-abortcontroller>
+    // Cambio local de Oxido: visible para `TaskController`, que hereda de aquí.
     pub(crate) fn new_inherited(signal: &AbortSignal) -> AbortController {
         // Note: continuation of the constructor steps.
 

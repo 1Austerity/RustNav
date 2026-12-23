@@ -115,7 +115,7 @@ use embedder_traits::{
     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
+    NewWebViewDetails, PaintHitTestResult, PrintCommand, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
     WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
@@ -293,6 +293,22 @@ struct WorkerAnimationFrameProvider {
 struct ServiceWorkerPendingUpdate {
     pipelines: HashMap<PipelineId, usize>,
     origin: ImmutableOrigin,
+}
+
+/// Cambio local de Oxido: una página que se imprime.
+struct Printing {
+    webview_id: WebViewId,
+    /// The page or the frame that fills the sheets.
+    root: BrowsingContextId,
+    /// The embedder gives every page that shares its surface the size of the paper. They receive
+    /// the last size at the end, if it is not the one that they already had.
+    held_viewports: FxHashMap<WebViewId, ViewportDetails>,
+}
+
+impl Printing {
+    fn is_capturing(&self, webview_id: WebViewId) -> bool {
+        PainterId::from(self.webview_id) == PainterId::from(webview_id)
+    }
 }
 
 /// The `Constellation` itself. In the servo browser, there is one
@@ -511,6 +527,9 @@ pub struct Constellation<STF, SWF> {
 
     /// Pipeline ID of the active media session.
     active_media_session: Option<PipelineId>,
+
+    /// Cambio local de Oxido: lo que se está imprimiendo.
+    printing: Option<Printing>,
 
     /// Screen wake locks held by each pipeline. The provider is notified only when the first
     /// one is acquired and when the last one is released.
@@ -761,6 +780,7 @@ where
                     active_keyboard_modifiers: Modifiers::empty(),
                     hard_fail,
                     active_media_session: None,
+                    printing: None,
                     screen_wake_locks: Default::default(),
                     wake_lock_provider: state.wake_lock_provider,
                     #[cfg(feature = "multiprocess")]
@@ -1421,6 +1441,9 @@ where
                     new_viewport_details,
                     size_type,
                 );
+            },
+            EmbedderToConstellationMessage::Print(webview_id, command) => {
+                self.handle_print_msg(webview_id, command);
             },
             EmbedderToConstellationMessage::ThemeChange(webview_id, theme) => {
                 self.handle_theme_change(webview_id, theme);
@@ -3615,6 +3638,15 @@ where
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
+            // Cambio local de Oxido.
+            if self
+                .printing
+                .as_ref()
+                .is_some_and(|printing| printing.webview_id == webview_id)
+            {
+                self.stop_printing();
+            }
+
             // Any queued history traversal requests are never going to finish at this point,
             // so notify the embedder that they are now finished.
             if let Some(ongoing_request) = webview.ongoing_history_traversal_request {
@@ -4561,6 +4593,22 @@ where
         };
 
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
+
+        // Cambio local de Oxido: un marco cuya respuesta es una descarga o no trae contenido se
+        // queda con la página que tenía. Sin avisar a su elemento, la página que lo contiene no
+        // terminaba nunca de cargar.
+        if let Some(browsing_context) = self.browsing_contexts.get(&change.browsing_context_id) &&
+            let Some(parent_pipeline_id) = browsing_context.parent_pipeline_id
+        {
+            let message = ScriptThreadMessage::UpdatePipelineId(
+                parent_pipeline_id,
+                change.browsing_context_id,
+                webview_id,
+                browsing_context.pipeline_id,
+                UpdatePipelineIdReason::Traversal,
+            );
+            self.send_message_to_pipeline(parent_pipeline_id, message, "Child load aborted");
+        }
 
         if change.browsing_context_id == BrowsingContextId::from(webview_id) &&
             !self.webview_is_navigating(webview_id)
@@ -5680,11 +5728,12 @@ where
                         Some(previous_url.clone())
                     }
                 },
+                // Cambio local de Oxido: `pushState` también cambia la dirección.
+                SessionHistoryDiff::Pipeline { ref new_url, .. } |
                 SessionHistoryDiff::Hash { ref new_url, .. } => {
                     *previous_url = new_url.clone();
                     Some(new_url.clone())
                 },
-                _ => Some(previous_url.clone()),
             };
 
         let resolve_url_past = |previous_url: &mut ServoUrl, diff: &SessionHistoryDiff| match *diff
@@ -5708,11 +5757,11 @@ where
                     Some(previous_url.clone())
                 }
             },
+            SessionHistoryDiff::Pipeline { ref old_url, .. } |
             SessionHistoryDiff::Hash { ref old_url, .. } => {
                 *previous_url = old_url.clone();
                 Some(old_url.clone())
             },
-            _ => Some(previous_url.clone()),
         };
 
         let mut entries: Vec<ServoUrl> = session_history
@@ -6053,6 +6102,14 @@ where
             new_viewport_details
         );
 
+        // Cambio local de Oxido.
+        if let Some(printing) = self.printing.as_mut() &&
+            printing.is_capturing(webview_id)
+        {
+            printing.held_viewports.insert(webview_id, new_viewport_details);
+            return;
+        }
+
         let browsing_context_id = BrowsingContextId::from(webview_id);
         self.resize_browsing_context(
             webview_id,
@@ -6060,6 +6117,91 @@ where
             size_type,
             browsing_context_id,
         );
+    }
+
+    /// Cambio local de Oxido: envía un paso de la impresión al documento que se imprime y a sus
+    /// marcos. Ver printing.rs de servo-script.
+    fn handle_print_msg(&mut self, webview_id: WebViewId, command: PrintCommand) {
+        if let PrintCommand::Prepare(settings) = command {
+            let root = settings
+                .document
+                .and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
+                .filter(|pipeline| pipeline.webview_id == webview_id)
+                .map_or(BrowsingContextId::from(webview_id), |pipeline| {
+                    pipeline.browsing_context_id
+                });
+            let held_viewports = self
+                .printing
+                .take()
+                .map(|printing| printing.held_viewports)
+                .unwrap_or_default();
+            self.printing = Some(Printing {
+                webview_id,
+                root,
+                held_viewports,
+            });
+            // Un marco se imprime como si fuera la página entera.
+            if root != BrowsingContextId::from(webview_id) &&
+                let Some(frame_tree) = self.browsing_context_to_sendable(root)
+            {
+                self.paint_proxy
+                    .send(PaintMessage::SetFrameTreeForWebView(webview_id, frame_tree));
+            }
+        }
+
+        let root = match &self.printing {
+            Some(printing) if printing.webview_id == webview_id => printing.root,
+            // La página lo pidió pero no se ha llegado a imprimir.
+            _ => BrowsingContextId::from(webview_id),
+        };
+        for browsing_context in self.fully_active_descendant_browsing_contexts_iter(root) {
+            let Some(pipeline) = self.pipelines.get(&browsing_context.pipeline_id) else {
+                continue;
+            };
+            let _ = pipeline.event_loop.send(ScriptThreadMessage::Print(
+                pipeline.id,
+                command,
+                browsing_context.id == root,
+            ));
+        }
+
+        if command == PrintCommand::Finish &&
+            self.printing
+                .as_ref()
+                .is_some_and(|printing| printing.webview_id == webview_id)
+        {
+            self.stop_printing();
+        }
+    }
+
+    /// Cambio local de Oxido: las páginas vuelven a saber cuánto mide la ventana.
+    fn stop_printing(&mut self) {
+        let Some(printing) = self.printing.take() else {
+            return;
+        };
+        if printing.root != BrowsingContextId::from(printing.webview_id) &&
+            let Some(frame_tree) =
+                self.browsing_context_to_sendable(BrowsingContextId::from(printing.webview_id))
+        {
+            self.paint_proxy
+                .send(PaintMessage::SetFrameTreeForWebView(
+                    printing.webview_id,
+                    frame_tree,
+                ));
+        }
+        for (webview_id, viewport_details) in printing.held_viewports {
+            if self
+                .browsing_contexts
+                .get(&BrowsingContextId::from(webview_id))
+                .is_some_and(|context| context.viewport_details != viewport_details)
+            {
+                self.handle_change_viewport_details_msg(
+                    webview_id,
+                    viewport_details,
+                    WindowSizeType::Resize,
+                );
+            }
+        }
     }
 
     /// Called when the window exits from fullscreen mode
@@ -6628,6 +6770,14 @@ where
             warn!("Discarding pinch zoom update for unknown pipeline");
             return;
         };
+        // Cambio local de Oxido.
+        if self
+            .printing
+            .as_ref()
+            .is_some_and(|printing| printing.is_capturing(pipeline.webview_id))
+        {
+            return;
+        }
         if let Err(error) = pipeline
             .event_loop
             .send(ScriptThreadMessage::UpdatePinchZoomInfos(

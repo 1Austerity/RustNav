@@ -6,18 +6,20 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use euclid::Scale;
+use http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use servo::{
-    AllowOrDenyRequest, AuthenticationRequest, CreateNewWebViewRequest, EmbedderControl,
+    AllowOrDenyRequest, AuthenticationRequest, CreateNewWebViewRequest, Download, EmbedderControl,
     EmbedderControlId, GamepadDelegate, GamepadHapticEffectRequest,
     GamepadHapticEffectRequestType, GamepadHapticEffectType, LoadStatus, MediaSessionEvent, NavigationRequest, Notification,
     OffscreenRenderingContext, UserContentManager,
-    PermissionRequest, RenderingContext, ServoDelegate, WebResourceLoad, WebResourceResponse,
+    PermissionRequest, PipelineId, PrintLayout, RenderingContext, ServoDelegate, WebResourceLoad, WebResourceResponse,
     WebView, WebViewDelegate, WebViewId,
 };
 use url::Url;
 use winit::window::Window;
 
-use crate::{bloqueador, descargas, direccion};
+use crate::bloqueador::Bloqueador;
+use crate::direccion;
 
 pub enum Aviso {
     Titulo(WebViewId),
@@ -26,7 +28,8 @@ pub enum Aviso {
     Icono(WebViewId),
     Estado(WebViewId, Option<String>),
     Cerrada(WebViewId),
-    Nueva(WebView),
+    /// Una página abre otra pestaña; dice si fue con un clic del usuario.
+    Nueva(WebView, bool),
     Control(WebViewId, EmbedderControl),
     OcultarControl(EmbedderControlId),
     Permiso(WebViewId, PermissionRequest),
@@ -34,10 +37,12 @@ pub enum Aviso {
     PantallaCompleta(bool),
     Fallo(WebViewId, String),
     Notificacion(Notification),
-    Descargar(Url),
+    Descarga(WebViewId, Download),
+    /// Un documento de la página llama a `window.print()`.
+    Imprimir(WebViewId, PipelineId),
+    HojasRepartidas(WebViewId, PrintLayout),
     Bloqueado(WebViewId, String),
     EmergenteBloqueada,
-    DescargaBloqueada,
 }
 
 /// Margen para considerar que una acción de la página la provocó el usuario.
@@ -50,6 +55,7 @@ pub struct Delegado {
     pub lienzo: Rc<OffscreenRenderingContext>,
     pub contenidos: Rc<UserContentManager>,
     pub bloquear: Cell<bool>,
+    pub bloqueador: Rc<Bloqueador>,
     pub bloquear_emergentes: Cell<bool>,
     pub sin_escudo: RefCell<Vec<String>>,
     /// Último clic o tecla del usuario y la página que lo recibió; cada gesto
@@ -68,7 +74,7 @@ impl Delegado {
             .any(|(id, t)| *id == vista && t.elapsed() < Duration::from_secs(2))
     }
 
-    fn consumir_gesto(&self, vista: WebViewId) -> bool {
+    pub fn consumir_gesto(&self, vista: WebViewId) -> bool {
         let gesto = self.gesto.take();
         match gesto {
             Some((origen, t)) if origen == vista => t.elapsed() < VIGENCIA_DEL_GESTO,
@@ -89,6 +95,14 @@ impl Delegado {
 impl WebViewDelegate for Delegado {
     fn notify_new_frame_ready(&self, _: WebView) {
         self.ventana.request_redraw();
+    }
+
+    fn request_print(&self, vista: WebView, documento: PipelineId) {
+        self.avisar(Aviso::Imprimir(vista.id(), documento));
+    }
+
+    fn notify_print_layout_ready(&self, vista: WebView, reparto: PrintLayout) {
+        self.avisar(Aviso::HojasRepartidas(vista.id(), reparto));
     }
 
     fn notify_page_title_changed(&self, vista: WebView, _: Option<String>) {
@@ -151,7 +165,8 @@ impl WebViewDelegate for Delegado {
     }
 
     fn request_create_new(&self, padre: WebView, peticion: CreateNewWebViewRequest) {
-        if !self.consumir_gesto(padre.id()) && self.bloquear_emergentes.get() {
+        let con_clic = self.consumir_gesto(padre.id());
+        if !con_clic && self.bloquear_emergentes.get() {
             // Al soltar la petición sin responder, el motor no abre la ventana.
             self.avisar(Aviso::EmergenteBloqueada);
             return;
@@ -163,7 +178,7 @@ impl WebViewDelegate for Delegado {
             .delegate(padre.delegate())
             .gamepad_delegate(padre.gamepad_delegate())
             .build();
-        self.avisar(Aviso::Nueva(vista));
+        self.avisar(Aviso::Nueva(vista, con_clic));
     }
 
     fn request_navigation(&self, vista: WebView, navegacion: NavigationRequest) {
@@ -173,17 +188,13 @@ impl WebViewDelegate for Delegado {
             .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
         if desde_internet && navegacion.url.scheme() == "file" {
             navegacion.deny();
-        } else if descargas::parece_descarga(&navegacion.url) {
-            // Sin un gesto del usuario sería una descarga forzada.
-            self.avisar(if self.consumir_gesto(vista.id()) {
-                Aviso::Descargar(navegacion.url.clone())
-            } else {
-                Aviso::DescargaBloqueada
-            });
-            navegacion.deny();
         } else {
             navegacion.allow();
         }
+    }
+
+    fn request_download(&self, vista: WebView, descarga: Download) {
+        self.avisar(Aviso::Descarga(vista.id(), descarga));
     }
 
     fn show_embedder_control(&self, vista: WebView, control: EmbedderControl) {
@@ -214,19 +225,34 @@ impl WebViewDelegate for Delegado {
         if !self.bloquear.get() || carga.request().is_for_main_frame {
             return;
         }
-        let url = carga.request().url.clone().into_url();
-        let Some(dominio) = url.host_str().filter(|h| bloqueador::esta_bloqueado(h)) else {
+        let peticion = carga.request();
+        let url = peticion.url.clone().into_url();
+        let Some(dominio) = url.host_str().map(str::to_owned) else {
             return;
         };
-        let exento = vista
-            .url()
+        let pagina = vista.url();
+        // Quien pide es a veces un marco; si la página oculta quién es, se toma la principal.
+        let origen = peticion.referrer_url.as_ref().map(|u| u.as_str());
+        let origen = origen.or(pagina.as_ref().map(|u| u.as_str())).unwrap_or_default();
+        let tipo = peticion.destination.as_str();
+        if !self.bloqueador.bloquea(url.as_str(), &dominio, origen, tipo, peticion.method.as_str()) {
+            return;
+        }
+        let exento = pagina
             .and_then(|u| direccion::sitio(u.as_str()))
             .is_some_and(|s| self.sin_escudo.borrow().contains(&s));
-        if !exento {
-            let dominio = dominio.to_owned();
-            carga.intercept(WebResourceResponse::new(url)).cancel();
-            self.avisar(Aviso::Bloqueado(vista.id(), dominio));
+        if exento {
+            return;
         }
+        if matches!(tipo, "iframe" | "frame") {
+            // Vacío: con un error, el hueco del anuncio enseñaría la página de «no se puede abrir».
+            let mut cabeceras = HeaderMap::new();
+            cabeceras.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            carga.intercept(WebResourceResponse::new(url).headers(cabeceras)).finish();
+        } else {
+            carga.intercept(WebResourceResponse::new(url)).cancel();
+        }
+        self.avisar(Aviso::Bloqueado(vista.id(), dominio));
     }
 }
 

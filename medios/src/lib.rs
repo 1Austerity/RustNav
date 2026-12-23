@@ -6,20 +6,27 @@
 //! Windows Update.
 //!
 //! - `motor`: un reproductor (`<video>` o `<audio>`).
+//! - `claves`: contenido protegido (DRM) con PlayReady.
+//! - `protegido`: pone en la ventana el vídeo que solo puede dibujar Windows.
 //! - `flujo`: los datos que descarga la página, tal como los pide Windows.
 //! - `fuente`: reproducción por fragmentos (`MediaSource`), la que usa YouTube.
+//! - `grabador`: graba en MP4 lo que fabrica la página.
 //! - `mandos`: los mandos de juego.
 //! - `sonido`: los altavoces y los archivos de sonido para lo que fabrica la página.
 
+pub mod claves;
 mod flujo;
 mod fuente;
+mod grabador;
 mod grafica;
 pub mod mandos;
 mod motor;
 mod ogg;
+pub mod protegido;
 mod sonido;
 
 pub use fuente::{Estado, Fragmentos, Fuente, OyenteFragmentos, OyenteFuente};
+pub use grabador::{Canal, Formato, Grabador, Suceso};
 pub use motor::{Fotograma, LADO_MAYOR, Motor, Oyente, Pista};
 pub use sonido::{Salida, descodificar};
 
@@ -50,14 +57,35 @@ pub fn registrar(id: usize, motor: &Arc<Motor>) {
     motores.insert(id, Arc::downgrade(motor));
 }
 
-/// Conecta la fuente al reproductor `id`.
-pub fn conectar(id: usize, fuente: &Fuente) -> bool {
-    let motor = MOTORES
+fn motor(id: usize) -> Option<Arc<Motor>> {
+    MOTORES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&id)
-        .and_then(Weak::upgrade);
-    motor.is_some_and(|motor| match motor.abrir_fuente(fuente) {
+        .and_then(Weak::upgrade)
+}
+
+/// Quién quiere saber si lo que abre el reproductor `id` está cifrado.
+pub fn escuchar_cifrado(id: usize, oyente: Arc<dyn claves::OyenteCifrado>) {
+    if let Some(motor) = motor(id) {
+        motor.escuchar_cifrado(oyente);
+    }
+}
+
+/// Da al reproductor `id` las claves con las que descifrar, o se las quita.
+pub fn poner_claves(id: usize, claves: Option<&claves::Claves>) -> bool {
+    motor(id).is_some_and(|motor| match motor.poner_claves(claves) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("No se han podido poner las claves: {error}");
+            false
+        },
+    })
+}
+
+/// Conecta la fuente al reproductor `id`.
+pub fn conectar(id: usize, fuente: &Fuente) -> bool {
+    motor(id).is_some_and(|motor| match motor.abrir_fuente(fuente) {
         Ok(()) => true,
         Err(error) => {
             log::warn!("No se ha podido conectar la fuente: {error}");

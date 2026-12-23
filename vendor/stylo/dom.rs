@@ -1002,6 +1002,9 @@ pub trait TElement:
             curr = node.next_sibling();
         }
         caches.sibling_count.insert(parent.opaque(), count);
+        // Cambio local de Oxido: así, al añadir o quitar un hermano, se vuelven a calcular.
+        #[cfg(feature = "servo")]
+        self.apply_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR);
 
         TreeCountingResult::new(index, count)
     }

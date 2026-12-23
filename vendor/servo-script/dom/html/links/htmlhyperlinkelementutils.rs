@@ -20,7 +20,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
-use crate::dom::html::links::relations::follow_hyperlink;
+use crate::dom::html::links::relations::{download_hyperlink, follow_hyperlink};
 use crate::dom::html::textual::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::links::relations::LinkRelations;
 use crate::dom::mouseevent::MouseEvent;
@@ -639,7 +639,10 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
         // or if the user has expressed a preference to download the hyperlink,
         // then download the hyperlink created by element with hyperlinkSuffix set
         // to hyperlinkSuffix and userInvolvement set to userInvolvement.
-        // TODO
+        // Cambio local de Oxido: descargas (ver download.rs de servo-net).
+        if download_hyperlink(element, hyperlink_suffix.as_deref()) {
+            return;
+        }
 
         // Step 7. Otherwise, follow the hyperlink created by element with hyperlinkSuffix
         // set to hyperlinkSuffix and userInvolvement set to userInvolvement.

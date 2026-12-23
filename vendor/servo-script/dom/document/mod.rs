@@ -20,6 +20,8 @@ pub(crate) mod focus;
 pub(crate) mod fullscreen_frames;
 mod iframe_collection;
 mod interactive_element_command;
+// Cambio local de Oxido.
+pub(crate) mod permissions_policy;
 mod tree_ordered_index_map;
 pub(crate) mod visibilitystateentry;
 pub(crate) mod websocket;

@@ -2,14 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::time::Duration;
+
+use log::warn;
 use malloc_size_of::malloc_size_of_is_0;
+use profile_traits::generic_callback::GenericCallback as ProfiledCallback;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, SendResult};
-use servo_url::ImmutableOrigin;
+use servo_url::{ImmutableOrigin, ServoUrl};
+use uuid::Uuid;
 
-use crate::cache_storage::CacheStorageThreadMessage;
-use crate::client_storage::{ClientStorageThreadHandle, ClientStorageThreadMessage};
-use crate::indexeddb::IndexedDBThreadMsg;
+use crate::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
+use crate::client_storage::{
+    ClientStorageThreadHandle, ClientStorageThreadMessage, StorageIdentifier, StorageProxyMap,
+    StoredDatabase,
+};
+use crate::indexeddb::{BackendResult, IndexedDBThreadMsg, SyncOperation};
 use crate::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
 
 pub mod cache_storage;
@@ -74,6 +82,56 @@ impl StorageThreads {
 
     pub fn client_storage_handle(&self) -> ClientStorageThreadHandle {
         self.client_storage_thread.clone().into()
+    }
+
+    /// Cambio local de Oxido: las bases de datos (IndexedDB y `caches`) de todas las webs.
+    pub fn databases(&self) -> Vec<StoredDatabase> {
+        match self.client_storage_handle().databases().recv() {
+            Ok(Ok(databases)) => databases,
+            error => {
+                warn!("Failed to list the databases of the sites: {error:?}");
+                Vec::new()
+            },
+        }
+    }
+
+    /// Cambio local de Oxido: borra una base de datos, pasando por quien la tiene abierta.
+    pub fn delete_database(&self, database: StoredDatabase) {
+        let proxy = StorageProxyMap {
+            bottle_id: database.bottle_id,
+            handle: self.client_storage_handle(),
+        };
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let is_sent = if database.identifier == StorageIdentifier::Caches.as_str() {
+            let callback = GenericCallback::new(move |_: Result<CacheStorageThreadResponse, _>| {
+                let _ = sender.send(());
+            });
+            self.cache_storage_thread
+                .send(CacheStorageThreadMessage::DeleteCache {
+                    cache_name: database.name,
+                    callback: callback.expect("Could not create a callback"),
+                    proxy,
+                })
+        } else {
+            let Ok(origin) = ServoUrl::parse(&database.origin).map(|url| url.origin()) else {
+                return;
+            };
+            let callback = ProfiledCallback::new(move |_: Result<BackendResult<u64>, _>| {
+                let _ = sender.send(());
+            });
+            self.idb_thread
+                .send(IndexedDBThreadMsg::Sync(SyncOperation::DeleteDatabase(
+                    callback.expect("Could not create a callback"),
+                    origin,
+                    database.name,
+                    proxy,
+                    Uuid::new_v4(),
+                )))
+        };
+        // Una página que no suelte su base de datos no puede dejar esperando al navegador.
+        if is_sent.is_ok() {
+            let _ = receiver.try_recv_timeout(Duration::from_secs(2));
+        }
     }
 
     // TODO: Consider changing to `webstorage_sites`

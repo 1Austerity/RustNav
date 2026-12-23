@@ -51,6 +51,12 @@ impl StyleSheetMethods<crate::DomTypeHolder> for StyleSheet {
             .and_then(|s| s.owner_node())
     }
 
+    // Cambio local de Oxido: la hoja que importa a esta.
+    /// <https://drafts.csswg.org/cssom/#dom-stylesheet-parentstylesheet>
+    fn GetParentStyleSheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
+        self.downcast::<CSSStyleSheet>()?.parent_stylesheet()
+    }
+
     /// <https://drafts.csswg.org/cssom/#dom-stylesheet-media>
     fn Media(&self, cx: &mut JSContext) -> DomRoot<MediaList> {
         self.downcast::<CSSStyleSheet>().unwrap().medialist(cx)

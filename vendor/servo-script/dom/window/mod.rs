@@ -8,6 +8,7 @@ pub(crate) mod history;
 pub(crate) mod idledeadline;
 mod layout_image;
 pub(crate) mod location;
+pub(crate) mod printing;
 pub(crate) mod screen;
 pub(crate) mod scroll_snap;
 pub(crate) mod scrolling_box;

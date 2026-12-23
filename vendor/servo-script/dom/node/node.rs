@@ -27,6 +27,7 @@ use js::jsapi::JSObject;
 use js::rust::HandleObject;
 use keyboard_types::Modifiers;
 use layout_api::{
+    StructureChange,
     AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec, GenericLayoutData,
     NodeRenderingType, PhysicalSides, QueryMsg, TrustedNodeAddress, with_layout_state,
 };
@@ -51,6 +52,7 @@ use style::Atom;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::dom_apis::{QueryAll, QueryFirst};
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Inert, Interactivity};
 use style_traits::CSSPixel;
@@ -313,20 +315,14 @@ impl Node {
 
     /// Cambio local de Oxido: marca los elementos que dependen de un hijo añadido, o que se va a
     /// quitar, por un selector `:has()`.
-    #[expect(unsafe_code)]
     fn note_relative_selector_mutation(&self, no_gc: &NoGC, child: &Node, inserted: bool) {
         if !self.is_connected() {
             return;
         }
-        // Un texto solo cuenta para `:empty`: cuando es lo único que tiene el elemento, lo que
-        // cambia es el propio elemento.
-        let changed = if child.is::<Element>() {
-            child
-        } else if self.children_count() == 1 && self.is::<Element>() {
-            self
-        } else {
+        // Un texto solo cuenta para `:empty`: ver `Element::restyle_for_empty_mutation`.
+        if !child.is::<Element>() {
             return;
-        };
+        }
         let uses_relative_selectors = |node: &Node| {
             node.downcast::<Element>().is_some_and(|element| {
                 element.get_selector_flags().intersects(
@@ -360,12 +356,42 @@ impl Node {
         let invalidations = with_layout_state(|| {
             window
                 .layout()
-                .invalidations_for_mutation(changed.to_trusted_node_address(), inserted)
+                .invalidations_for_mutation(child.to_trusted_node_address(), inserted)
         });
+        Self::note_invalidations(no_gc, &document, invalidations);
+    }
+
+    /// Cambio local de Oxido: marca los elementos que dependen, por un selector `:has()`, de que
+    /// este esté vacío o de su posición.
+    pub(crate) fn note_relative_selector_structure_change(
+        &self,
+        no_gc: &NoGC,
+        change: StructureChange,
+    ) {
+        let document = self.owner_doc();
+        if !self.is_connected() || !document.has_browsing_context() {
+            return;
+        }
+        let window = document.window();
+        let invalidations = with_layout_state(|| {
+            window
+                .layout()
+                .invalidations_for_structure_change(self.to_trusted_node_address(), change)
+        });
+        Self::note_invalidations(no_gc, &document, invalidations);
+    }
+
+    #[expect(unsafe_code)]
+    fn note_invalidations(
+        no_gc: &NoGC,
+        document: &Document,
+        invalidations: Vec<(TrustedNodeAddress, RestyleHint)>,
+    ) {
         for (TrustedNodeAddress(address), hint) in invalidations {
             let node = unsafe { &*(address as *const Node) };
             if let Some(element) = node.downcast::<Element>() {
                 document.ensure_pending_restyle(element).hint.insert(hint);
+                document.note_dirty_element_up_to_the_top(no_gc, element);
             }
         }
     }

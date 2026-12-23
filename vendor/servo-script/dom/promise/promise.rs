@@ -43,6 +43,7 @@ use script_bindings::settings_stack::run_a_script;
 use crate::DomTypeHolder;
 use crate::dom::bindings::conversions::root_from_object;
 use crate::dom::bindings::error::{Error, ErrorToJsval};
+// Cambio local de Oxido: un fallo de Rust no puede atravesar C++; se aparta y se retoma al volver.
 use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;

@@ -30,6 +30,7 @@ use crate::panner_node::PannerNode;
 use crate::sink::{AudioSink, AudioSinkError};
 use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
+use crate::worklet_node::AudioWorkletNode;
 use crate::{AudioBackend, AudioStreamReader};
 
 pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
@@ -214,12 +215,21 @@ impl AudioRenderThread {
         let mut needs_listener = false;
         let mut is_dest = false;
         let node: Box<dyn AudioNodeEngine> = match node_type {
-            AudioNodeInit::AnalyserNode(sender) => Box::new(AnalyserNode::new(sender, ch)),
+            // Cambio local de Oxido: mide aunque su salida no llegue a ningún sitio.
+            AudioNodeInit::AnalyserNode(sender) => {
+                is_dest = true;
+                Box::new(AnalyserNode::new(sender, ch))
+            },
             AudioNodeInit::AudioBufferSourceNode(options) => {
                 Box::new(AudioBufferSourceNode::new(options, ch))
             },
             AudioNodeInit::BiquadFilterNode(options) => {
                 Box::new(BiquadFilterNode::new(options, ch, self.sample_rate))
+            },
+            // Cambio local de Oxido: trabaja aunque su salida no llegue a ningún sitio.
+            AudioNodeInit::AudioWorkletNode(options) => {
+                is_dest = true;
+                Box::new(AudioWorkletNode::new(options, ch))
             },
             AudioNodeInit::DelayNode(options) => Box::new(DelayNode::new(options, ch)),
             AudioNodeInit::GainNode(options) => Box::new(GainNode::new(options, ch)),

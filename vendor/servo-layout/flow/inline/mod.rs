@@ -151,9 +151,11 @@ use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
 use crate::sizing::{ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult};
 use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
 
-// From gfxFontConstants.h in Firefox.
-static FONT_SUBSCRIPT_OFFSET_RATIO: f32 = 0.20;
-static FONT_SUPERSCRIPT_OFFSET_RATIO: f32 = 0.34;
+// Cambio local de Oxido: cuánto bajan y suben los subíndices y superíndices, respecto al tamaño de
+// letra de su padre. Son las medidas de Chrome y Safari, que además añaden un píxel.
+// https://drafts.csswg.org/css-inline/#valdef-baseline-shift-sub
+static FONT_SUBSCRIPT_OFFSET_RATIO: f32 = 1.0 / 5.0;
+static FONT_SUPERSCRIPT_OFFSET_RATIO: f32 = 1.0 / 3.0;
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct InlineFormattingContext {
@@ -2907,11 +2909,7 @@ impl InlineContainerState {
         child_baseline_shift: &BaselineShift,
         child_block_size: &LineBlockSizes,
     ) -> Au {
-        let block_size = self.get_block_size_contribution(
-            child_baseline_shift,
-            &self.font_metrics,
-            &self.font_metrics,
-        );
+        let font_size: Au = self.style.get_font().font_size.computed_size().into();
         self.baseline_offset +
             self.resolve_alignment_baseline_for_child(child_alignment_baseline, child_block_size) +
             match child_baseline_shift {
@@ -2925,10 +2923,10 @@ impl InlineContainerState {
                     BaselineShiftKeyword::Center,
                 ) => Au::zero(),
                 BaselineShift::Keyword(BaselineShiftKeyword::Sub) => {
-                    block_size.resolve().scale_by(FONT_SUBSCRIPT_OFFSET_RATIO)
+                    font_size.scale_by(FONT_SUBSCRIPT_OFFSET_RATIO) + Au::from_px(1)
                 },
                 BaselineShift::Keyword(BaselineShiftKeyword::Super) => {
-                    -block_size.resolve().scale_by(FONT_SUPERSCRIPT_OFFSET_RATIO)
+                    -font_size.scale_by(FONT_SUPERSCRIPT_OFFSET_RATIO) - Au::from_px(1)
                 },
                 BaselineShift::Length(length_percentage) => {
                     -length_percentage.to_used_value(child_block_size.line_height)

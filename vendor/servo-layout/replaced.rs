@@ -116,6 +116,28 @@ impl NaturalSizes {
         Self::from_width_and_height(width, height)
     }
 
+    /// Cambio local de Oxido: un dibujo vectorial puede no tener medidas propias, y entonces el
+    /// tamaño lo decide el hueco. `size` es el de las demás imágenes.
+    pub(crate) fn of_image<U>(image: &Image, size: Size2D<f32, U>) -> Self {
+        match image {
+            Image::Vector(image) => Self {
+                width: image.natural_size.width.map(Au::from_f32_px),
+                height: image.natural_size.height.map(Au::from_f32_px),
+                ratio: image.natural_size.ratio,
+            },
+            Image::Raster(..) => Self::from_width_and_height(size.width, size.height),
+        }
+    }
+
+    /// Cambio local de Oxido: las medidas propias para esta densidad, que no toca la proporción.
+    fn with_density(self, density: f32) -> Self {
+        Self {
+            width: self.width.map(|width| width.scale_by(1. / density)),
+            height: self.height.map(|height| height.scale_by(1. / density)),
+            ratio: self.ratio,
+        }
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             width: None,
@@ -187,10 +209,15 @@ impl ReplacedContents {
                 if let Some(content_image) = Self::from_content_property(node, context) {
                     return Some(content_image);
                 }
-                (
-                    ReplacedContentKind::Image(image_info),
-                    NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
-                )
+                // Cambio local de Oxido: ver `NaturalSizes::of_image`.
+                let natural_size = match &image_info.image {
+                    Some(image @ Image::Vector(..)) => {
+                        NaturalSizes::of_image::<()>(image, Size2D::zero())
+                            .with_density(node.image_density().unwrap_or(1.) as f32)
+                    },
+                    _ => NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
+                };
+                (ReplacedContentKind::Image(image_info), natural_size)
             } else if let Some((canvas_info, natural_size_in_dots)) = node.as_canvas() {
                 (
                     ReplacedContentKind::Canvas(canvas_info),
@@ -354,7 +381,7 @@ impl ReplacedContents {
         let ComputedUrl::Valid(image_url) = image_url else {
             return None;
         };
-        let (image, width, height) = match context.image_resolver.get_or_request_image_or_meta(
+        let (image, natural_size) = match context.image_resolver.get_or_request_image_or_meta(
             node.opaque(),
             image_url.clone().into(),
             LayoutImageDestination::BoxTreeConstruction,
@@ -368,10 +395,14 @@ impl ReplacedContents {
                             .handle_animated_image(node.opaque(), image.clone());
                     }
                     let metadata = image.metadata();
-                    (Some(image), metadata.width as f32, metadata.height as f32)
+                    let size: Size2D<_, ()> =
+                        Size2D::new(metadata.width, metadata.height).to_f32();
+                    let natural_size = NaturalSizes::of_image(&image, size);
+                    (Some(image), natural_size)
                 },
                 ImageOrMetadataAvailable::MetadataAvailable(metadata, _id) => {
-                    (None, metadata.width as f32, metadata.height as f32)
+                    let (width, height) = (metadata.width as f32, metadata.height as f32);
+                    (None, NaturalSizes::from_width_and_height(width, height))
                 },
             },
             LayoutImageCacheResult::Pending | LayoutImageCacheResult::LoadError => return None,
@@ -387,7 +418,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
-            natural_size: NaturalSizes::from_width_and_height(width, height),
+            natural_size,
         })
     }
 

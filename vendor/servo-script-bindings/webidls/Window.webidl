@@ -57,7 +57,8 @@
   undefined alert();
   boolean confirm(optional DOMString message = "");
   DOMString? prompt(optional DOMString message = "", optional DOMString default = "");
-  //void print();
+  // Cambio local de Oxido: imprimir.
+  undefined print();
   //any showModalDialog(DOMString url, optional any argument);
 
   [Throws, CrossOriginCallable]

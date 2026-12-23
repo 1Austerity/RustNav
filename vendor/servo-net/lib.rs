@@ -11,6 +11,8 @@ pub mod cookie_storage;
 mod decoder;
 mod devtools;
 mod disk_cache;
+// Cambio local de Oxido: descargas.
+pub mod download;
 pub mod embedder;
 pub mod filemanager_thread;
 mod hosts;

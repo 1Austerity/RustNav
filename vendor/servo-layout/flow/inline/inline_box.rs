@@ -270,6 +270,7 @@ impl InlineBoxContainerState {
     }
 
     pub(super) fn calculate_space_above_baseline(&self) -> Au {
+        // Cambio local de Oxido: el espacio entre líneas no forma parte de la caja (CSS Inline 3, «inline-sizing»).
         self.base.font_metrics.ascent
     }
 

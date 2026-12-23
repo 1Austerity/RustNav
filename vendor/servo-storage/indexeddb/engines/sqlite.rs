@@ -1257,6 +1257,7 @@ mod tests {
             vec![1, 2, 3],
             true,
             None,
+            &[],
         )
         .expect("Failed to insert item");
 
@@ -1511,6 +1512,7 @@ mod tests {
                     vec![key as u8],
                     false,
                     None,
+                    &[],
                 )
                 .expect("Failed to seed object store");
             }

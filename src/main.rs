@@ -9,6 +9,8 @@ mod buscar;
 mod delegado;
 mod descargas;
 mod direccion;
+mod hueco;
+mod impresora;
 mod logo;
 mod pestana;
 mod ritmo;
@@ -22,6 +24,7 @@ mod video;
 use std::cell::Cell;
 use std::error::Error;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use servo::{
@@ -36,6 +39,7 @@ use winit::window::WindowId;
 
 use crate::accion::Accion;
 use crate::almacen::{Almacen, NOMBRE_APP, Sesion};
+use crate::bloqueador::Bloqueador;
 use crate::delegado::DelegadoMotor;
 use crate::ventana::{Evento, Nucleo, Peticion, Ventana};
 
@@ -50,6 +54,7 @@ const PAGINAS_EN_MEMORIA: i64 = 3;
 const FUNCIONES_WEB: &[&str] = &[
     "dom_adoptedstylesheet_enabled",
     "dom_async_clipboard_enabled",
+    "dom_canvas_capture_enabled",
     "dom_composition_event_enabled",
     "dom_entries_api_enabled",
     "dom_exec_command_enabled",
@@ -113,6 +118,10 @@ impl App {
         // De fábrica, el motor termina el proceso entero en cuanto falla una página: está pensado
         // para sus propias pruebas. Aquí solo se pierde esa página (ver `Aviso::Fallo`).
         opciones.hard_fail = false;
+        #[cfg(feature = "procesos")]
+        {
+            opciones.multiprocess = std::env::var_os("RUSTNAV_PROCESOS").is_some();
+        }
         if self.privado {
             opciones.temporary_storage = true;
         } else {
@@ -129,38 +138,7 @@ impl App {
         for nombre in FUNCIONES_WEB {
             preferencias.set_value(nombre, PrefValue::Bool(true));
         }
-        // Colores de los degradados SVG escritos en la hoja de estilos.
-        stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
-        // Iconos y degradados con máscara, y texto relleno con el fondo.
-        stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
-        // Contención, escala, desplazamiento suave y otras que las páginas usan a diario.
-        stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.scrollbar-styling.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.forced-color-adjust.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-wrap-style.pretty.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-underline-position.enabled", true);
-        // El aspecto propio de los controles, y que las páginas puedan quitarlo.
-        stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
-        // Contadores y numeración de listas.
-        stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
-        // `:has()` y `:nth-child(… of …)`.
-        stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
-        // Textos recortados con puntos suspensivos y palabras largas que se parten.
-        stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.word-break.break-word.enabled", true);
+        preferencias_de_estilos();
         preferencias.fonts_monospace = "Consolas".into();
         preferencias.session_history_max_length = PAGINAS_EN_MEMORIA;
         preferencias.network_enforce_tls_enabled = almacen.ajustes.solo_https;
@@ -207,20 +185,43 @@ impl App {
             contenidos.add_script(Rc::new(UserScript::new(codigo, None)));
         }
 
-        Nucleo {
+        let filtros = almacen.carpeta.join("filtros");
+        // Las pruebas ponen sus propias reglas y no dependen de la red.
+        #[cfg(feature = "pruebas")]
+        let filtros = std::env::var_os("RUSTNAV_FILTROS").map_or(filtros, Into::into);
+        let bajar = !self.privado && !cfg!(feature = "pruebas");
+        let proxy = Mutex::new(self.proxy.clone());
+        let avisar = move || {
+            if let Ok(proxy) = proxy.lock() {
+                let _ = proxy.send_event(Evento::Repintar(Duration::ZERO));
+            }
+        };
+        let bloqueador = Rc::new(Bloqueador::nuevo(filtros, bajar, Arc::new(avisar)));
+
+        let nucleo = Nucleo {
             servo,
             contenidos,
+            bloqueador,
             solo_https: almacen.ajustes.solo_https,
             almacen,
             descargas: Vec::new(),
             proxy: self.proxy.clone(),
             siguiente_id: 0,
-        }
+        };
+        nucleo.revisar_filtros(false);
+        nucleo
     }
 
     fn abrir_ventana(&mut self, bucle: &ActiveEventLoop, primera: bool) -> Result<(), Box<dyn Error>> {
         let nucleo = self.nucleo.as_mut().ok_or("el motor no está listo")?;
         let mut ventana = Ventana::nueva(bucle, nucleo)?;
+
+        // Como si se pidiera en Ajustes, antes de que ninguna página pueda mirar qué queda.
+        #[cfg(feature = "pruebas")]
+        if std::env::var_os("RUSTNAV_BORRA").is_some() {
+            let accion = Accion::BorrarDatos { historial: false, cookies: true, cache: false };
+            ventana.ejecutar(nucleo, accion);
+        }
 
         if primera && nucleo.almacen.ajustes.restaurar_sesion && !nucleo.almacen.privado {
             let guardadas = nucleo.almacen.sesion.pestanas.clone();
@@ -370,6 +371,7 @@ impl ApplicationHandler<Evento> for App {
                     ventana.consultar();
                 }
                 nucleo.almacen.guardar();
+                nucleo.revisar_filtros(false);
             }
             self.procesar_motor(bucle);
         }
@@ -503,8 +505,71 @@ fn vigilar_mandos(proxy: EventLoopProxy<Evento>) {
     });
 }
 
+/// Funciones de CSS que Stylo trae desactivadas. Son del proceso, no de la página.
+fn preferencias_de_estilos() {
+    // Colores de los degradados SVG escritos en la hoja de estilos.
+    stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
+    // Iconos y degradados con máscara, y texto relleno con el fondo.
+    stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+    // Contención, escala, desplazamiento suave y otras que las páginas usan a diario.
+    stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.scrollbar-styling.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.forced-color-adjust.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.pretty.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-underline-position.enabled", true);
+    // Transiciones de lo que acaba de aparecer: menús, avisos y diálogos.
+    stylo_static_prefs::set_pref!("layout.css.starting-style-at-rules.enabled", true);
+    // El aspecto propio de los controles, y que las páginas puedan quitarlo.
+    stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
+    // Contadores y numeración de listas.
+    stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
+    // `:has()` y `:nth-child(… of …)`.
+    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
+    // Textos recortados con puntos suspensivos y palabras largas que se parten.
+    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.word-break.break-word.enabled", true);
+}
+
+/// Prototipo del estudio de aislamiento: el proceso de una página, que recibe por `vale` el canal con
+/// el navegador (ver CLAUDE.md, apartado 14).
+#[cfg(feature = "procesos")]
+fn proceso_de_pagina() -> bool {
+    let mut argumentos = std::env::args().skip_while(|a| a != "--content-process");
+    let Some(vale) = argumentos.nth(1) else {
+        return false;
+    };
+    preferencias_de_estilos();
+    video::preparar();
+    // Un momento después, porque sin permisos no puede ni conectarse.
+    if let Some(nivel) = std::env::var_os("RUSTNAV_NIVEL") {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            seguridad::bajar_integridad(nivel == "minimo");
+        });
+    }
+    servo::run_content_process(vale);
+    true
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     seguridad::endurecer_proceso();
+    #[cfg(feature = "procesos")]
+    if proceso_de_pagina() {
+        return Ok(());
+    }
 
     let mut privado = false;
     let mut direcciones = Vec::new();
@@ -534,5 +599,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         mantenimiento_en: Instant::now() + MANTENIMIENTO,
     };
     bucle.run_app(&mut app)?;
+    // Lo que falte por llegar a la impresora se perdería con el proceso.
+    impresora::esperar();
     Ok(())
 }

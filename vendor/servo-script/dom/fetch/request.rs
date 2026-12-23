@@ -25,6 +25,7 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use servo_url::ServoUrl;
+use storage_traits::cache_storage::CachedRequest;
 
 use crate::conversions::Convert;
 use crate::dom::RootedPromise;
@@ -39,7 +40,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{ByteString, DOMString, USVString};
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::headers::{Guard, Headers};
+use crate::dom::headers::{Guard, Headers, headers_from_cache};
 use crate::dom::stream::readablestream::ReadableStream;
 use crate::fetch::body::{
     BodyMixin, BodyType, Extractable, body_text_stream, clone_body_stream_for_dom_body,
@@ -93,6 +94,19 @@ impl Request {
             global,
             proto,
         )
+    }
+
+    /// Cambio local de Oxido: una petición guardada en `caches`. Solo se guardan las de `GET`.
+    pub(crate) fn from_cache(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        cached: CachedRequest,
+    ) -> DomRoot<Request> {
+        let request = Request::new(cx, global, None, cached.url, None);
+        let headers = request.Headers(cx);
+        headers.set_headers(headers_from_cache(cached.headers));
+        headers.set_guard(Guard::Immutable);
+        request
     }
 
     fn from_net_request(

@@ -4,10 +4,17 @@
 
 //! Defines shared hyperlink behaviour for `<link>`, `<a>`, `<area>` and `<form>` elements.
 
+use std::sync::Arc;
+
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use html5ever::local_name;
 use js::context::JSContext;
 use malloc_size_of::malloc_size_of_is_0;
-use net_traits::request::Referrer;
+use net_traits::policy_container::PolicyContainer;
+use net_traits::request::{
+    CredentialsMode, DownloadPolicy, Initiator, Referrer, RequestBuilder,
+};
+use net_traits::{CoreResourceMsg, FetchChannels};
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
 use style::str::HTML_SPACE_CHARACTERS;
 
@@ -22,6 +29,8 @@ use crate::dom::node::NodeTraits;
 use crate::dom::types::Element;
 use crate::dom::window::windowproxy::WindowOpenType;
 use crate::navigation::navigate;
+use crate::fetch::fetch::RequestWithGlobalScope;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 bitflags::bitflags! {
     /// Describes the different relations that can be specified on elements using the `rel`
@@ -383,6 +392,76 @@ pub(crate) fn get_element_target(
     }
     // Step 3. Return target.
     target
+}
+
+/// Cambio local de Oxido: descargas (ver download.rs de servo-net). Devuelve `false` si el enlace hay
+/// que seguirlo como cualquier otro.
+/// <https://html.spec.whatwg.org/multipage/#downloading-hyperlinks>
+pub(crate) fn download_hyperlink(subject: &Element, hyperlink_suffix: Option<&str>) -> bool {
+    let Some(suggested_name) = subject
+        .get_attribute_string_value(&local_name!("download"))
+        .filter(|_| subject.is::<HTMLAnchorElement>() || subject.is::<HTMLAreaElement>())
+    else {
+        return false;
+    };
+    // Step 1. If subject cannot navigate, then return.
+    if subject.cannot_navigate() {
+        return true;
+    }
+    let document = subject.owner_document();
+    let mut href = subject
+        .get_attribute_string_value(&local_name!("href"))
+        .unwrap_or_default();
+    href.push_str(hyperlink_suffix.unwrap_or_default());
+    let Ok(url) = document.encoding_parse_a_url(&href) else {
+        return true;
+    };
+    // Como los demás navegadores: el atributo no vale para archivos de otro origen, que solo se
+    // descargan si lo dice su servidor.
+    let own = match url.scheme() {
+        "data" => true,
+        "http" | "https" | "blob" => {
+            *document.origin().immutable() == url.origin()
+        },
+        _ => false,
+    };
+    if !own {
+        return false;
+    }
+    // Step 2. If subject's node document's active sandboxing flag set has the sandboxed downloads
+    // browsing context flag set, then return.
+    if document.has_active_sandboxing_flag(
+        SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG,
+    ) {
+        return true;
+    }
+
+    let window = document.window();
+    let global = window.as_global_scope();
+    let referrer = if LinkRelations::for_element(subject).contains(LinkRelations::NO_REFERRER) {
+        Referrer::NoReferrer
+    } else {
+        global.get_referrer()
+    };
+    // La página suele revocar la dirección `blob:` nada más pulsar el enlace.
+    let url = ensure_blob_referenced_by_url_is_kept_alive(global, url);
+    let request = RequestBuilder::new(Some(window.webview_id()), url, referrer)
+        .with_global_scope(global)
+        // Ningún navegador aplica a las descargas la CSP de la página.
+        .policy_container(Arc::new(PolicyContainer::default()))
+        .referrer_policy(referrer_policy_for_element(subject))
+        .initiator(Initiator::Download)
+        .credentials_mode(CredentialsMode::Include)
+        .use_url_credentials(true)
+        .download(DownloadPolicy::Always {
+            suggested_name,
+            requested_by_user: window.has_transient_activation(),
+        });
+    // Nadie espera la respuesta: la descarga sigue aunque la página se cierre.
+    let _ = global
+        .core_resource_thread()
+        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+    true
 }
 
 /// <https://html.spec.whatwg.org/multipage/#following-hyperlinks-2>

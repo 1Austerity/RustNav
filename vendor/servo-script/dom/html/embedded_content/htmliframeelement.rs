@@ -236,6 +236,9 @@ impl HTMLIFrameElement {
         target_snapshot_params: TargetSnapshotParams,
     ) {
         let document = self.owner_document();
+        // Cambio local de Oxido: como en `navigate`, para saber si lo ha provocado el usuario.
+        // <https://html.spec.whatwg.org/multipage/#snapshotting-source-snapshot-params>
+        load_data.has_transient_activation = document.window().has_transient_activation();
 
         {
             let load_blocker = &self.load_blocker;
@@ -371,7 +374,9 @@ impl HTMLIFrameElement {
                     opener: None,
                     load_data,
                     viewport_details,
-                    user_content_manager_id: None,
+                    // Cambio local de Oxido: si el marco carga después una página del mismo origen,
+                    // esta usa la misma ventana y se quedaría sin los scripts del navegador.
+                    user_content_manager_id: window.user_content_manager_id(),
                     target_snapshot_params,
                     frame_name: self.frame_name(),
                 };
@@ -1137,6 +1142,32 @@ impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
     make_getter!(FrameBorder, "frameborder");
     // https://html.spec.whatwg.org/multipage/#other-elements,-attributes-and-apis:attr-iframe-frameborder
     make_setter!(SetFrameBorder, "frameborder");
+
+    // Cambio local de Oxido: `allow` y los cuatro siguientes, que solo reflejan su atributo.
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-allow
+    make_getter!(Allow, "allow");
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-allow
+    make_setter!(SetAllow, "allow");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-align
+    make_getter!(Align, "align");
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-align
+    make_setter!(SetAlign, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-scrolling
+    make_getter!(Scrolling, "scrolling");
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-scrolling
+    make_setter!(SetScrolling, "scrolling");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginheight
+    make_getter!(MarginHeight, "marginheight");
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginheight
+    make_setter!(SetMarginHeight, "marginheight");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginwidth
+    make_getter!(MarginWidth, "marginwidth");
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginwidth
+    make_setter!(SetMarginWidth, "marginwidth");
 
     // https://html.spec.whatwg.org/multipage/#dom-iframe-name
     // A child browsing context checks the name of its iframe only at the time

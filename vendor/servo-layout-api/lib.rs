@@ -298,6 +298,14 @@ pub trait Layout {
     /// if the [`ViewportDetails`] actually changed or `false` otherwise.
     fn set_viewport_details(&mut self, viewport_details: ViewportDetails) -> bool;
 
+    /// Cambio local de Oxido: usa el medio `print`, con o sin los fondos, o vuelve a `screen`. The
+    /// caller should also trigger a new layout.
+    fn set_printing(&mut self, backgrounds: Option<bool>);
+
+    /// Cambio local de Oxido: el tamaño del documento y dónde empieza cada hoja, según el último
+    /// reparto y la altura útil del papel.
+    fn sheets_for_printing(&self, sheet_height: Au) -> (euclid::default::Size2D<Au>, Vec<Au>);
+
     /// Add a stylesheet to this Layout's `Stylist`.
     ///
     /// The second stylesheet is the insertion point (if it exists, the sheet needs to be
@@ -377,6 +385,12 @@ pub trait Layout {
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
+    /// Cambio local de Oxido: los rectángulos de una parte de un nodo de texto.
+    fn query_text_areas(
+        &self,
+        node: TrustedNodeAddress,
+        range: RangeAny<Utf32CodeUnits>,
+    ) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
@@ -467,6 +481,23 @@ pub trait Layout {
         node: TrustedNodeAddress,
         inserted: bool,
     ) -> Vec<(TrustedNodeAddress, RestyleHint)>;
+
+    /// Cambio local de Oxido: lo mismo, cuando el elemento sigue ahí pero ha cambiado lo que hay
+    /// dentro de él o a su lado.
+    fn invalidations_for_structure_change(
+        &self,
+        node: TrustedNodeAddress,
+        change: StructureChange,
+    ) -> Vec<(TrustedNodeAddress, RestyleHint)>;
+}
+
+/// Cambio local de Oxido: qué ha cambiado alrededor de un elemento.
+#[derive(Clone, Copy, Debug)]
+pub enum StructureChange {
+    /// Ha pasado a estar vacío o ha dejado de estarlo (`:empty`).
+    Emptiness,
+    /// Su posición entre sus hermanos (`:first-child`, `:nth-child()`…).
+    Position,
 }
 
 /// The granularity of the text boundaries to find.
@@ -702,13 +733,19 @@ bitflags! {
         /// progressing to a new animated image frame.
         const UpdatedImageData = 1 << 5;
         const UpdatedAccessibilityTree = 1 << 6;
+        /// Cambio local de Oxido: han cambiado transformaciones u opacidades sin rehacer el
+        /// dibujo (ver composited.rs de servo-layout).
+        const UpdatedCompositedContent = 1 << 7;
     }
 }
 
 impl ReflowPhasesRun {
     pub fn needs_frame(&self) -> bool {
         self.intersects(
-            Self::BuiltDisplayList | Self::UpdatedScrollNodeOffset | Self::UpdatedImageData,
+            Self::BuiltDisplayList |
+                Self::UpdatedScrollNodeOffset |
+                Self::UpdatedImageData |
+                Self::UpdatedCompositedContent,
         )
     }
 }

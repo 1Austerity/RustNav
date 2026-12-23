@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::time::Duration;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -24,8 +25,6 @@ use servo_canvas_traits::webgl::{GLContextAttributes, WebGLVersion};
 use servo_constellation_traits::BlobImpl;
 #[cfg(feature = "webgpu")]
 use servo_constellation_traits::ScriptToConstellationMessage;
-use servo_media::streams::MediaStreamType;
-use servo_media::streams::registry::MediaStreamId;
 use style::attr::AttrValue;
 use webrender_api::ImageKey;
 
@@ -34,10 +33,10 @@ use crate::canvas_context::{CanvasContext, RenderingContext};
 use crate::conversions::Convert;
 use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2DSettings;
+use crate::dom::canvascapturemediastreamtrack::CanvasCaptureMediaStreamTrack;
 use crate::dom::bindings::codegen::Bindings::HTMLCanvasElementBinding::{
     BlobCallback, HTMLCanvasElementMethods, RenderingContext as RootedRenderingContext,
 };
-use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
 #[cfg(feature = "webgl")]
 use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLContextAttributes;
 use crate::dom::bindings::codegen::UnionTypes::HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas;
@@ -91,7 +90,13 @@ pub(crate) struct HTMLCanvasElement {
     /// itself which will take care of cleaning it up.
     #[no_trace]
     image_key: Cell<Option<ImageKey>>,
+
+    /// Cambio local de Oxido: las pistas de `captureStream()` que siguen en marcha.
+    capture_tracks: DomRefCell<Vec<Dom<CanvasCaptureMediaStreamTrack>>>,
 }
+
+/// Cambio local de Oxido: tiempo entre las imágenes de `captureStream()` si la página no lo dice.
+const DEFAULT_CAPTURE_INTERVAL: Duration = Duration::from_millis(33);
 
 impl HTMLCanvasElement {
     fn new_inherited(
@@ -105,6 +110,25 @@ impl HTMLCanvasElement {
             callback_id: Cell::new(0),
             blob_callbacks: DomRefCell::new(FxHashMap::default()),
             image_key: Default::default(),
+            capture_tracks: Default::default(),
+        }
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn add_capture_track(&self, track: &CanvasCaptureMediaStreamTrack) {
+        self.capture_tracks.borrow_mut().push(Dom::from_ref(track));
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn notify_capture_tracks(&self) {
+        if self.capture_tracks.borrow().is_empty() {
+            return;
+        }
+        self.capture_tracks
+            .borrow_mut()
+            .retain(|track| !track.upcast::<MediaStreamTrack>().is_ended());
+        for track in &*self.capture_tracks.borrow() {
+            track.canvas_painted();
         }
     }
 
@@ -698,14 +722,25 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
     fn CaptureStream(
         &self,
         cx: &mut js::context::JSContext,
-        _frame_request_rate: Option<Finite<f64>>,
-    ) -> DomRoot<MediaStream> {
+        frame_request_rate: Option<Finite<f64>>,
+    ) -> Fallible<DomRoot<MediaStream>> {
+        // Cambio local de Oxido: la pista lleva de verdad lo que se dibuja.
+        if !self.origin_is_clean() {
+            return Err(Error::Security(None));
+        }
+        let interval = match frame_request_rate.map(|rate| *rate) {
+            Some(rate) if rate < 0. => return Err(Error::NotSupported(None)),
+            Some(0.) => None,
+            // Más seguido de lo que se dibuja no tiene sentido.
+            Some(rate) => Some(Duration::from_secs_f64(1. / rate.clamp(0.1, 60.))),
+            None => Some(DEFAULT_CAPTURE_INTERVAL),
+        };
         let global = self.global();
         let stream = MediaStream::new(cx, &global);
-        let track =
-            MediaStreamTrack::new(cx, &global, MediaStreamId::new(), MediaStreamType::Video);
-        stream.AddTrack(&track);
-        stream
+        let track = CanvasCaptureMediaStreamTrack::new(cx, &global, self, interval);
+        self.add_capture_track(&track);
+        stream.add_track(track.upcast());
+        Ok(stream)
     }
 }
 

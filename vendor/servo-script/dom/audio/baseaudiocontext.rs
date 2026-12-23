@@ -44,6 +44,7 @@ use crate::conversions::Convert;
 use crate::dom::audio::analysernode::AnalyserNode;
 use crate::dom::audio::audiobuffer::AudioBuffer;
 use crate::dom::audio::audiobuffersourcenode::AudioBufferSourceNode;
+use crate::dom::audio::audioworklet::AudioWorklet;
 use crate::dom::audio::audiodestinationnode::AudioDestinationNode;
 use crate::dom::audio::audiolistener::AudioListener;
 use crate::dom::audio::audionode::MAX_CHANNEL_COUNT;
@@ -126,6 +127,8 @@ pub(crate) struct BaseAudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-destination>
     destination: MutNullableDom<AudioDestinationNode>,
     listener: MutNullableDom<AudioListener>,
+    /// Cambio local de Oxido.
+    audio_worklet: MutNullableDom<AudioWorklet>,
     /// Resume promises which are soon to be fulfilled by a queued task.
     in_flight_resume_promises_queue: DomRefCell<VecDeque<(BoxedSliceOfPromises, ErrorResult)>>,
     /// <https://webaudio.github.io/web-audio-api/#pendingresumepromises>
@@ -167,6 +170,7 @@ impl BaseAudioContext {
             audio_context_impl,
             destination: Default::default(),
             listener: Default::default(),
+            audio_worklet: Default::default(),
             in_flight_resume_promises_queue: Default::default(),
             pending_resume_promises: Default::default(),
             decode_resolvers: Default::default(),
@@ -386,6 +390,13 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
             options.channelInterpretation = Some(ChannelInterpretation::Speakers);
             AudioDestinationNode::new(cx, &global, self, &options)
         })
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    fn AudioWorklet(&self, cx: &mut JSContext) -> DomRoot<AudioWorklet> {
+        let global = self.global();
+        self.audio_worklet
+            .or_init(|| AudioWorklet::new(cx, global.as_window(), self.sample_rate))
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-listener>

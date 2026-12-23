@@ -20,6 +20,7 @@ use crate::stylesheets::{
 };
 use crate::use_counters::UseCounters;
 use crate::{Namespace, Prefix};
+use atomic_refcell::AtomicRefCell;
 use cssparser::{Parser, StyleSheetParser};
 #[cfg(feature = "gecko")]
 use malloc_size_of::{MallocSizeOfOps, MallocUnconditionalShallowSizeOf};
@@ -229,6 +230,8 @@ pub struct Stylesheet {
     pub media: Arc<Locked<MediaList>>,
     /// Whether this stylesheet should be disabled.
     pub disabled: AtomicBool,
+    /// Cambio local de Oxido: el elemento al que se limita un `@scope` sin selector.
+    pub implicit_scope_root: AtomicRefCell<Option<ImplicitScopeRoot>>,
 }
 
 /// A trait to represent a given stylesheet in a document.
@@ -279,7 +282,7 @@ impl StylesheetInDocument for Stylesheet {
     }
 
     fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
-        None
+        *self.implicit_scope_root.borrow()
     }
 }
 
@@ -309,7 +312,7 @@ impl StylesheetInDocument for DocumentStyleSheet {
     }
 
     fn implicit_scope_root(&self) -> Option<ImplicitScopeRoot> {
-        None
+        self.0.implicit_scope_root()
     }
 }
 
@@ -523,6 +526,7 @@ impl Stylesheet {
             shared_lock,
             media,
             disabled: AtomicBool::new(false),
+            implicit_scope_root: AtomicRefCell::new(None),
         }
     }
 
@@ -565,6 +569,7 @@ impl Clone for Stylesheet {
             media,
             shared_lock: lock,
             disabled: AtomicBool::new(self.disabled.load(Ordering::SeqCst)),
+            implicit_scope_root: AtomicRefCell::new(*self.implicit_scope_root.borrow()),
         }
     }
 }

@@ -139,6 +139,8 @@ use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
 };
 use crate::dom::document::focus::FocusableArea;
+use crate::dom::document::fullscreen_frames;
+use crate::dom::document::permissions_policy::PermissionsPolicy;
 use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
@@ -1173,6 +1175,12 @@ impl ScriptThread {
                 continue;
             }
 
+            // Cambio local de Oxido: ver printing.rs.
+            if document.window().is_frozen_for_printing() {
+                continue;
+            }
+            let is_printing = document.window().is_printing();
+
             if document.waiting_on_canvas_image_updates() {
                 continue;
             }
@@ -1208,6 +1216,13 @@ impl ScriptThread {
             // https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates.
             self.process_pending_input_events(cx, *pipeline_id);
 
+            // Cambio local de Oxido.
+            // > 7. For each doc of docs, flush autofocus candidates for doc if its node navigable
+            // > is a top-level traversable.
+            if document.window().is_top_level() {
+                document.focus_handler().flush_autofocus_candidates(cx);
+            }
+
             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
             let resized = document.window().run_the_resize_steps(cx);
 
@@ -1240,7 +1255,7 @@ impl ScriptThread {
             let cx = &mut realm.current_realm();
 
             // Do not update animations or run rAFs if a Document is throttled.
-            if !document.window().throttled() {
+            if !document.window().throttled() && !is_printing {
                 // > 11. For each doc of docs, update animations and send events for doc, passing
                 // > in relative high resolution time given frameTimestamp and doc's relevant
                 // > global object as the timestamp [WEBANIMATIONS]
@@ -1262,7 +1277,9 @@ impl ScriptThread {
             // of the Document.
             // Step 16. For each doc of docs:
             //  (the resize observer substeps are contained within this step)
-            document.run_the_resize_observer_steps(cx);
+            if !is_printing {
+                document.run_the_resize_observer_steps(cx);
+            }
 
             // Cambio local de Oxido: lo que estaba encajado lo sigue estando.
             document
@@ -1275,6 +1292,9 @@ impl ScriptThread {
             // > focus changed during ongoing navigation to false.
             document.focus_handler().perform_focus_fixup_rule(cx);
 
+            // Cambio local de Oxido.
+            document.place_protected_videos(cx);
+
             // TODO: Perform pending transition operations from
             // https://drafts.csswg.org/css-view-transitions/#perform-pending-transition-operations.
 
@@ -1282,7 +1302,9 @@ impl ScriptThread {
             // > passing in the relative high resolution time given now and
             // > doc's relevant global object as the timestamp. [INTERSECTIONOBSERVER]
             // TODO(stevennovaryo): The time attribute should be relative to the time origin of the global object
-            document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
+            if !is_printing {
+                document.update_intersection_observer_steps(cx, CrossProcessInstant::now());
+            }
 
             // See <https://github.com/whatwg/html/issues/12704>.
             // Unspecified, but necessary: Any of the previous callbacks may have put the
@@ -1300,6 +1322,9 @@ impl ScriptThread {
             if document.update_the_rendering(cx).0.needs_frame() {
                 painters_generating_frames.insert(document.webview_id().into());
             }
+
+            // Cambio local de Oxido.
+            document.window().update_printing_after_layout(cx);
 
             // > 23. For each doc of docs, process top layer removals given doc.
             document.overlay_handler().process_top_layer_removals(cx);
@@ -1336,7 +1361,7 @@ impl ScriptThread {
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
-                (document.animation_manager().running_animation_count() != 0 ||
+                (document.animation_manager().needs_animation_ticks() ||
                     document.has_active_request_animation_frame_callbacks())
         });
 
@@ -1589,7 +1614,8 @@ impl ScriptThread {
             MixedMessage::FromImageCache(_) => ScriptThreadEventCategory::ImageCacheMsg,
             MixedMessage::FromScript(ref inner_msg) => match *inner_msg {
                 MainThreadScriptMsg::Common(CommonScriptMsg::Task(category, ..)) => category,
-                MainThreadScriptMsg::RegisterPaintWorklet { .. } => {
+                MainThreadScriptMsg::RegisterPaintWorklet { .. } |
+                MainThreadScriptMsg::AudioProcessorError { .. } => {
                     ScriptThreadEventCategory::WorkletEvent
                 },
                 _ => ScriptThreadEventCategory::ScriptEvent,
@@ -1968,6 +1994,12 @@ impl ScriptThread {
             ScriptThreadMessage::PaintMetric(pipeline_id, event) => {
                 self.handle_paint_metric(cx, pipeline_id, event)
             },
+            ScriptThreadMessage::Print(pipeline_id, command, is_root) => {
+                let window = self.documents.borrow().find_window(pipeline_id);
+                if let Some(window) = window {
+                    window.handle_print_command(cx, command, is_root);
+                }
+            },
             ScriptThreadMessage::ExitFullScreen(pipeline_id) => {
                 self.handle_exit_fullscreen(cx, pipeline_id)
             },
@@ -2177,6 +2209,29 @@ impl ScriptThread {
                 properties,
                 painter,
             } => self.handle_register_paint_worklet(pipeline_id, name, properties, painter),
+            // Cambio local de Oxido.
+            MainThreadScriptMsg::AudioProcessorError {
+                pipeline_id,
+                node,
+                error,
+            } => {
+                let window = self.documents.borrow().find_window(pipeline_id);
+                let node = window.and_then(|window| window.audio_worklet_node(node));
+                if let Some(node) = node {
+                    node.fire_processor_error(cx, error);
+                }
+            },
+            MainThreadScriptMsg::MediaRecorderNotice {
+                pipeline_id,
+                recorder,
+                notice,
+            } => {
+                let window = self.documents.borrow().find_window(pipeline_id);
+                let recorder = window.and_then(|window| window.media_recorder(recorder));
+                if let Some(recorder) = recorder {
+                    recorder.handle_notice(cx, notice);
+                }
+            },
             MainThreadScriptMsg::Inactive => {},
             MainThreadScriptMsg::WakeUp => {},
             MainThreadScriptMsg::ForwardEmbedderControlResponseFromFileManager(
@@ -3699,6 +3754,7 @@ impl ScriptThread {
                 )
             },
         };
+        window.set_user_content_manager_id(incomplete.user_content_manager_id);
         #[cfg(feature = "devtools")]
         if self.senders.devtools_server_sender.is_some() &&
             let Some(debugger_global) = &self.debugger_global
@@ -3805,6 +3861,17 @@ impl ScriptThread {
             .and_then(|h| h.typed_get::<ReferrerPolicyHeader>())
             .into();
         document.set_referrer_policy(referrer_policy);
+
+        // Cambio local de Oxido.
+        // <https://w3c.github.io/webappsec-permissions-policy/#create-from-response>
+        let origin = document.origin().immutable().clone();
+        let inherited_policy = match incomplete.parent_info {
+            Some(_) => fullscreen_frames::policy_for(incomplete.browsing_context_id, &origin),
+            None => PermissionsPolicy::default(),
+        };
+        document.set_permissions_policy(
+            inherited_policy.with_headers(metadata.headers.as_deref(), &origin),
+        );
 
         self.documents
             .borrow_mut()

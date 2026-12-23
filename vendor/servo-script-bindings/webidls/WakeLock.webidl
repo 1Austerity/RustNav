@@ -21,6 +21,7 @@ interface WakeLockSentinel : EventTarget {
   readonly attribute boolean released;
   readonly attribute WakeLockType type;
 
+  // Cambio local de Oxido: lo que faltaba de la norma.
   Promise<undefined> release();
   attribute EventHandler onrelease;
 };

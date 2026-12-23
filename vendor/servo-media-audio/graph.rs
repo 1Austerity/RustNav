@@ -264,6 +264,7 @@ impl AudioGraph {
             })),
             dead: true,
         };
+        self.dests.retain(|dest| dest.0 != ix);
         self.dirty = true;
     }
 
@@ -276,13 +277,18 @@ impl AudioGraph {
         let mut released = std::mem::take(&mut self.released);
         released.retain_mut(|(id, since)| {
             let node = &self.graph[id.0];
-            let (inputs, outputs) = {
+            {
                 let engine = node.node.borrow();
-                (engine.input_count(), engine.output_count())
-            };
-            // Las fuentes se liberan al acabar de sonar.
-            if node.dead || inputs == 0 || outputs == 0 {
-                return false;
+                if engine.is_active() {
+                    *since = None;
+                    return true;
+                }
+                // Las fuentes se liberan al acabar de sonar.
+                let is_source_or_end = engine.node_type() != AudioNodeType::AudioWorkletNode &&
+                    (engine.input_count() == 0 || engine.output_count() == 0);
+                if node.dead || is_source_or_end {
+                    return false;
+                }
             }
             let connected = self
                 .graph
@@ -570,6 +576,7 @@ impl AudioGraph {
                 }
 
                 for (i, mut blocks) in blocks.drain(..).enumerate() {
+                    curr.set_input_connected(i, !blocks.is_empty());
                     if blocks.is_empty() {
                         if mode == ChannelCountMode::Explicit {
                             // It's silence, but mix it anyway

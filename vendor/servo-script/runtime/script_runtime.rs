@@ -72,6 +72,7 @@ use crate::dom::bindings::conversions::{
 };
 use crate::dom::bindings::error::{Error, report_pending_exception, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
+// Cambio local de Oxido: un fallo de Rust no puede atravesar C++; se aparta y se retoma al volver.
 use crate::dom::bindings::panic::park_panics;
 use crate::dom::bindings::refcounted::{
     LivePromiseReferences, Trusted, TrustedPromise, trace_refcounted_objects,

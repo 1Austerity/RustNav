@@ -50,6 +50,8 @@ impl JointSessionHistory {
         }
     }
 
+    /// Cambio local de Oxido: la entrada actual es la más cercana de cada lista, la última; antes se
+    /// cambiaba la más lejana.
     pub fn replace_history_state(
         &mut self,
         pipeline_id: PipelineId,
@@ -60,7 +62,7 @@ impl JointSessionHistory {
             new_history_state_id,
             new_url,
             ..
-        }) = self.past.iter_mut().find(|diff| match diff {
+        }) = self.past.iter_mut().rfind(|diff| match diff {
             SessionHistoryDiff::Pipeline {
                 pipeline_reloader: NeedsToReload::No(id),
                 ..
@@ -75,7 +77,7 @@ impl JointSessionHistory {
             old_history_state_id,
             old_url,
             ..
-        }) = self.future.iter_mut().find(|diff| match diff {
+        }) = self.future.iter_mut().rfind(|diff| match diff {
             SessionHistoryDiff::Pipeline {
                 pipeline_reloader: NeedsToReload::No(id),
                 ..

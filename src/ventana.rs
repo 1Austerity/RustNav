@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use euclid::Scale;
 use servo::{
-    CompositionEvent, CompositionState, CookieSource, DevicePoint, EmbedderControl, ImeEvent,
+    CompositionEvent, CompositionState, CookieSource, DevicePoint, Download, EmbedderControl, ImeEvent,
     GamepadEvent, InputEvent, JSValue, LoadStatus, MouseButton as BotonServo, MouseButtonAction, PrefValue,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, OffscreenRenderingContext,
     RenderingContext, Servo, StorageType, Theme, TouchEvent, TouchEventType, TouchId,
-    TouchPointerType, UserContentManager, WebViewBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+    TouchPointerType, UserContentManager, WebViewBuilder, WebViewId, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
 };
 use url::Url;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -24,20 +24,27 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{CursorGrabMode, Fullscreen, ResizeDirection, Window};
 
+use self::imprimir::Impresion;
 use crate::accion::Accion;
 use crate::almacen::{
     Almacen, DescargaGuardada, NOMBRE_APP, PestanaGuardada, TITULOS_DE_ERROR, Tema,
 };
+use crate::bloqueador::Bloqueador;
 use crate::delegado::{Aviso, Delegado};
-use crate::descargas::{self, Descarga, Estado};
+use crate::descargas::{self, Descarga, Estado, Oferta};
+use crate::hueco::Hueco;
 use crate::pestana::{Contenido, Pendiente, Pestana};
 use crate::ritmo::{self, Ritmo};
 use crate::ui::{self, EstadoUi};
 use crate::{buscar, direccion, teclado};
 
+mod imprimir;
+
 const MAX_CERRADAS: usize = 25;
 /// Ancho del borde que sirve para cambiar el tamaño de la ventana, en puntos.
 const BORDE: f64 = 5.0;
+/// Una página que empieza otra descarga antes de este tiempo necesita permiso.
+const ENTRE_DESCARGAS: Duration = Duration::from_secs(3);
 
 /// Anota lo copiado en un archivo, para no tocar el portapapeles de quien hace las pruebas.
 #[cfg(feature = "pruebas")]
@@ -73,15 +80,35 @@ pub struct Nucleo {
     pub solo_https: bool,
     /// Lo que se ejecuta en cada página antes que sus propios scripts (`compat.js`).
     pub contenidos: Rc<UserContentManager>,
+    pub bloqueador: Rc<Bloqueador>,
 }
 
 impl Nucleo {
+    /// Con el bloqueo apagado no se baja nada.
+    pub fn revisar_filtros(&self, ahora_mismo: bool) {
+        let ajustes = &self.almacen.ajustes;
+        if ajustes.bloquear_rastreadores {
+            self.bloqueador.poner_al_dia(&ajustes.listas_apagadas, ahora_mismo);
+        }
+    }
+
     fn nuevo_id(&mut self) -> u64 {
         self.siguiente_id += 1;
         self.siguiente_id
     }
 
-    pub fn descargar(&mut self, url: Url) {
+    pub fn descargar(&mut self, oferta: Oferta) {
+        let proxy = self.proxy.clone();
+        let avisar = move || {
+            let _ = proxy.send_event(Evento::Despertar);
+        };
+        let url = match oferta {
+            Oferta::Pagina { descarga, nombre } => {
+                self.descargas.push(descargas::recibir(descarga, &nombre, avisar));
+                return;
+            },
+            Oferta::Direccion(url) => url,
+        };
         let cookies = self
             .servo
             .site_data_manager()
@@ -90,11 +117,7 @@ impl Nucleo {
             .map(|c| format!("{}={}", c.name(), c.value()))
             .collect::<Vec<_>>()
             .join("; ");
-        let proxy = self.proxy.clone();
-        let descarga = descargas::iniciar(url, cookies, move || {
-            let _ = proxy.send_event(Evento::Despertar);
-        });
-        self.descargas.push(descarga);
+        self.descargas.push(descargas::iniciar(url, cookies, avisar));
     }
 
     /// Anota en el registro las descargas terminadas.
@@ -128,14 +151,20 @@ enum Respuesta {
     Mensaje(String),
     Codigo(String),
     Buscar(String),
+    Hoja(Result<image::RgbaImage, String>),
 }
 
 pub struct Ventana {
     pub ventana: Rc<Window>,
     lienzo_ventana: Rc<WindowRenderingContext>,
+    /// Solo desde que una página enseña vídeo protegido. `Some(None)` si no se puede.
+    hueco: Option<Option<Hueco>>,
     ritmo: Rc<Ritmo>,
     /// Última vez que se usó el ratón o el teclado aquí.
     ultimo_uso: Instant,
+    /// Última descarga que empezó sin preguntar, y la página que la pidió.
+    ultima_descarga: Option<(WebViewId, Instant)>,
+    impresion: Option<Impresion>,
     con_foco: bool,
     /// La página tiene el ratón para ella sola.
     captura: bool,
@@ -230,6 +259,7 @@ impl Ventana {
             lienzo,
             contenidos: nucleo.contenidos.clone(),
             bloquear: Cell::new(nucleo.almacen.ajustes.bloquear_rastreadores),
+            bloqueador: nucleo.bloqueador.clone(),
             bloquear_emergentes: Cell::new(nucleo.almacen.ajustes.bloquear_emergentes),
             sin_escudo: RefCell::new(nucleo.almacen.ajustes.sitios_sin_escudo.clone()),
             gesto: Cell::new(None),
@@ -240,8 +270,11 @@ impl Ventana {
             ventana,
             repintar_ya,
             lienzo_ventana,
+            hueco: None,
             ritmo,
             ultimo_uso: Instant::now(),
+            ultima_descarga: None,
+            impresion: None,
             con_foco: true,
             captura: false,
             minimizada: false,
@@ -404,10 +437,6 @@ impl Ventana {
     }
 
     pub fn navegar(&mut self, nucleo: &mut Nucleo, url: Url) {
-        if descargas::parece_descarga(&url) {
-            self.pedir_descarga(nucleo, url);
-            return;
-        }
         let i = self.activa;
         let pestana = &mut self.pestanas[i];
         if pestana.contenido == Contenido::Inicio && pestana.vista.is_none() {
@@ -429,10 +458,6 @@ impl Ventana {
     }
 
     pub fn abrir_en_nueva(&mut self, nucleo: &mut Nucleo, url: Url) {
-        if descargas::parece_descarga(&url) && !self.pestanas.is_empty() {
-            self.pedir_descarga(nucleo, url);
-            return;
-        }
         let i = self.agregar_pestana(nucleo);
         self.seleccionar(nucleo, i);
         self.navegar(nucleo, url);
@@ -507,12 +532,58 @@ impl Ventana {
 
     /// Los programas piden confirmación; el resto se descarga directamente.
     fn pedir_descarga(&mut self, nucleo: &mut Nucleo, url: Url) {
-        if descargas::es_ejecutable(std::path::Path::new(url.path())) {
-            self.estado.confirmar_descarga = Some(url);
+        let oferta = Oferta::Direccion(url);
+        if oferta.es_programa() {
+            self.estado.confirmar_descarga = Some(oferta);
         } else {
-            nucleo.descargar(url);
+            nucleo.descargar(oferta);
             self.estado.avisar("Descarga iniciada");
         }
+    }
+
+    /// Una página ha empezado una descarga: sin un clic del usuario, o si ya ha empezado otra
+    /// hace un momento, hay que preguntar.
+    fn descarga_de_pagina(&mut self, nucleo: &mut Nucleo, vista: WebViewId, descarga: Download) {
+        let i = self.indice_vista(vista);
+        // La pestaña que solo sirve para descargar no ha llegado a enseñar nada.
+        let vacia = i.is_some_and(|i| {
+            let vista = self.pestanas[i].vista.as_ref();
+            vista.is_some_and(|v| v.url().is_none_or(|url| url.as_str() == "about:blank"))
+        });
+        let con_clic = i.is_some_and(|i| std::mem::take(&mut self.pestanas[i].abierta_con_clic));
+        let repetida = self
+            .ultima_descarga
+            .is_some_and(|(origen, t)| origen == vista && t.elapsed() < ENTRE_DESCARGAS);
+        let pedida = (descarga.requested_by_user || (vacia && con_clic)) && !repetida;
+        let oferta = Oferta::de_pagina(descarga);
+        if pedida && !oferta.es_programa() {
+            self.ultima_descarga = Some((vista, Instant::now()));
+            nucleo.descargar(oferta);
+            self.estado.avisar("Descarga iniciada");
+        } else if self.estado.confirmar_descarga.is_some() {
+            self.estado.avisar("Descarga automática bloqueada");
+        } else {
+            self.estado.confirmar_descarga = Some(oferta);
+        }
+
+        let Some(i) = i else {
+            return;
+        };
+        self.pestanas[i].cargando = false;
+        if vacia {
+            self.pestanas[i].url.clear();
+            if self.pestanas.len() > 1 {
+                let id = self.pestanas[i].id;
+                self.cerrar_pestana(nucleo, id);
+            } else {
+                self.pestanas[i].vista = None;
+                self.mostrar_pagina(Contenido::Inicio);
+            }
+            return;
+        }
+        // La barra de direcciones vuelve a la página que sigue abierta.
+        self.aviso(nucleo, Aviso::Url(vista));
+        self.aviso(nucleo, Aviso::Titulo(vista));
     }
 
     fn ajustar_zoom(&mut self, zoom: f32) {
@@ -592,15 +663,17 @@ impl Ventana {
     /// Borra lo que un sitio guardó, incluidos sus dominios superiores e inferiores.
     fn borrar_sitio(&mut self, nucleo: &mut Nucleo, sitio: &str) {
         let datos = nucleo.servo.site_data_manager();
+        let suyo = |n: &str| {
+            n == sitio
+                || sitio.ends_with(&format!(".{n}"))
+                || n.ends_with(&format!(".{sitio}"))
+        };
+        nucleo.almacen.borrar_claves(suyo);
         let nombres: Vec<String> = datos
             .site_data(StorageType::all())
             .iter()
             .map(|s| s.name())
-            .filter(|n| {
-                n == sitio
-                    || sitio.ends_with(&format!(".{n}"))
-                    || n.ends_with(&format!(".{sitio}"))
-            })
+            .filter(|n| suyo(n))
             .collect();
         let nombres: Vec<&str> = nombres.iter().map(String::as_str).collect();
         datos.clear_site_data(&nombres, StorageType::all());
@@ -624,6 +697,7 @@ impl Ventana {
                 .collect();
             let sitios: Vec<&str> = sitios.iter().map(String::as_str).collect();
             datos.clear_site_data(&sitios, StorageType::all());
+            nucleo.almacen.borrar_claves(|_| true);
             nucleo.almacen.ajustes.permisos.clear();
             nucleo.almacen.marcar_ajustes();
         }
@@ -635,6 +709,21 @@ impl Ventana {
 
     pub fn ejecutar(&mut self, nucleo: &mut Nucleo, accion: Accion) -> Option<Peticion> {
         self.sincronizar_ajustes(nucleo);
+        // La superficie donde se dibujan las páginas tiene el tamaño del papel.
+        if self.ocupada_imprimiendo()
+            && !matches!(
+                accion,
+                Accion::CancelarImpresion
+                    | Accion::ArrastrarVentana
+                    | Accion::Minimizar
+                    | Accion::Maximizar
+                    | Accion::MenuVentana
+                    | Accion::CerrarVentana
+                    | Accion::Salir
+            )
+        {
+            return None;
+        }
         match accion {
             Accion::NuevaPestana => {
                 let i = self.agregar_pestana(nucleo);
@@ -713,6 +802,7 @@ impl Ventana {
                 self.sincronizar_ajustes(nucleo);
                 self.recargar(nucleo);
             },
+            Accion::ActualizarFiltros => nucleo.revisar_filtros(true),
             Accion::BorrarSitio(sitio) => self.borrar_sitio(nucleo, &sitio),
             Accion::Seleccionar(id) => {
                 if let Some(i) = self.indice(id) {
@@ -827,6 +917,8 @@ impl Ventana {
                 self.teclado_en_web = true;
             },
             Accion::CapturaPantalla => self.capturar(),
+            Accion::Imprimir => self.imprimir(nucleo, None),
+            Accion::CancelarImpresion => self.cancelar_impresion(),
             Accion::VerCodigo => {
                 if self.pestana().contenido == Contenido::Web {
                     self.ejecutar_en_pagina(
@@ -845,8 +937,8 @@ impl Ventana {
                 }
             },
             Accion::Descargar(url) => self.pedir_descarga(nucleo, url),
-            Accion::DescargaConfirmada(url) => {
-                nucleo.descargar(url);
+            Accion::DescargaConfirmada(oferta) => {
+                nucleo.descargar(oferta);
                 self.estado.avisar("Descarga iniciada");
             },
             Accion::BorrarDatos {
@@ -922,6 +1014,7 @@ impl Ventana {
             match respuesta {
                 Respuesta::Mensaje(texto) => self.estado.avisar(texto),
                 Respuesta::Buscar(texto) => self.estado.resultado_busqueda(texto),
+                Respuesta::Hoja(imagen) => self.hoja_capturada(imagen),
                 Respuesta::Codigo(codigo) => {
                     let i = self.agregar_pestana(nucleo);
                     self.seleccionar(nucleo, i);
@@ -932,6 +1025,7 @@ impl Ventana {
         if hubo_avisos {
             self.ventana.request_redraw();
         }
+        self.avanzar_impresion(nucleo);
         self.sincronizar_vistas();
         peticion
     }
@@ -961,6 +1055,7 @@ impl Ventana {
                         pestana.cargando = true;
                         pestana.titulo.clear();
                         pestana.olvidar_bloqueos();
+                        pestana.no_quiso_imprimir = false;
                         pestana.estado = None;
                     },
                     LoadStatus::Complete => {
@@ -1017,7 +1112,7 @@ impl Ventana {
                 let i = self.indice_vista(vista)?;
                 return self.cerrar_pestana(nucleo, self.pestanas[i].id);
             },
-            Aviso::Nueva(vista) => {
+            Aviso::Nueva(vista, con_clic) => {
                 let i = self.agregar_pestana(nucleo);
                 let pestana = &mut self.pestanas[i];
                 pestana.contenido = Contenido::Web;
@@ -1025,6 +1120,7 @@ impl Ventana {
                 pestana.cargando = true;
                 vista.set_page_zoom(pestana.zoom);
                 pestana.vista = Some(vista);
+                pestana.abierta_con_clic = con_clic;
                 self.seleccionar(nucleo, i);
             },
             Aviso::Control(vista, control) => {
@@ -1047,8 +1143,10 @@ impl Ventana {
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_owned))
                     .unwrap_or_else(|| "esta página".into());
-                let clave = format!("{sitio}|{:?}", peticion.feature());
-                match nucleo.almacen.ajustes.permisos.get(&clave) {
+                // Un archivo del equipo no tiene un sitio al que recordar la decisión.
+                let clave = direccion::origen(&self.pestanas[i].url)
+                    .map(|origen| format!("{origen}|{:?}", peticion.feature()));
+                match clave.as_ref().and_then(|c| nucleo.almacen.ajustes.permisos.get(c)) {
                     Some(true) => peticion.allow(),
                     Some(false) => peticion.deny(),
                     // Como en los demás navegadores: solo vale con la página a la vista.
@@ -1057,7 +1155,7 @@ impl Ventana {
                     },
                     None => self.pestanas[i]
                         .pendientes
-                        .push_back(Pendiente::Permiso { peticion, sitio }),
+                        .push_back(Pendiente::Permiso { peticion, sitio, clave }),
                 }
             },
             Aviso::Autenticacion(vista, peticion) => {
@@ -1107,18 +1205,15 @@ impl Ventana {
             Aviso::Notificacion(n) => {
                 self.estado.avisar(format!("{}: {}", n.title, n.body));
             },
-            Aviso::DescargaBloqueada => {
-                self.estado.avisar("Descarga automática bloqueada");
-            },
             Aviso::EmergenteBloqueada => {
                 self.estado.avisar("Ventana emergente bloqueada");
             },
-            Aviso::Descargar(url) => {
-                self.pedir_descarga(nucleo, url);
-                // La pestaña que solo servía para descargar no se queda cargando.
-                for pestana in &mut self.pestanas {
-                    pestana.cargando = false;
-                }
+            Aviso::Descarga(vista, descarga) => self.descarga_de_pagina(nucleo, vista, descarga),
+            Aviso::Imprimir(vista, documento) => {
+                self.imprimir_a_peticion(nucleo, vista, documento);
+            },
+            Aviso::HojasRepartidas(vista, reparto) => {
+                self.hojas_repartidas(nucleo, vista, reparto);
             },
             Aviso::Bloqueado(vista, dominio) => {
                 let i = self.indice_vista(vista)?;
@@ -1242,7 +1337,10 @@ impl Ventana {
         let deseada = pestana
             .vista
             .as_ref()
-            .filter(|_| pestana.contenido == Contenido::Web && !self.minimizada)
+            .filter(|_| {
+                pestana.contenido == Contenido::Web
+                    && (!self.minimizada || self.ocupada_imprimiendo())
+            })
             .map(|v| v.id());
         if deseada == self.vista_visible {
             return;
@@ -1362,6 +1460,7 @@ impl Ventana {
                 activa: *activa,
                 estado,
                 almacen: &mut nucleo.almacen,
+                bloqueador: &nucleo.bloqueador,
                 descargas: &mut nucleo.descargas,
                 lienzo: &delegado.lienzo,
                 oscuro,
@@ -1376,6 +1475,7 @@ impl Ventana {
 
         self.lienzo_ventana.prepare_for_rendering();
         self.egui.paint(&self.ventana);
+        self.abrir_hueco();
         self.lienzo_ventana.present();
         let titulo = self.pestana().titulo_visible();
         let marca = if nucleo.almacen.privado {
@@ -1386,6 +1486,29 @@ impl Ventana {
         self.ventana
             .set_title(&format!("{titulo} - {NOMBRE_APP}{marca}"));
         acciones
+    }
+
+    /// Deja ver el vídeo protegido de la pestaña activa, que Windows dibuja bajo la ventana.
+    fn abrir_hueco(&mut self) {
+        let vista = match self.pestana().contenido {
+            Contenido::Web => self.pestana().vista.as_ref().map(|vista| vista.id().to_string()),
+            _ => None,
+        };
+        let vista = vista.unwrap_or_default();
+        if self.hueco.is_none() {
+            if !medios::protegido::hay(&vista) {
+                return;
+            }
+            self.hueco = Some(Hueco::nuevo(&self.ventana, self.lienzo_ventana.glow_gl_api()));
+            // La superficie cambia después de este fotograma: hace falta otro.
+            self.repintar_ya.store(true, Ordering::Relaxed);
+        }
+        if let Some(Some(hueco)) = &mut self.hueco {
+            let ppp = self.egui.egui_ctx.pixels_per_point();
+            let esquina = (self.estado.zona_web.min * ppp).round();
+            let medida = self.ventana.inner_size();
+            hueco.abrir(&vista, (esquina.x, esquina.y), (medida.width as i32, medida.height as i32));
+        }
     }
 
     // ----- Entrada -----
@@ -1452,6 +1575,7 @@ impl Ventana {
             ("-" | "_", _) => Some(Accion::Zoom(1.0 / 1.1)),
             ("0", false) => Some(Accion::ZoomNormal),
             ("u", false) => Some(Accion::VerCodigo),
+            ("p", false) => Some(Accion::Imprimir),
             ("s", false) => Some(Accion::GuardarPagina),
             ("s", true) => Some(Accion::CapturaPantalla),
             ("9", false) => Some(Accion::SeleccionarIndice(usize::MAX)),
@@ -1544,6 +1668,9 @@ impl Ventana {
                 }
             },
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if self.ocupada_imprimiendo() {
+                    self.cancelar_impresion();
+                }
                 for pestana in &self.pestanas {
                     if let Some(vista) = &pestana.vista {
                         vista.set_hidpi_scale_factor(Scale::new(*scale_factor as f32));

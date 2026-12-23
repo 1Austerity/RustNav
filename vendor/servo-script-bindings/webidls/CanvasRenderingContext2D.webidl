@@ -96,6 +96,7 @@ interface mixin CanvasCompositing {
   attribute DOMString globalCompositeOperation; // (default source-over)
 };
 
+// Cambio local de Oxido: lo que faltaba del lienzo 2D.
 enum ImageSmoothingQuality { "low", "medium", "high" };
 
 interface mixin CanvasImageSmoothing {

@@ -92,6 +92,7 @@ use crate::devtools::{
 use crate::devtools::{
     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
 };
+use crate::download::is_download;
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::FetchParams;
@@ -1697,7 +1698,10 @@ async fn http_network_or_cache_fetch(
 
                 // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
                 // if the No-Store directive is present
-                if http_request.cache_mode != CacheMode::NoStore {
+                // Cambio local de Oxido: el cuerpo de una descarga no se guarda en memoria.
+                if http_request.cache_mode != CacheMode::NoStore &&
+                    !is_download(http_request, &forward_response.status, &forward_response.headers)
+                {
                     // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
                     //             "Storing Responses in Caches" chapter of HTTP Caching.
                     cache_guard.insert(http_request, forward_response);
@@ -2415,7 +2419,13 @@ async fn http_network_fetch(
     let url1 = request.url();
     let url2 = url1.clone();
 
-    let prealloc_size: usize = if let Some(possible_length) = response_stream
+    // Cambio local de Oxido: una descarga puede ocupar varios GB; va al disco según llega.
+    let keep_body = !is_download(request, &response.status, &response.headers);
+    let throttle = context.cancellation_listener.clone();
+
+    let prealloc_size: usize = if !keep_body {
+        0
+    } else if let Some(possible_length) = response_stream
         .headers()
         .get(http::header::CONTENT_LENGTH)
         .and_then(|header_value| header_value.to_str().ok())
@@ -2444,6 +2454,13 @@ async fn http_network_fetch(
     spawn_task(
         response_stream
             .into_body()
+            .and_then(move |chunk| {
+                let throttle = throttle.clone();
+                async move {
+                    throttle.wait_for_room().await;
+                    Ok(chunk)
+                }
+            })
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
                     // Antes que el cuerpo, para que nadie tome de la caché uno vacío.
@@ -2456,7 +2473,9 @@ async fn http_network_fetch(
                     )));
                 }
                 if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
-                    body.extend_from_slice(&chunk);
+                    if keep_body {
+                        body.extend_from_slice(&chunk);
+                    }
                     let _ = done_sender.send(Data::Payload(chunk));
                 }
                 future::ready(Ok(response_body_accumulator))

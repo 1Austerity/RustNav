@@ -493,6 +493,7 @@ impl FetchResponseListener for EventSourceContext {
         if matches!(result, encoding_rs::DecoderResult::Malformed(_, _)) {
             self.parse(cx, "\u{FFFD}".chars());
         }
+        // Cambio local de Oxido: una conexión cortada es un error de red, pero aquí hay que volver a conectar.
         if matches!(response, Ok(()) | Err(NetworkError::IncompleteBody)) {
             self.reestablish_the_connection();
         }

@@ -1572,8 +1572,13 @@ impl ElementAnimationSet {
         E: TElement,
     {
         for animation in self.animations.iter_mut() {
-            if animation.is_cancelled_in_new_style(new_style) {
+            if animation.state != AnimationState::Canceled
+                && animation.is_cancelled_in_new_style(new_style)
+            {
                 animation.state = AnimationState::Canceled;
+                // Cambio local de Oxido: el estilo nuevo aún lleva sus valores. Sin rehacerlo, el
+                // elemento se quedaba para siempre a medio camino.
+                self.dirty = true;
             }
         }
 

@@ -17,7 +17,7 @@ use embedder_traits::ScriptToEmbedderChan;
 use js::context::JSContext;
 use net_traits::ResourceThreads;
 use net_traits::image_cache::ImageCache;
-use net_traits::request::UpgradeInsecureNavigations;
+use net_traits::request::{Destination, UpgradeInsecureNavigations};
 use profile_traits::{mem, time};
 use script_bindings::cell::DomRefCell;
 use script_traits::Painter;
@@ -35,6 +35,9 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::trace::{CustomTraceable, HashMapTracedValues};
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::audioworklet::{AudioWorkletNodeId, AudioWorkletShared};
+use crate::dom::audioworkletglobalscope::AudioWorkletGlobalScope;
+use crate::dom::bindings::error::ErrorInfo;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 #[cfg(feature = "testbinding")]
 use crate::dom::testworkletglobalscope::TestWorkletGlobalScope;
@@ -103,6 +106,16 @@ impl WorkletGlobalScope {
                 executor,
                 init,
                 cx,
+                closing,
+            )),
+            // Cambio local de Oxido.
+            WorkletGlobalScopeType::Audio => DomRoot::upcast(AudioWorkletGlobalScope::new(
+                cx,
+                pipeline_id,
+                base_url,
+                inherited_secure_context,
+                executor,
+                init,
                 closing,
             )),
             WorkletGlobalScopeType::Paint => DomRoot::upcast(PaintWorkletGlobalScope::new(
@@ -200,6 +213,26 @@ impl WorkletGlobalScope {
             .expect("Worklet thread outlived script thread.");
     }
 
+    /// Cambio local de Oxido: para qué se piden sus módulos.
+    pub(crate) fn destination(&self) -> Destination {
+        if self.is::<AudioWorkletGlobalScope>() {
+            Destination::AudioWorklet
+        } else {
+            Destination::PaintWorklet
+        }
+    }
+
+    /// Cambio local de Oxido: avisa a la página de que un procesador de sonido ha fallado.
+    pub(crate) fn report_audio_processor_error(&self, node: AudioWorkletNodeId, error: ErrorInfo) {
+        let _ = self
+            .to_script_thread_sender
+            .send(MainThreadScriptMsg::AudioProcessorError {
+                pipeline_id: self.pipeline_id,
+                node,
+                error,
+            });
+    }
+
     /// The base URL of this global.
     pub(crate) fn base_url(&self) -> ServoUrl {
         self.base_url.clone()
@@ -242,6 +275,7 @@ impl From<&Window> for WorkletGlobalScopeInit {
                 .as_global_scope()
                 .upgrade_insecure_navigations_set()
                 .clone(),
+            audio: None,
         }
     }
 }
@@ -272,6 +306,8 @@ pub(crate) struct WorkletGlobalScopeInit {
     pub(crate) script_to_constellation_sender: ScriptToConstellationSender,
     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
     pub(crate) inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
+    /// Cambio local de Oxido: lo que comparte con la página, si es para sonido.
+    pub(crate) audio: Option<Arc<AudioWorkletShared>>,
 }
 
 /// <https://drafts.css-houdini.org/worklets/#worklet-global-scope-type>
@@ -282,4 +318,6 @@ pub(crate) enum WorkletGlobalScopeType {
     Test,
     /// A paint worklet
     Paint,
+    /// Cambio local de Oxido: el que calcula sonido.
+    Audio,
 }

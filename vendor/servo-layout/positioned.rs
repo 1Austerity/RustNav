@@ -34,7 +34,9 @@ use crate::geom::{
     PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
-use crate::sizing::{LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size};
+use crate::sizing::{
+    ContentSizes, LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size,
+};
 use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, DisplayInside};
 
 #[derive(Debug, MallocSizeOf)]
@@ -739,12 +741,30 @@ impl IndependentFormattingContext {
 
         // The block size can depend on layout results, so we only solve it tentatively,
         // we may have to resolve it properly later on.
-        let block_automatic_size = block_axis_solver.automatic_size();
+        //
+        // Cambio local de Oxido: con `aspect-ratio`, un eje sin medida propia sale del otro en vez
+        // de ocupar todo el hueco. Si ninguno la tiene, manda el ancho.
+        // <https://drafts.csswg.org/css-position-3/#abspos-auto-size>
+        let has_ratio = preferred_aspect_ratio.is_some() && !is_table_or_replaced;
+        let mut inline_automatic_size = inline_axis_solver.automatic_size();
+        let mut block_automatic_size = block_axis_solver.automatic_size();
+        if has_ratio &&
+            inline_alignment.value() != AlignFlags::STRETCH &&
+            !block_axis_solver.computed_sizes.preferred.is_initial()
+        {
+            inline_automatic_size = Size::FitContent;
+        } else if has_ratio &&
+            block_alignment.value() != AlignFlags::STRETCH &&
+            (inline_automatic_size == Size::Stretch ||
+                !inline_axis_solver.computed_sizes.preferred.is_initial())
+        {
+            block_automatic_size = Size::FitContent;
+        }
         let block_stretch_size = Some(block_axis_solver.stretch_size());
         let inline_stretch_size = Some(inline_axis_solver.stretch_size());
         let tentative_block_content_size =
             self.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size);
-        let tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
+        let mut tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
             SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
                 LogicalAxis::Block,
                 block_automatic_size,
@@ -774,13 +794,30 @@ impl IndependentFormattingContext {
         };
         let inline_size = inline_axis_solver.computed_sizes.resolve(
             LogicalAxis::Inline,
-            inline_axis_solver.automatic_size(),
+            inline_automatic_size,
             Au::zero,
             inline_stretch_size,
             get_inline_content_size,
             is_table,
             || None, /* ratio_dependent_block_size */
         );
+
+        // Cambio local de Oxido: lo que hay dentro puede medir un tanto por ciento de la altura que
+        // sale de la proporción.
+        if let Some(ratio_dependent_block_size) =
+            compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size)
+        {
+            tentative_block_size =
+                SizeConstraint::Definite(block_axis_solver.computed_sizes.resolve(
+                    LogicalAxis::Block,
+                    block_automatic_size,
+                    Au::zero,
+                    block_stretch_size,
+                    ContentSizes::default,
+                    is_table,
+                    || Some(ratio_dependent_block_size),
+                ));
+        }
 
         let containing_block_for_children = ContainingBlock {
             size: ContainingBlockSize::new(inline_size, tentative_block_size),

@@ -47,10 +47,6 @@ path = "lib.rs"
 test = false
 doctest = false
 
-[[test]]
-name = "main"
-path = "tests/main.rs"
-
 [dependencies.async-compression]
 version = "0.4.12"
 features = [
@@ -374,43 +370,8 @@ version = "1.0"
 [dependencies.webrender_api]
 version = "0.70"
 
-[dev-dependencies.flate2]
-version = "1.1"
-
-[dev-dependencies.fonts]
-version = "=0.9.0"
-features = ["harfrust"]
-package = "servo-fonts"
-
-[dev-dependencies.fst]
-version = "0.4"
-
-[dev-dependencies.hyper]
-version = "1.10"
-features = ["full"]
-
-[dev-dependencies.hyper-util]
-version = "0.1"
-features = [
-    "client-legacy",
-    "client-proxy",
-    "http2",
-    "tokio",
-    "server-graceful",
-]
-
-[dev-dependencies.rustls]
-version = "0.23"
-features = [
-    "logging",
-    "std",
-    "tls12",
-    "aws-lc-rs",
-]
-default-features = false
-
-[dev-dependencies.servo-default-resources]
-version = "=0.9.0"
+# Cambio local de Oxido: sin las dependencias de tests/ (y sin ellas, ese grupo de pruebas), Cargo
+# deja pasar las que están dentro de la librería: cargo test -p servo-net --lib
 
 [lints.clippy]
 manual_string_new = "warn"

@@ -153,6 +153,7 @@ pub(crate) mod function;
 pub(crate) mod import;
 pub(crate) mod inheritance;
 pub(crate) mod like;
+// Cambio local de Oxido: memoria compartida (`MaybeShared…`) y fallos de Rust que no pueden atravesar C++ (`panic`).
 pub(crate) mod panic;
 pub(crate) mod principals;
 pub(crate) mod refcounted;

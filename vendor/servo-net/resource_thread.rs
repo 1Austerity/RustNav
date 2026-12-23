@@ -53,6 +53,7 @@ use crate::connector::{
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
+use crate::download::DownloadTarget;
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
@@ -783,11 +784,17 @@ impl CoreResourceManager {
         &self,
         request_builder: RequestBuilder,
         res_init_: Option<ResponseInit>,
-        mut sender: Target,
+        sender: Target,
         http_state: &Arc<HttpState>,
         cancellation_listener: Arc<CancellationListener>,
         protocols: Arc<ProtocolRegistry>,
     ) {
+        // Cambio local de Oxido: las descargas no llegan a la página.
+        let mut sender = DownloadTarget::new(
+            sender,
+            http_state.embedder_proxy.clone(),
+            cancellation_listener.clone(),
+        );
         let http_state = http_state.clone();
         #[cfg(feature = "devtools")]
         let devtools_chan = self.devtools_sender.clone();

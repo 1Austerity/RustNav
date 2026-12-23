@@ -29,6 +29,7 @@ pub(crate) enum IntrinsicSizingMode {
     /// or max-content size. Note this is based on the outer size of the box,
     /// and takes into account the relevant sizing properties of the element.
     /// <https://drafts.csswg.org/css-sizing-3/#contributions>
+    // Cambio local de Oxido: sin uso desde los cambios de flex, pero es parte de la norma.
     #[allow(dead_code)]
     Contribution,
     /// Used to refer to a min-content size or max-content size.
@@ -127,15 +128,25 @@ impl From<Au> for ContentSizes {
     }
 }
 
+/// Cambio local de Oxido: la altura que sale de la proporción, y si es solo un mínimo.
+#[derive(Clone, Copy)]
+pub(crate) struct RatioDependentBlockSize {
+    pub size: Au,
+    /// Ver [`AspectRatio::has_automatic_minimum`].
+    pub has_automatic_minimum: bool,
+}
+
 /// Computes the block size imposed by a preferred aspect ratio given the used
 /// inline size of the box.
 #[inline]
 pub(crate) fn compute_ratio_dependent_block_size(
     preferred_aspect_ratio: Option<AspectRatio>,
     inline_size: Au,
-) -> Option<Au> {
-    preferred_aspect_ratio
-        .map(|ratio| ratio.compute_dependent_size(LogicalAxis::Block, inline_size))
+) -> Option<RatioDependentBlockSize> {
+    preferred_aspect_ratio.map(|ratio| RatioDependentBlockSize {
+        size: ratio.compute_dependent_size(LogicalAxis::Block, inline_size),
+        has_automatic_minimum: ratio.has_automatic_minimum,
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -722,12 +733,38 @@ impl Sizes {
         stretch_size: Option<Au>,
         get_content_size: impl FnOnce() -> ContentSizes,
         is_table: bool,
-        get_ratio_dependent_block_size: impl FnOnce() -> Option<Au>,
+        get_ratio_dependent_block_size: impl FnOnce() -> Option<RatioDependentBlockSize>,
     ) -> Au {
-        let get_content_size = || match get_ratio_dependent_block_size() {
-            // FIXME: This ignores the automatic content-based minimum size.
-            Some(size) if axis == LogicalAxis::Block => ContentSizes::from(size),
-            _ => get_content_size(),
+        let ratio_dependent_block_size = (axis == LogicalAxis::Block)
+            .then(get_ratio_dependent_block_size)
+            .flatten();
+        // Cambio local de Oxido: el mínimo automático, que solo cuenta si la altura sale de la
+        // proporción.
+        if let Some(RatioDependentBlockSize {
+            size,
+            has_automatic_minimum: true,
+        }) = ratio_dependent_block_size &&
+            self.min.is_initial() &&
+            !is_table &&
+            match self.preferred {
+                Size::Initial => automatic_size != Size::Stretch || stretch_size.is_none(),
+                Size::MinContent | Size::MaxContent | Size::FitContent => true,
+                _ => false,
+            }
+        {
+            let (preferred, min, max) = self.resolve_each(
+                automatic_size,
+                get_automatic_minimum_size,
+                stretch_size,
+                || ContentSizes::from(size),
+                is_table,
+            );
+            let min = min.max(get_content_size().min_content);
+            return preferred.clamp_between_extremums(max.map_or(min, |max| min.min(max)), max);
+        }
+        let get_content_size = || match ratio_dependent_block_size {
+            Some(RatioDependentBlockSize { size, .. }) => ContentSizes::from(size),
+            None => get_content_size(),
         };
         if is_table && axis == LogicalAxis::Block {
             // The intrinsic block size of a table already takes sizing properties into account,
@@ -829,7 +866,7 @@ struct LazySizeData<'a> {
     get_automatic_minimum_size: fn() -> Au,
     stretch_size: Option<Au>,
     is_table: bool,
-    ratio_dependent_block_size: Option<Au>,
+    ratio_dependent_block_size: Option<RatioDependentBlockSize>,
 }
 
 /// Represents a size that can't be fully resolved until the intrinsic size
@@ -848,7 +885,7 @@ impl<'a> LazySize<'a> {
         get_automatic_minimum_size: fn() -> Au,
         stretch_size: Option<Au>,
         is_table: bool,
-        ratio_dependent_block_size: Option<Au>,
+        ratio_dependent_block_size: Option<RatioDependentBlockSize>,
     ) -> Self {
         Self {
             result: OnceCell::new(),
