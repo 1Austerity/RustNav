@@ -13,7 +13,29 @@ use std::sync::LazyLock;
 use comun::casos;
 
 const COMUN: &str = include_str!("protegido_comun.js");
-const NORMA: &str = include_str!("protegido.js");
+/// Windows Server concede el acceso a PlayReady, pero no trae con qué crear las claves.
+static NORMA: LazyLock<String> = LazyLock::new(|| {
+    let casos = include_str!("protegido.js");
+    if !es_servidor() {
+        return casos.to_owned();
+    }
+    println!("Windows Server: los casos con claves no se han comprobado");
+    const CON_CLAVES: [&str; 5] = [
+        "claves pedidas a la vez",
+        "sesión recién creada",
+        "datos de inicio que no valen",
+        "pide la licencia y se cierra",
+        "claves de un reproductor",
+    ];
+    let mut dentro = false;
+    let sin_claves = casos.lines().filter(|linea| {
+        dentro |= CON_CLAVES.iter().any(|caso| linea.starts_with(&format!("  async \"{caso}\"")));
+        let fuera = !dentro;
+        dentro &= *linea != "  },";
+        fuera
+    });
+    sin_claves.collect::<Vec<_>>().join("\n")
+});
 /// Con la pantalla apagada o sin conectar, Windows no enseña vídeo protegido (`0xC0262500`).
 static LICENCIA: LazyLock<String> = LazyLock::new(|| {
     let casos = include_str!("protegido_licencia.js");
@@ -27,6 +49,16 @@ static LICENCIA: LazyLock<String> = LazyLock::new(|| {
 /// Los fabrica `pruebas/protege.js` a partir de `pantalla.mp4`.
 const VIDEO: &[u8] = include_bytes!("protegido_video.mp4");
 const SONIDO: &[u8] = include_bytes!("protegido_audio.mp4");
+
+fn es_servidor() -> bool {
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn IsOS(que: u32) -> i32;
+    }
+    const CUALQUIER_SERVIDOR: u32 = 29;
+    // SAFETY: es una llamada sin punteros.
+    unsafe { IsOS(CUALQUIER_SERVIDOR) != 0 }
+}
 
 fn hay_pantalla() -> bool {
     /// `DISPLAY_DEVICEW`.
@@ -75,11 +107,15 @@ fn responder(ruta: &str, visitas: usize, casos: &str) -> (&'static str, String) 
 
 #[test]
 fn la_api_sigue_la_norma() {
-    casos::probar("protegido", NORMA, |ruta, _, visitas| responder(ruta, visitas, NORMA));
+    casos::probar("protegido", &NORMA, |ruta, _, visitas| responder(ruta, visitas, &NORMA));
 }
 
 #[test]
 fn se_reproduce_con_su_licencia() {
+    if es_servidor() {
+        println!("Windows Server no trae PlayReady: no se ha comprobado");
+        return;
+    }
     if ("test.playready.microsoft.com", 443).to_socket_addrs().is_err() {
         println!("sin conexión: no se ha comprobado");
         return;

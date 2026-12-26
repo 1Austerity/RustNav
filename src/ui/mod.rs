@@ -239,6 +239,8 @@ pub struct Contexto<'a> {
     pub cursor_borde: Option<CursorIcon>,
     pub cerradas: &'a [PestanaGuardada],
     pub acciones: &'a mut Vec<Accion>,
+    /// Desde la última vez que se usó el ratón o el teclado.
+    pub sin_tocar: Duration,
 }
 
 impl Contexto<'_> {
@@ -249,7 +251,7 @@ impl Contexto<'_> {
 
 pub fn dibujar(ui: &mut Ui, c: &mut Contexto) {
     let paleta = Paleta::nueva(c.oscuro, c.almacen.ajustes.color_acento, c.almacen.privado);
-    tema::aplicar(ui.ctx(), &paleta);
+    tema::aplicar(ui.ctx(), &paleta, c.sin_tocar);
     c.estado.puntos_por_pixel = ui.ctx().pixels_per_point();
 
     // Nadie limpia el fotograma anterior: sin este fondo, los huecos entre paneles

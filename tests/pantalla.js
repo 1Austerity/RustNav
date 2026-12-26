@@ -55,12 +55,13 @@ const casos = {
   },
   async "la decoracion y la musica no cuentan"() {
     const fondo = await reproduce("video", { muted: true, loop: true });
-    const musica = await reproduce("audio", { loop: true });
+    // Windows no abre una canción si el equipo no tiene por dónde sonar.
+    const musica = (await (await fetch("/suena")).text()) === "true" && await reproduce("audio", { loop: true });
     const anuncio = await reproduce("video", { muted: true });
     anuncio.style.cssText = "width:60px;height:40px";
     await espera(400);
     await sigueApagada();
-    for (const medio of [fondo, musica, anuncio]) medio.remove();
+    for (const medio of [fondo, musica, anuncio]) if (medio) medio.remove();
   },
   async "wakeLock: pedir y soltar"() {
     const uno = await navigator.wakeLock.request();

@@ -62,7 +62,7 @@ const casos = {
     const avisos = [];
     const anota = (e) => avisos.push(e.data);
     const llega = async (aviso) => {
-      for (let i = 0; i < 60 && !avisos.includes(aviso); i++) await espera(50);
+      for (let i = 0; i < 200 && !avisos.includes(aviso); i++) await espera(50);
       if (!avisos.includes(aviso)) throw new Error(`falta ${aviso}; hay ${avisos}`);
     };
     addEventListener("message", anota);

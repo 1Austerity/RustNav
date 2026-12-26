@@ -96,8 +96,11 @@ fn una_web_no_abre_archivos_del_equipo() {
 fn una_pagina_del_disco_usa_lo_que_tiene_al_lado() {
     let pagina = format!("{}pagina.html", carpeta());
     let mut navegador = Navegador::abrir("disco", &[&pagina], |_, _, _| ("text/plain", String::new()));
-    for que in ["/abierta", "/hoja", "/img", "/script", "/audio", "/marco", "/enlace"] {
+    for que in ["/abierta", "/hoja", "/img", "/script", "/marco", "/enlace"] {
         navegador.esperar(que, 1);
+    }
+    if comun::hay_sonido() {
+        navegador.esperar("/audio", 1);
     }
     navegador.cerrar();
 }

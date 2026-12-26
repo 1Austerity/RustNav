@@ -4,6 +4,7 @@
 //! tema parte de un tono y tiñe con él el casco entero, no solo los detalles.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::epaint::text::VariationCoords;
 use egui::{
@@ -223,7 +224,11 @@ pub fn rotulo(tamano: f32) -> FontId {
     FontId::new(tamano, FontFamily::Name("rotulo".into()))
 }
 
-pub fn aplicar(ctx: &egui::Context, p: &Paleta) {
+/// Sin ratón ni teclado durante este tiempo, el cursor de texto se queda fijo, como en Windows:
+/// cada parpadeo repinta la ventana entera.
+const DEJA_DE_PARPADEAR: Duration = Duration::from_secs(5);
+
+pub fn aplicar(ctx: &egui::Context, p: &Paleta, sin_tocar: Duration) {
     ctx.set_theme(if p.oscuro {
         egui::Theme::Dark
     } else {
@@ -250,6 +255,7 @@ pub fn aplicar(ctx: &egui::Context, p: &Paleta) {
         v.selection.bg_fill = p.acento.gamma_multiply(0.35);
         v.selection.stroke = Stroke::new(1.0_f32, p.acento);
         v.text_cursor.stroke = Stroke::new(1.5_f32, p.acento);
+        v.text_cursor.blink = sin_tocar < DEJA_DE_PARPADEAR;
         for w in [
             &mut v.widgets.inactive,
             &mut v.widgets.hovered,
@@ -357,6 +363,29 @@ mod pruebas {
         };
         let (a, b) = (luz(a), luz(b));
         a.max(b) / a.min(b)
+    }
+
+    /// Cuándo quiere egui volver a pintar un campo que tiene el teclado.
+    fn proximo_repintado(sin_tocar: Duration) -> Duration {
+        let ctx = egui::Context::default();
+        let paleta = Paleta::nueva(false, 0, false);
+        let mut espera = Duration::ZERO;
+        // Los primeros fotogramas se piden enseguida, hasta que todo queda en su sitio.
+        for _ in 0..5 {
+            let entrada = egui::RawInput { focused: true, ..Default::default() };
+            let salida = ctx.run_ui(entrada, |ui| {
+                aplicar(ui.ctx(), &paleta, sin_tocar);
+                ui.text_edit_singleline(&mut String::new()).request_focus();
+            });
+            espera = salida.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        espera
+    }
+
+    #[test]
+    fn el_cursor_de_texto_deja_de_repintar() {
+        assert!(proximo_repintado(Duration::ZERO) <= Duration::from_secs(1));
+        assert!(proximo_repintado(DEJA_DE_PARPADEAR) > Duration::from_secs(3600));
     }
 
     #[test]

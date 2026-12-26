@@ -1456,6 +1456,7 @@ impl Ventana {
             completa,
             completa_web,
             cerradas,
+            ultimo_uso,
             ..
         } = self;
         let oscuro = *tema_oscuro;
@@ -1475,6 +1476,7 @@ impl Ventana {
                 cursor_borde,
                 cerradas,
                 acciones: &mut acciones,
+                sin_tocar: ultimo_uso.elapsed(),
             };
             ui::dibujar(ui, &mut vista);
         });

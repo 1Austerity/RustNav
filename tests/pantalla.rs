@@ -39,6 +39,7 @@ fn responder(ruta: &str, _: u16, visitas: usize) -> (&'static str, String) {
     match ruta {
         "/pantalla" => ("text/plain", encendida().to_string()),
         "/clip" => ("text/plain", CLIP.iter().map(|byte| format!("{byte:02x}")).collect()),
+        "/suena" => ("text/plain", comun::hay_sonido().to_string()),
         "/marco" => ("text/html", "<!doctype html><p>marco".into()),
         "/otra" => (
             "text/html",

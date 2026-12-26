@@ -17,6 +17,22 @@ use std::time::{Duration, Instant};
 
 type Peticiones = Arc<Mutex<Vec<String>>>;
 
+/// Si el equipo tiene por dónde sonar. Sin ninguna salida, como en las máquinas de GitHub, Windows
+/// no abre las canciones, aunque sí los vídeos con sonido.
+#[cfg(windows)]
+pub fn hay_sonido() -> bool {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn waveOutGetNumDevs() -> u32;
+    }
+    // SAFETY: es una llamada sin parámetros.
+    let hay = unsafe { waveOutGetNumDevs() } > 0;
+    if !hay {
+        println!("sin salida de sonido: las canciones no se han comprobado");
+    }
+    hay
+}
+
 /// Tipo y cuerpo para una ruta, dados el puerto del servidor y cuántas veces se ha pedido.
 pub type Responder = fn(&str, u16, usize) -> (&'static str, String);
 
