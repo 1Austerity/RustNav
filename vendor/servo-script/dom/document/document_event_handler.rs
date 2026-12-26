@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use embedder_traits::{
     Cursor, EditingAction, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome,
     InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, TouchEvent as EmbedderTouchEvent,
+    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, PointerLockId,
+    TouchEvent as EmbedderTouchEvent,
     TouchEventType, TouchId, TouchPointerType, UntrustedNodeAddress,
     WheelEvent as EmbedderWheelEvent,
 };
@@ -241,10 +242,11 @@ pub(crate) struct DocumentEventHandler {
     /// The most recent mouse movement point, used for processing `mouseleave` events.
     #[no_trace]
     most_recent_mousemove_point: Cell<Option<Point2D<f32, CSSPixel>>>,
-    /// Cambio local de Oxido: el elemento que ha capturado el ratón, y con qué permiso
-    /// (ver el módulo `puntero`).
+    /// Cambio local de Oxido: el elemento que ha capturado el ratón, y el número que le ha dado
+    /// la ventana.
     pointer_lock: MutNullableDom<Element>,
-    pointer_lock_turn: Cell<u64>,
+    #[no_trace]
+    pointer_lock_id: Cell<Option<PointerLockId>>,
     /// The currently set [`Cursor`] or `None` if the `Document` isn't being hovered
     /// by the cursor.
     #[no_trace]
@@ -288,7 +290,7 @@ impl DocumentEventHandler {
             most_recently_clicked_element: Default::default(),
             most_recent_mousemove_point: Default::default(),
             pointer_lock: Default::default(),
-            pointer_lock_turn: Cell::new(0),
+            pointer_lock_id: Default::default(),
             current_cursor: Default::default(),
             active_touch_points: Default::default(),
             touch_sequence_click_allowed: Cell::new(true),
@@ -314,6 +316,13 @@ impl DocumentEventHandler {
                 pending
                     .coalesced_mouse_move_event_ids
                     .push(mouse_move_event.event.id);
+                // Cambio local de Oxido: de un ratón capturado cuenta todo lo que se mueve.
+                let mut event = event;
+                if let InputEvent::MouseMove(new) = &mut event.event.event &&
+                    let InputEvent::MouseMove(previous) = &mouse_move_event.event.event
+                {
+                    *new = new.replacing(previous);
+                }
                 *mouse_move_event = event;
                 return;
             }
@@ -691,38 +700,64 @@ impl DocumentEventHandler {
     }
 
     /// <https://w3c.github.io/uievents/#handle-native-mouse-move>
-    /// Cambio local de Oxido: el elemento que tiene capturado el ratón, si sigue teniéndolo.
+    /// Cambio local de Oxido: el elemento que tiene capturado el ratón.
     pub(crate) fn pointer_lock_element(&self) -> Option<DomRoot<Element>> {
-        self.pointer_lock
-            .get()
-            .filter(|_| puntero::vigente(self.pointer_lock_turn.get()))
+        self.pointer_lock.get()
     }
 
     /// Cambio local de Oxido: <https://w3c.github.io/pointerlock/#dom-element-requestpointerlock>
-    pub(crate) fn request_pointer_lock(&self, target: &Element) -> bool {
-        let already_locked = self.pointer_lock_element().is_some();
-        let gesture = self.window.has_transient_activation();
-        let allowed = target.is_connected() &&
-            (gesture || already_locked || self.window.has_sticky_activation());
-        let Some(turn) = allowed.then(|| puntero::pedir(gesture)).flatten() else {
+    pub(crate) fn can_request_pointer_lock(&self, target: &Element) -> bool {
+        target.is_connected() &&
+            (self.pointer_lock.get().is_some() ||
+                self.window.has_transient_activation() ||
+                self.window.has_sticky_activation())
+    }
+
+    /// Cambio local de Oxido: la ventana ha contestado a la petición de `target`. Dice si ya tiene
+    /// el ratón.
+    pub(crate) fn finish_pointer_lock_request(
+        &self,
+        target: &Element,
+        lock: Option<PointerLockId>,
+    ) -> bool {
+        let Some(lock) = lock else {
             self.queue_pointer_lock_event("pointerlockerror");
             return false;
         };
-        self.pointer_lock_turn.set(turn);
+        if !target.is_connected() || !self.window.Document().is_fully_active() {
+            self.release_pointer_lock(lock);
+            self.queue_pointer_lock_event("pointerlockerror");
+            return false;
+        }
+        self.pointer_lock_id.set(Some(lock));
         self.pointer_lock.set(Some(target));
-        // De paso, avisa a la ventana, que sujetará el puntero.
         self.set_cursor(Some(Cursor::None));
         self.queue_pointer_lock_event("pointerlockchange");
         true
     }
 
+    fn release_pointer_lock(&self, lock: PointerLockId) {
+        self.window.send_to_embedder(EmbedderMsg::ReleasePointerLock(
+            self.window.webview_id(),
+            lock,
+        ));
+    }
+
     /// Cambio local de Oxido: <https://w3c.github.io/pointerlock/#dom-document-exitpointerlock>
     pub(crate) fn exit_pointer_lock(&self) {
-        if self.pointer_lock.get().is_none() {
+        if let Some(lock) = self.pointer_lock_id.get() {
+            self.release_pointer_lock(lock);
+            self.handle_pointer_lock_lost(lock);
+        }
+    }
+
+    /// Cambio local de Oxido: la ventana ya no sujeta el ratón para esta captura.
+    pub(crate) fn handle_pointer_lock_lost(&self, lock: PointerLockId) {
+        if self.pointer_lock_id.get() != Some(lock) {
             return;
         }
+        self.pointer_lock_id.set(None);
         self.pointer_lock.set(None);
-        puntero::soltar(self.pointer_lock_turn.get());
         self.set_cursor(Some(Cursor::Default));
         self.queue_pointer_lock_event("pointerlockchange");
     }
@@ -748,20 +783,25 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         input_event: &ConstellationInputEvent,
     ) -> bool {
-        if self.pointer_lock.get().is_none() {
-            return false;
-        }
-        let Some(target) = self
-            .pointer_lock_element()
-            .filter(|target| target.is_connected())
-        else {
-            self.exit_pointer_lock();
+        let Some(target) = self.pointer_lock.get() else {
             return false;
         };
-        let movement = Point2D::from(puntero::recoger());
-        if movement == Point2D::zero() {
+        if !target.is_connected() {
+            self.exit_pointer_lock();
+            return false;
+        }
+        let InputEvent::MouseMove(MouseMoveEvent {
+            locked_movement: Some(movement),
+            ..
+        }) = input_event.event.event
+        else {
+            // De antes de capturarlo.
+            return true;
+        };
+        if Some(movement.lock) != self.pointer_lock_id.get() {
             return true;
         }
+        let movement = Point2D::new(movement.x, movement.y);
         let Some(hit_test_result) =
             self.window
                 .hit_test_from_input_event(cx, HitTestFlags::empty(), input_event)
@@ -2144,6 +2184,17 @@ impl DocumentEventHandler {
             return Default::default();
         };
 
+        // Cambio local de Oxido: el texto definitivo se escribe antes de avisar de que la composición
+        // ha terminado, como en los demás navegadores: es entonces cuando la página lo lee.
+        let mut result = InputEventResult::default();
+        if composition_event.state == CompositionState::End {
+            let editing_action = editing_action_from_composition_event(&composition_event);
+            let editing_host = document.editing_context(cx.no_gc(), focused_element.upcast());
+            if editing_host.perform_editing_action(cx, editing_action) {
+                result |= InputEventResult::Consumed;
+            }
+        }
+
         let cancelable = composition_event.state == CompositionState::Start;
         let event = CompositionEvent::new(
             cx,
@@ -2159,6 +2210,9 @@ impl DocumentEventHandler {
         let event = event.upcast::<Event>();
         event.fire(cx, focused_element.upcast());
         let composition_event_result: InputEventResult = event.flags().into();
+        if composition_event.state == CompositionState::End {
+            return composition_event_result | result;
+        }
 
         if event
             .flags()

@@ -3458,8 +3458,6 @@ dependencies = [
 [[package]]
 name = "ipc-channel"
 version = "0.23.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65bc10d8e621bb8225c07c04b8e650c4a1b35fff5de8f5ede8facc6c795e5fcc"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -3467,7 +3465,9 @@ dependencies = [
  "postcard",
  "rand 0.10.5",
  "rustc-hash 2.1.5",
+ "serde",
  "serde_core",
+ "static_assertions",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
@@ -4447,7 +4447,6 @@ dependencies = [
  "log",
  "medios",
  "open",
- "puntero",
  "rfd",
  "rustls",
  "serde",
@@ -5683,10 +5682,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "puntero"
-version = "0.1.0"
 
 [[package]]
 name = "pxfm"
@@ -7771,7 +7766,6 @@ dependencies = [
  "percent-encoding",
  "phf",
  "postcard",
- "puntero",
  "rand 0.10.5",
  "regex",
  "resvg",

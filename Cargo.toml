@@ -20,6 +20,7 @@ servo = { version = "0.9.0", default-features = false, features = [
     "subtlecrypto",
     "brotli-compression-stream",
     "no-wgl",
+    "multiprocess",
 ] }
 
 # Ventana e interfaz (mismas versiones que usa la interfaz oficial de Servo)
@@ -59,7 +60,6 @@ servo-net-traits = "=0.9.0"
 
 # Vídeo y sonido con el reproductor de Windows (ver src/video.rs)
 medios = { path = "medios" }
-puntero = { path = "puntero" }
 cifrado = { path = "cifrado" }
 servo-base = "=0.9.0"
 servo-malloc-size-of = "=0.9.0"
@@ -69,11 +69,13 @@ servo-media-dummy = "=0.9.0"
 [features]
 # Para las pruebas automáticas: vídeos en silencio, consultas en JavaScript y fallos provocados.
 pruebas = ["servo/testbinding"]
-# Estudio del aislamiento: una página por proceso. No se distribuye (ver CLAUDE.md, apartado 14).
-procesos = ["servo/multiprocess", "windows/Win32_Security", "windows/Win32_System_Threading"]
 
 [[test]]
 name = "fallos"
+required-features = ["pruebas"]
+
+[[test]]
+name = "aislado"
 required-features = ["pruebas"]
 
 [[test]]
@@ -117,6 +119,10 @@ name = "imagenes"
 required-features = ["pruebas"]
 
 [[test]]
+name = "editores"
+required-features = ["pruebas"]
+
+[[test]]
 name = "portapapeles"
 required-features = ["pruebas"]
 
@@ -140,6 +146,8 @@ overflow-checks = true
 version = "0.25.0"
 
 [patch.crates-io]
+# Las páginas en otro proceso no necesitan poder abrir el navegador (ver windows/broker.rs).
+ipc-channel = { path = "vendor/ipc-channel" }
 # ANGLE con presentación "flip" (ver NativeWindow11Win32.cpp): sin ella la ventana
 # sale en blanco en algunos equipos.
 mozangle = { path = "vendor/mozangle" }

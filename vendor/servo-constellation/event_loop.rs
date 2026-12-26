@@ -171,7 +171,9 @@ impl EventLoop {
         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
         constellation
             .process_manager
-            .add(crossbeam_receiver, process);
+            // Cambio local de Oxido: con qué proceso acaba cada grupo de páginas, para saber cuáles
+            // recargar si se cae.
+            .add(crossbeam_receiver, process, Some(id));
 
         Ok(Self {
             script_chan,

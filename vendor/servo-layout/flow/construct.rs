@@ -293,6 +293,23 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
 
         self.finish_anonymous_table_if_needed();
 
+        // Cambio local de Oxido: una zona editable vacía tiene la altura de una línea, y en ella el
+        // cursor.
+        if self.block_level_boxes.is_empty() &&
+            self.inline_formatting_context_builder
+                .as_ref()
+                .is_none_or(|builder| builder.is_empty) &&
+            self.info.node.has_line_when_empty()
+        {
+            let info = self.info;
+            let selection = info.node.text_node_selection();
+            self.ensure_inline_formatting_context_builder().push_text(
+                BoxTreeString::Cow("".into()),
+                info,
+                selection,
+            );
+        }
+
         if let Some(inline_formatting_context) = self.finish_ongoing_inline_formatting_context() {
             // There are two options here. This block was composed of both one or more inline formatting contexts
             // and child blocks OR this block was a single inline formatting context. In the latter case, we

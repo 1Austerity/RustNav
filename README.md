@@ -6,6 +6,8 @@ Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https:/
 
 ## Qué tiene
 
+- Una interfaz propia en una sola línea: la pestaña activa se abre y lleva dentro su dirección y sus botones, y el resto de la ventana queda para la página.
+- Un solo campo (Ctrl+L) para ir a una dirección, buscar, saltar a una pestaña abierta o dar órdenes como «ajustes», «imprimir» o «ventana privada».
 - Pestañas arriba o en el lateral, fijadas y con buscador. Las cerradas se pueden reabrir.
 - Marcadores, historial, descargas, búsqueda en la página y ventanas privadas.
 - Bloqueo de rastreadores y publicidad con las listas de EasyList, que se eligen en Ajustes y se actualizan solas.
@@ -16,6 +18,7 @@ Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https:/
 
 ## Novedades de esta versión
 
+- Diseño nuevo. La pestaña nueva reúne el campo, tus marcadores, lo que más visitas y las últimas páginas bajo una carta náutica inventada, distinta cada día. En ella se puede escribir sin pulsar nada antes.
 - Funcionan muchos más juegos de navegador: sonido, gráficos 3D, partidas guardadas, captura del ratón y mandos.
 - Los juegos de los portales pueden ponerse a pantalla completa, si el portal lo permite.
 - Los juegos se mueven a un ritmo estable de 60 fotogramas por segundo, si el equipo da para ello.
@@ -24,7 +27,7 @@ Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https:/
 - Los lienzos 2D (`<canvas>`) dibujan como en los demás navegadores: filtros, sombras, degradados, patrones y texto, también en árabe y hebreo.
 - Las webs pueden dar prioridad a su trabajo (`scheduler.postTask` y `scheduler.yield`), así que responden antes mientras cargan.
 - Las transiciones y animaciones CSS se pueden parar, mover, terminar o cancelar desde la página (`getAnimations()`), y las variables CSS registradas también se animan.
-- En las pruebas oficiales de compatibilidad ([Web Platform Tests](https://web-platform-tests.org)), pasan enteros 1421 de los 2724 archivos que se prueban. Con la forma de medir anterior, han subido de 1164 a 1391.
+- En las pruebas oficiales de compatibilidad ([Web Platform Tests](https://web-platform-tests.org)), pasan enteros 1456 de los 2724 archivos que se prueban. Con la forma de medir anterior, han subido de 1164 a 1391.
 - Un anuncio o una página incrustada ya no puede pedir permisos en nombre de la web que visitas, y lo que permites vale solo para esa dirección exacta. Las webs pueden limitar qué funciones usan sus marcos (`Permissions-Policy` y `allow`).
 - Las páginas y los juegos incrustados en su propia web tienen ya las mismas funciones que la página que los contiene.
 - Funcionan las descargas que indica el servidor, los enlaces con `download` y los archivos que crea la propia página. Si no las has pedido con un clic, o si el archivo es un programa, el navegador pregunta antes.
@@ -39,6 +42,8 @@ Navegador web ligero para Windows, escrito en Rust. Usa el motor [Servo](https:/
 - Lo que una web guarda para cargar más rápido (`caches`) sigue ahí al volver a abrir el navegador, y se borra con los datos de sitio.
 - Las páginas se colocan más parecido a los demás navegadores: proporciones (`aspect-ratio`), dibujos SVG sin medidas, celdas de tabla, `position: sticky`, subíndices y texto de derecha a izquierda. También funcionan `@scope` y `@starting-style`, y las animaciones de `transform` y `opacity` gastan mucho menos procesador.
 - Las animaciones terminan siempre, también cuando el cambio no se nota, y al quitarlas el elemento vuelve a su sitio en vez de quedarse a medias.
+- Escribir en las webs funciona como en los demás navegadores: deshacer y rehacer (Ctrl+Z y Ctrl+Y), mover el cursor y seleccionar por palabras, líneas y párrafos, también en los editores de correo o de documentos. El texto del panel de emojis y de los teclados de otros idiomas ya no se pierde.
+- Opción nueva, en pruebas y apagada de fábrica: aislar cada sitio en su propio proceso, sin acceso a tus archivos (Ajustes, Privacidad).
 - El trabajo que las webs dejan para los ratos libres (`requestIdleCallback`) espera de verdad a que los haya, y al registrar una variable CSS se actualiza lo que ya estaba en pantalla.
 
 ## Usarlo
@@ -50,7 +55,7 @@ El repositorio no incluye el programa compilado: primero hay que [compilarlo](#c
 | Ctrl+T / Ctrl+W | Abrir / cerrar pestaña |
 | Ctrl+Mayús+T | Reabrir la última pestaña cerrada |
 | Ctrl+Mayús+A | Buscar entre las pestañas |
-| Ctrl+L | Ir a la barra de direcciones |
+| Ctrl+L | Ir a una dirección, buscar o dar una orden |
 | Ctrl+Mayús+N | Ventana privada |
 | Ctrl+D | Guardar en marcadores |
 | Ctrl+F | Buscar en la página |
@@ -93,6 +98,9 @@ cargo test --release --features pruebas
 - `tests\tareas.rs` comprueba las tareas con prioridad (`scheduler.postTask` y `scheduler.yield`): el orden, las esperas, las cancelaciones y lo que se hereda, en la página, entre marcos y en segundo plano.
 - `tests\animaciones.rs` comprueba las transiciones y animaciones CSS manejadas desde la página (`getAnimations()`: pararlas, moverlas, terminarlas, cancelarlas), sus avisos y las variables CSS animadas.
 - `tests\archivos_locales.rs` comprueba que una web no pueda abrir nada del equipo y que las páginas guardadas en el disco sigan usando los archivos que tienen al lado; `tests\reposo.rs`, que la pestaña nueva no gaste procesador.
+- `tests\campo.rs` usa el campo de direcciones como una persona: cambia de pestaña, abre los ajustes, se arrepiente con Esc y escribe en la pestaña nueva.
+- `tests\editores.rs` escribe con teclas de verdad en campos y en zonas editables: mover el cursor, borrar, cortar, pegar y deshacer.
+- `tests\aislado.rs` comprueba que cada sitio aislado va en su proceso, encerrado, y que uno que se cae no arrastra a los demás. `tests\juego.rs` comprueba la captura del ratón.
 - `tests\descargas.rs` comprueba cada tipo de descarga, las que necesitan permiso y las que no deben empezar.
 - `tests\permisos.rs` comprueba qué puede usar cada marco, y `tests\marcos.rs`, que dentro de los marcos también funciona lo que añade el navegador.
 - `tests\imprimir.rs` comprueba lo que sale en el papel: dónde se corta cada hoja, los estilos para imprimir, los marcos y que la página no note nada más.
@@ -106,7 +114,7 @@ cargo test --release --features pruebas
 
 ## Cambios en librerías ajenas
 
-En `vendor\` hay veinticinco librerías con cambios; `vendor\PARCHES.md` los lista archivo por archivo, con su motivo, y se rehace con `python pruebas\parches.py`. En el código están señalados como «Cambio local de Oxido», el nombre anterior del navegador:
+En `vendor\` hay veintiséis librerías con cambios; `vendor\PARCHES.md` los lista archivo por archivo, con su motivo, y se rehace con `python pruebas\parches.py`. En el código están señalados como «Cambio local de Oxido», el nombre anterior del navegador:
 
 - `servo`: avisa a la ventana de las descargas y de lo que se quiere imprimir (`webview_delegate.rs`).
 - `mozangle`: presenta la imagen con el modo «flip» de DirectX. Sin él, la ventana sale en blanco en algunos equipos. Con vídeo protegido, además, la ventana pasa a ser transparente donde va ese vídeo, porque lo dibuja Windows por debajo.
@@ -123,11 +131,12 @@ En `vendor\` hay veinticinco librerías con cambios; `vendor\PARCHES.md` los lis
 - `servo-net` y `servo-net-traits`: dibujan los SVG sin parpadeo, también los animados, y respetan sus proporciones. Un archivo que se pide dos veces mientras baja ya no llega vacío la segunda, y uno que se corta a medias es un error de red y no se queda en la caché (`http_loader.rs`). Los archivos del equipo solo se entregan a páginas del equipo (`fetch/methods.rs`). Las descargas van directas a la ventana, sin pasar por la página (`download.rs`).
 - `servo-paint` y `servo-paint-api`: mueven lo animado con `transform` y `opacity` sin volver a dibujar la página.
 - `servo-storage` y `servo-storage-traits`: guardan `caches` en el disco (`cache_storage.rs`) y los índices en las bases de datos de las páginas. Cancelar una a medio crear ya no la bloquea, y un índice único se comprueba al crearlo.
+- `ipc-channel`: reparte los accesos a memoria y canales desde el navegador, y arranca encerrados los procesos de las páginas cuando se aíslan los sitios.
 - `servo-default-resources`: páginas de error en español.
 
 Al actualizar Servo hay que volver a aplicarlos o quitarlos de `[patch.crates-io]` en `Cargo.toml`.
 
-Además, `src\compat.js` completa en cada página algunas funciones de JavaScript que el motor no trae, y `medios\` reproduce vídeo y sonido con los descodificadores de Windows (no hace falta instalar nada), también los protegidos con PlayReady. `puntero\` captura el ratón para los juegos y `cifrado\` guarda las webs sin cifrar que has aceptado, hasta que cierras el navegador.
+Además, `src\compat.js` completa en cada página algunas funciones de JavaScript que el motor no trae, y `medios\` reproduce vídeo y sonido con los descodificadores de Windows (no hace falta instalar nada), también los protegidos con PlayReady. `cifrado\` guarda las webs sin cifrar que has aceptado, hasta que cierras el navegador.
 
 El navegador se identifica ante las webs como Firefox. Con el nombre propio o el de Servo, algunas niegan la entrada (Canva y WhatsApp, por ejemplo).
 
@@ -143,7 +152,8 @@ El navegador se identifica ante las webs como Firefox. Con el nombre propio o el
 - Algunas webs complejas se ven o funcionan peor que en Chrome o Firefox, o gastan más procesador. Del motor faltan, entre otras cosas, `subgrid`, el texto vertical, la división de palabras con guion, el estilo de las barras de desplazamiento y WebGL en segundo plano.
 - Hay juegos que aún no funcionan o no se han probado. Los más pesados pueden ocupar varios GB de memoria.
 - Algunas webs piden demostrar que no eres un robot más a menudo que con un navegador conocido.
-- En Windows, Servo no aísla las páginas en una caja de arena. Para banca y cuentas delicadas usa un navegador que lo haga.
+- De fábrica, las páginas no están aisladas en una caja de arena. La opción «Aislar los sitios (en pruebas)» les quita el acceso a tus archivos, pero aún no protege del todo un sitio de otro, no reproduce vídeo protegido y no usa las fuentes instaladas solo para tu usuario. Para banca y cuentas delicadas usa un navegador con aislamiento completo.
+- En los editores de las webs se pega solo el texto, sin formato ni imágenes.
 
 ## Licencia
 

@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 pub mod casos;
+#[cfg(windows)]
+pub mod ventana;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};

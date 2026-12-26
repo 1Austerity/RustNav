@@ -258,8 +258,6 @@ package = "servo-media-thread"
 [dependencies.medios]
 path = "../../medios"
 
-[dependencies.puntero]
-path = "../../puntero"
 
 [dependencies.metrics]
 version = "=0.9.0"

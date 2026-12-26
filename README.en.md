@@ -6,6 +6,8 @@ A lightweight web browser for Windows, written in Rust. It uses the [Servo](http
 
 ## Features
 
+- Its own single-line interface: the active tab opens up and holds its address and buttons, so the rest of the window is left for the page.
+- One field (Ctrl+L) to go to an address, search, jump to an open tab or run a command such as settings, print or private window. Commands are typed in Spanish.
 - Tabs on top or on the side, with pinning and a tab search. Closed tabs can be reopened.
 - Bookmarks, history, downloads, find in page and private windows.
 - Tracker and ad blocking with the EasyList filter lists, which you choose in Settings and which update by themselves.
@@ -16,6 +18,7 @@ A lightweight web browser for Windows, written in Rust. It uses the [Servo](http
 
 ## What's new in this version
 
+- New design. The new tab page brings together the field, your bookmarks, the sites you visit most and your latest pages, under an invented nautical chart that changes every day. You can start typing there without clicking first.
 - Many more browser games work: sound, 3D graphics, saved games, mouse capture and gamepads.
 - Games on game portals can go full screen, if the portal allows it.
 - Games run at a steady 60 frames per second, if your computer can keep up.
@@ -24,7 +27,7 @@ A lightweight web browser for Windows, written in Rust. It uses the [Servo](http
 - 2D canvases (`<canvas>`) draw like they do in other browsers: filters, shadows, gradients, patterns and text, including Arabic and Hebrew.
 - Sites can prioritize their own work (`scheduler.postTask` and `scheduler.yield`), so they respond sooner while loading.
 - CSS transitions and animations can be paused, moved, finished or canceled from the page (`getAnimations()`), and registered CSS variables can be animated too.
-- In the official compatibility tests ([Web Platform Tests](https://web-platform-tests.org)), 1421 of the 2724 test files we run pass completely. Measured the way we did before, the number went up from 1164 to 1391.
+- In the official compatibility tests ([Web Platform Tests](https://web-platform-tests.org)), 1456 of the 2724 test files we run pass completely. Measured the way we did before, the number went up from 1164 to 1391.
 - An ad or embedded page can no longer ask for permissions in the name of the site you're visiting, and what you allow counts only for that exact address. Sites can limit which features their frames use (`Permissions-Policy` and `allow`).
 - Pages and games embedded in their own site now have the same features as the page that holds them.
 - Downloads requested by the server, links with `download` and files created by the page itself now work. If you didn't ask for them with a click, or the file is a program, the browser asks first.
@@ -39,6 +42,8 @@ A lightweight web browser for Windows, written in Rust. It uses the [Servo](http
 - What a site stores to load faster (`caches`) is still there when you reopen the browser, and is deleted with the site data.
 - Pages are laid out more like in other browsers: proportions (`aspect-ratio`), SVG drawings without sizes, table cells, `position: sticky`, subscripts and right-to-left text. `@scope` and `@starting-style` also work, and `transform` and `opacity` animations use much less CPU.
 - Animations always finish, even when the change cannot be seen, and an element goes back to its place when its animation is removed instead of staying halfway.
+- Writing on sites works as in other browsers: undo and redo (Ctrl+Z and Ctrl+Y), moving the cursor and selecting by words, lines and paragraphs, also in mail and document editors. Text from the emoji panel and from keyboards of other languages is no longer lost.
+- New option, experimental and off by default: isolate each site in its own process, with no access to your files (Settings, Privacy).
 - Work that sites leave for idle time (`requestIdleCallback`) now really waits for it, and registering a CSS variable updates what's already on screen.
 
 ## Using it
@@ -50,7 +55,7 @@ The repository doesn't include a compiled program: you need to [build it](#build
 | Ctrl+T / Ctrl+W | Open / close tab |
 | Ctrl+Shift+T | Reopen the last closed tab |
 | Ctrl+Shift+A | Search your tabs |
-| Ctrl+L | Go to the address bar |
+| Ctrl+L | Go to an address, search or run a command |
 | Ctrl+Shift+N | Private window |
 | Ctrl+D | Bookmark this page |
 | Ctrl+F | Find in page |
@@ -95,6 +100,9 @@ cargo test --release --features pruebas
 - `tests\tareas.rs` checks prioritized tasks (`scheduler.postTask` and `scheduler.yield`): order, delays, cancellations and what's inherited, in the page, across frames and in the background.
 - `tests\animaciones.rs` checks CSS transitions and animations controlled from the page (`getAnimations()`: pausing, moving, finishing and canceling them), their events and animated CSS variables.
 - `tests\archivos_locales.rs` checks that a site can't open anything on your computer, and that pages saved on disk can still use the files next to them; `tests\reposo.rs`, that the new tab page doesn't use the processor.
+- `tests\campo.rs` uses the address field the way a person would: it switches tabs, opens the settings, backs out with Esc and types in the new tab page.
+- `tests\editores.rs` types with real keys in fields and editable areas: moving the cursor, deleting, cutting, pasting and undoing.
+- `tests\aislado.rs` checks that each isolated site runs confined in its own process, and that one crashing doesn't take the others down. `tests\juego.rs` checks mouse capture.
 - `tests\descargas.rs` checks each kind of download, the ones that need permission and the ones that must not start.
 - `tests\permisos.rs` checks what each frame can use, and `tests\marcos.rs` that what the browser adds also works inside frames.
 - `tests\imprimir.rs` checks what comes out on paper: where each sheet is cut, the print styles, frames, and that the page doesn't notice anything else.
@@ -108,7 +116,7 @@ cargo test --release --features pruebas
 
 ## Changes to third-party libraries
 
-`vendor\` holds twenty-five libraries with changes; `vendor\PARCHES.md` lists them file by file, with the reason, and is rebuilt with `python pruebas\parches.py`. In the code they're marked "Cambio local de Oxido" (Óxido was the browser's previous name):
+`vendor\` holds twenty-six libraries with changes; `vendor\PARCHES.md` lists them file by file, with the reason, and is rebuilt with `python pruebas\parches.py`. In the code they're marked "Cambio local de Oxido" (Óxido was the browser's previous name):
 
 - `servo`: tells the window about downloads and what is to be printed (`webview_delegate.rs`).
 - `mozangle`: presents the image with DirectX "flip" mode. Without it, the window shows up blank on some computers. With protected video, the window also becomes transparent where that video goes, because Windows draws it underneath.
@@ -125,11 +133,12 @@ cargo test --release --features pruebas
 - `servo-net` and `servo-net-traits`: draw SVGs without flicker, animated ones too, and keep their proportions. A file requested twice while downloading no longer arrives empty the second time, and one cut off halfway is a network error and isn't cached (`http_loader.rs`).
 - `servo-paint` and `servo-paint-api`: move what's animated with `transform` and `opacity` without redrawing the page.
 - `servo-storage` and `servo-storage-traits`: keep `caches` on disk (`cache_storage.rs`) and indexes in page databases. Canceling one halfway through creation no longer locks it, and a unique index is checked when it's created.
+- `ipc-channel`: hands out access to memory and channels from the browser, and starts the page processes confined when sites are isolated.
 - `servo-default-resources`: error pages in Spanish.
 
 When updating Servo, these changes have to be reapplied or removed from `[patch.crates-io]` in `Cargo.toml`.
 
-Also, `src\compat.js` adds to every page some JavaScript functions the engine doesn't have, and `medios\` plays video and sound with the Windows decoders (nothing to install), including PlayReady-protected ones. `puntero\` captures the mouse for games, and `cifrado\` remembers the unencrypted sites you've accepted until you close the browser.
+Also, `src\compat.js` adds to every page some JavaScript functions the engine doesn't have, and `medios\` plays video and sound with the Windows decoders (nothing to install), including PlayReady-protected ones. `cifrado\` remembers the unencrypted sites you've accepted until you close the browser.
 
 The browser identifies itself to sites as Firefox. With its own name or Servo's, some sites refuse entry (Canva and WhatsApp, for example).
 
@@ -145,7 +154,8 @@ The browser identifies itself to sites as Firefox. With its own name or Servo's,
 - Some complex sites look or work worse than in Chrome or Firefox, or use more CPU. The engine is still missing, among other things, `subgrid`, vertical text, hyphenation, scrollbar styling and WebGL in the background.
 - Some games don't work yet or haven't been tested. The heaviest ones can take several GB of memory.
 - Some sites ask you to prove you're not a robot more often than with a well-known browser.
-- On Windows, Servo doesn't isolate pages in a sandbox. For banking and sensitive accounts, use a browser that does.
+- By default, pages aren't isolated in a sandbox. The option "Aislar los sitios (en pruebas)" takes away their access to your files, but it doesn't fully protect one site from another yet, doesn't play protected video and doesn't use fonts installed only for your user. For banking and sensitive accounts, use a browser with full isolation.
+- Editors on sites paste only the text, without formatting or images.
 
 ## License
 

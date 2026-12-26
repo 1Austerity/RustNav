@@ -19,6 +19,29 @@ use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripW
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
 
+/// Cambio local de Oxido: parte un texto en trozos que se pueden escribir de una vez: palabras
+/// separadas por un solo espacio. Lo demás va letra a letra.
+fn pieces_to_insert(text: &str) -> Vec<String> {
+    let is_plain = |character: char| !character.is_whitespace();
+    let mut pieces: Vec<String> = Vec::new();
+    let mut grows = false;
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        let joins = is_plain(character) ||
+            (character == ' ' && characters.peek().copied().is_some_and(is_plain));
+        if grows &&
+            joins &&
+            let Some(last) = pieces.last_mut()
+        {
+            last.push(character);
+        } else {
+            pieces.push(character.to_string());
+        }
+        grows = is_plain(character) || (grows && joins);
+    }
+    pieces
+}
+
 /// <https://w3c.github.io/editing/docs/execCommand/#the-inserttext-command>
 pub(crate) fn execute_insert_text_command(
     cx: &mut JSContext,
@@ -49,10 +72,15 @@ pub(crate) fn execute_insert_text_command(
     //       inserted one half of a surrogate pair, which would temporarily make the text in the node invalid UTF-8.
     //       This shouldn't cause any issues since none of the per-character handling cares about half a surrogate pair
     //       and the events that a MutationObserver sees aren't per-character in other browsers.
-    if value.str().chars().nth(1).is_some() {
+    //
+    // Cambio local de Oxido: las palabras seguidas se escriben de una vez, porque letra a letra pegar
+    // un texto largo tardaba muchísimo. Lo único que depende de la letra son los saltos de línea y
+    // los espacios seguidos, y esos sí van de uno en uno.
+    let pieces = pieces_to_insert(&value.str());
+    if pieces.len() > 1 {
         // Step 3.1. For each code unit el in value, take the action for the insertText command, with value equal to el.
-        for el in value.str().chars() {
-            execute_insert_text_command(cx, document, selection, DOMString::from(el.to_string()));
+        for piece in pieces {
+            execute_insert_text_command(cx, document, selection, DOMString::from(piece));
         }
 
         // Step 3.2. Return true.

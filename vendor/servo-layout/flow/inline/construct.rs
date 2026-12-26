@@ -501,7 +501,8 @@ impl InlineFormattingContextBuilder {
             }
         }
 
-        let needs_caret_placeholder = info.node.text_node_needs_caret_placeholder();
+        let needs_caret_placeholder = info.node.text_node_needs_caret_placeholder() ||
+            (new_text.is_empty() && info.node.has_line_when_empty());
         self.is_empty &= !needs_caret_placeholder;
         if new_text.is_empty() && !needs_caret_placeholder {
             return;
@@ -535,6 +536,7 @@ impl InlineFormattingContextBuilder {
                 original_offset: original_size_before,
                 selection: AtomicRefCell::new(selection),
                 needs_caret_placeholder,
+                has_caret_on_empty_line: info.node.has_caret_on_empty_line(),
                 paints_caret: info.node.text_node_paints_caret().into(),
                 offset_map: self.offset_map.clone(),
             }

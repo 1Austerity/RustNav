@@ -1,6 +1,7 @@
 //! Colores, tipografías y estilo de la interfaz.
 //!
-//! Cada tema parte de un tono y tiñe con él la ventana entera, no solo los detalles.
+//! La ventana es un casco de color profundo y la página, una hoja clara apoyada en él. Cada
+//! tema parte de un tono y tiñe con él el casco entero, no solo los detalles.
 
 use std::sync::Arc;
 
@@ -8,6 +9,8 @@ use egui::epaint::text::VariationCoords;
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Shadow, Stroke,
 };
+
+use crate::pestana::Contenido;
 
 pub struct TemaColor {
     pub nombre: &'static str,
@@ -66,11 +69,15 @@ pub const TEMAS: [TemaColor; 6] = [
 /// Las ventanas privadas usan siempre este tono, para reconocerlas de un vistazo.
 const TEMA_PRIVADO: TemaColor = TemaColor {
     nombre: "Privado",
-    tono: 270.0,
-    tinte: 1.7,
+    tono: 272.0,
+    tinte: 1.15,
     acento_oscuro: Color32::from_rgb(203, 168, 255),
     acento_claro: Color32::from_rgb(112, 62, 188),
 };
+
+const PELIGRO_CLARO: Color32 = Color32::from_rgb(255, 144, 138);
+/// Sobre el agua de la carta, que en los tonos verdes es más luminosa.
+const PELIGRO_MARCO: Color32 = Color32::from_rgb(255, 166, 159);
 
 /// Amarillo de las luces de una carta náutica: solo para marcadores.
 pub const FARO: Color32 = Color32::from_rgb(244, 190, 72);
@@ -78,9 +85,11 @@ pub const FARO: Color32 = Color32::from_rgb(244, 190, 72);
 #[derive(Clone, Copy)]
 pub struct Paleta {
     pub oscuro: bool,
-    /// La ventana: pestañas, barra y borde alrededor de la página.
+    /// Lo que hay detrás de los controles: el casco de la ventana o, en la hoja, la hoja.
     pub marco: Color32,
-    /// Lo que se levanta sobre el marco: pestaña activa y barra de direcciones.
+    /// Agua de la carta de la pestaña nueva, un paso más clara que el casco.
+    pub mar: Color32,
+    /// La hoja de la pestaña activa cuando muestra una web.
     pub elevada: Color32,
     /// Fondo de las páginas internas.
     pub fondo: Color32,
@@ -94,6 +103,12 @@ pub struct Paleta {
     /// Texto sobre el color de acento.
     pub sobre_acento: Color32,
     pub peligro: Color32,
+    /// Texto y acento sobre el casco, que es oscuro también en el tema claro.
+    texto_marco: Color32,
+    tenue_marco: Color32,
+    borde_marco: Color32,
+    acento_marco: Color32,
+    sobre_acento_marco: Color32,
 }
 
 /// Tono en grados; saturación y luminosidad de 0 a 1.
@@ -115,10 +130,15 @@ impl Paleta {
             &TEMAS[tema.min(TEMAS.len() - 1)]
         };
         let c = |saturacion: f32, luz: f32| hsl(tema.tono, saturacion * tema.tinte, luz);
+        let texto_marco = c(0.35, 0.96);
+        let tenue_marco = c(0.24, 0.76);
+        let acento_marco = tema.acento_oscuro;
+        let sobre_acento_marco = c(0.45, 0.10);
         if oscuro {
             Self {
                 oscuro,
-                marco: c(0.30, 0.105),
+                marco: c(0.42, 0.075),
+                mar: c(0.42, 0.125),
                 elevada: c(0.20, 0.205),
                 fondo: c(0.24, 0.135),
                 panel: c(0.21, 0.17),
@@ -128,12 +148,18 @@ impl Paleta {
                 resalte: Color32::from_white_alpha(20),
                 acento: tema.acento_oscuro,
                 sobre_acento: c(0.45, 0.10),
-                peligro: Color32::from_rgb(255, 134, 128),
+                peligro: PELIGRO_CLARO,
+                texto_marco,
+                tenue_marco,
+                borde_marco: c(0.30, 0.20),
+                acento_marco,
+                sobre_acento_marco,
             }
         } else {
             Self {
                 oscuro,
-                marco: c(0.36, 0.885),
+                marco: c(0.56, 0.17),
+                mar: c(0.52, 0.225),
                 elevada: Color32::WHITE,
                 fondo: c(0.40, 0.982),
                 panel: Color32::WHITE,
@@ -144,7 +170,36 @@ impl Paleta {
                 acento: tema.acento_claro,
                 sobre_acento: Color32::WHITE,
                 peligro: Color32::from_rgb(176, 28, 32),
+                texto_marco,
+                tenue_marco,
+                borde_marco: c(0.38, 0.31),
+                acento_marco,
+                sobre_acento_marco,
             }
+        }
+    }
+
+    /// Los mismos papeles para lo que se dibuja sobre el casco.
+    pub fn sobre_marco(&self) -> Self {
+        Self {
+            oscuro: true,
+            texto: self.texto_marco,
+            tenue: self.tenue_marco,
+            borde: self.borde_marco,
+            resalte: Color32::from_white_alpha(26),
+            acento: self.acento_marco,
+            sobre_acento: self.sobre_acento_marco,
+            peligro: PELIGRO_MARCO,
+            ..*self
+        }
+    }
+
+    /// Para los controles de la hoja, que tiene el color de lo que enseña y se funde con ello.
+    pub fn hoja(&self, contenido: &Contenido) -> Self {
+        match contenido {
+            Contenido::Inicio => Self { marco: self.mar, ..self.sobre_marco() },
+            Contenido::Web => Self { marco: self.elevada, ..*self },
+            _ => Self { marco: self.fondo, ..*self },
         }
     }
 
@@ -163,7 +218,7 @@ pub fn semi(tamano: f32) -> FontId {
     FontId::new(tamano, FontFamily::Name("semi".into()))
 }
 
-/// Bahnschrift, la letra de las señales: solo para el reloj y las cifras grandes.
+/// Bahnschrift, la letra de las señales: títulos de página y cifras.
 pub fn rotulo(tamano: f32) -> FontId {
     FontId::new(tamano, FontFamily::Name("rotulo".into()))
 }
@@ -184,12 +239,12 @@ pub fn aplicar(ctx: &egui::Context, p: &Paleta) {
         v.panel_fill = p.fondo;
         v.window_fill = p.panel;
         v.window_stroke = Stroke::new(1.0_f32, p.borde);
-        v.window_corner_radius = CornerRadius::same(14);
-        v.menu_corner_radius = CornerRadius::same(12);
+        v.window_corner_radius = CornerRadius::same(12);
+        v.menu_corner_radius = CornerRadius::same(10);
         v.window_shadow = p.sombra();
         v.popup_shadow = p.sombra();
-        v.extreme_bg_color = if p.oscuro { p.marco } else { p.fondo };
-        v.text_edit_bg_color = Some(if p.oscuro { p.marco } else { p.fondo });
+        v.extreme_bg_color = p.fondo;
+        v.text_edit_bg_color = Some(p.fondo);
         v.faint_bg_color = p.resalte;
         v.hyperlink_color = p.acento;
         v.selection.bg_fill = p.acento.gamma_multiply(0.35);
@@ -202,7 +257,7 @@ pub fn aplicar(ctx: &egui::Context, p: &Paleta) {
             &mut v.widgets.open,
             &mut v.widgets.noninteractive,
         ] {
-            w.corner_radius = CornerRadius::same(7);
+            w.corner_radius = CornerRadius::same(6);
             w.expansion = 0.0;
         }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.borde);
@@ -227,7 +282,7 @@ pub fn aplicar(ctx: &egui::Context, p: &Paleta) {
         for (nombre, fuente) in estilo.text_styles.iter_mut() {
             match nombre {
                 egui::TextStyle::Small => fuente.size = 12.0,
-                egui::TextStyle::Heading => *fuente = semi(26.0),
+                egui::TextStyle::Heading => *fuente = rotulo(30.0),
                 egui::TextStyle::Monospace => fuente.size = 13.0,
                 _ => fuente.size = 14.0,
             }
@@ -250,7 +305,7 @@ pub fn cargar_fuentes(ctx: &egui::Context) {
             .find_map(|a| std::fs::read(carpeta.join(a)).ok())?;
         let mut fuente = FontData::from_owned(datos);
         if let Some(peso) = peso {
-            let y_offset_factor = if nombre == "rotulo" { 0.0 } else { -0.07 };
+            let y_offset_factor = if nombre == "rotulo" { 0.13 } else { -0.07 };
             fuente = fuente.tweak(FontTweak {
                 coords: VariationCoords::new([(b"wght", peso)]),
                 y_offset_factor,
@@ -310,18 +365,24 @@ mod pruebas {
             for (tema, privado) in (0..TEMAS.len()).map(|i| (i, false)).chain([(0, true)]) {
                 let p = Paleta::nueva(oscuro, tema, privado);
                 let nombre = TEMAS[tema].nombre;
-                for fondo in [p.marco, p.elevada, p.fondo, p.panel] {
-                    for (color, minimo) in [
-                        (p.texto, 7.0),
-                        (p.tenue, 4.5),
-                        (p.acento, 4.5),
-                        (p.peligro, 4.5),
-                    ] {
-                        let c = contraste(color, fondo);
-                        assert!(c >= minimo, "{nombre} (oscuro: {oscuro}): {c:.2} < {minimo}");
+                let m = p.sobre_marco();
+                for (p, fondos) in [
+                    (&p, [p.elevada, p.fondo, p.panel]),
+                    (&m, [p.marco, p.mar, p.mar]),
+                ] {
+                    for fondo in fondos {
+                        for (color, minimo) in [
+                            (p.texto, 7.0),
+                            (p.tenue, 4.5),
+                            (p.acento, 4.5),
+                            (p.peligro, 4.5),
+                        ] {
+                            let c = contraste(color, fondo);
+                            assert!(c >= minimo, "{nombre} (oscuro: {oscuro}): {c:.2} < {minimo}");
+                        }
                     }
+                    assert!(contraste(p.sobre_acento, p.acento) >= 4.5, "{nombre}");
                 }
-                assert!(contraste(p.sobre_acento, p.acento) >= 4.5, "{nombre}");
             }
         }
     }

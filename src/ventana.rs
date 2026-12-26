@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use euclid::Scale;
 use servo::{
     CompositionEvent, CompositionState, CookieSource, DevicePoint, Download, EmbedderControl, ImeEvent,
-    GamepadEvent, InputEvent, JSValue, LoadStatus, MouseButton as BotonServo, MouseButtonAction, PrefValue,
+    GamepadEvent, InputEvent, JSValue, LoadStatus, LockedMovement, MouseButton as BotonServo, MouseButtonAction, PrefValue,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, OffscreenRenderingContext,
     RenderingContext, Servo, StorageType, Theme, TouchEvent, TouchEventType, TouchId,
     TouchPointerType, UserContentManager, WebViewBuilder, WebViewId, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
@@ -35,6 +35,7 @@ use crate::descargas::{self, Descarga, Estado, Oferta};
 use crate::hueco::Hueco;
 use crate::pestana::{Contenido, Pendiente, Pestana};
 use crate::ritmo::{self, Ritmo};
+use crate::ui::sitios::IconoSitio;
 use crate::ui::{self, EstadoUi};
 use crate::{buscar, direccion, teclado};
 
@@ -263,6 +264,7 @@ impl Ventana {
             bloquear_emergentes: Cell::new(nucleo.almacen.ajustes.bloquear_emergentes),
             sin_escudo: RefCell::new(nucleo.almacen.ajustes.sitios_sin_escudo.clone()),
             gesto: Cell::new(None),
+            captura: RefCell::default(),
             reproduciendo: std::cell::RefCell::default(),
         });
 
@@ -407,6 +409,10 @@ impl Ventana {
             self.crear_vista(nucleo, i);
         }
         self.teclado_en_web = self.pestanas[i].contenido == Contenido::Web;
+        if self.pestanas[i].contenido == Contenido::Inicio {
+            // Es una página para escribir a dónde ir: se puede empezar sin pulsar nada.
+            self.estado.enfocar_direccion();
+        }
     }
 
     fn cerrar_pestana(&mut self, nucleo: &mut Nucleo, id: u64) -> Option<Peticion> {
@@ -526,6 +532,7 @@ impl Ventana {
             None => {
                 self.pestanas[self.activa].desde_inicio = false;
                 self.mostrar_pagina(Contenido::Inicio);
+                self.estado.enfocar_direccion();
             },
         }
     }
@@ -876,6 +883,9 @@ impl Ventana {
                 self.estado.enfocar_direccion();
                 self.teclado_en_web = false;
             },
+            Accion::VolverALaPagina => {
+                self.teclado_en_web = self.pestana().contenido == Contenido::Web;
+            },
             Accion::AlternarMarcador => {
                 let pestana = &self.pestanas[self.activa];
                 if pestana.contenido == Contenido::Web && !pestana.url.is_empty() {
@@ -1097,11 +1107,7 @@ impl Ventana {
                     );
                 }
                 self.pestanas[i].icono = imagen.map(|imagen| {
-                    self.egui.egui_ctx.load_texture(
-                        format!("icono-{id}"),
-                        imagen,
-                        egui::TextureOptions::LINEAR,
-                    )
+                    IconoSitio::nuevo(&self.egui.egui_ctx, format!("icono-{id}"), imagen)
                 });
             },
             Aviso::Estado(vista, texto) => {
@@ -1808,11 +1814,18 @@ impl Ventana {
         None
     }
 
-    // ----- Captura del ratón (ver el módulo `puntero`) -----
+    // ----- Captura del ratón (ver el módulo `raton`) -----
+
+    pub fn captura(&self) -> bool {
+        self.captura
+    }
 
     /// Sujeta o suelta el puntero según lo que haya pedido la página.
     pub fn revisar_captura(&mut self) {
-        let quiere = puntero::activa() && self.con_foco && self.sobre_web();
+        let duena = self.delegado.captura.borrow().duena();
+        let quiere = duena.is_some_and(|(vista, _)| {
+            self.con_foco && self.sobre_web() && self.vista_activa() == Some(vista)
+        });
         if quiere == self.captura {
             return;
         }
@@ -1826,15 +1839,33 @@ impl Ventana {
             self.estado
                 .avisar("La página está usando el ratón. Pulsa Esc para recuperarlo.");
         } else {
-            puntero::quitar(false);
+            self.quitar_captura(false);
             let _ = self.ventana.set_cursor_grab(CursorGrabMode::None);
             let _ = self.ventana.set_cursor_position(self.puntero);
             self.ventana.set_cursor_visible(true);
-            // Para que la página se entere de que ya no lo tiene.
+            // El puntero vuelve a estar a la vista, y la página tiene que saber dónde.
             let punto = self.punto_web(self.puntero);
             self.enviar(InputEvent::MouseMove(MouseMoveEvent::new(punto.into())));
         }
         self.ventana.request_redraw();
+    }
+
+    fn vista_activa(&self) -> Option<WebViewId> {
+        self.pestana().vista.as_ref().map(|vista| vista.id())
+    }
+
+    /// Quita el ratón a la página que lo tenga y se lo dice.
+    fn quitar_captura(&mut self, usuario: bool) {
+        let duena = self.delegado.captura.borrow_mut().quitar(usuario);
+        if let Some((id, turno)) = duena
+            && let Some(vista) = self
+                .pestanas
+                .iter()
+                .filter_map(|pestana| pestana.vista.as_ref())
+                .find(|vista| vista.id() == id)
+        {
+            vista.notify_pointer_lock_lost(turno);
+        }
     }
 
     /// Lo que se ha movido el ratón de verdad, aunque el puntero esté sujeto.
@@ -1842,11 +1873,20 @@ impl Ventana {
         if !self.captura {
             return;
         }
-        let escala = self.ventana.scale_factor() * self.pestana().zoom as f64;
-        puntero::mover(x / escala, y / escala);
         self.ultimo_uso = Instant::now();
+        let escala = self.ventana.scale_factor() * self.pestana().zoom as f64;
+        let (duena, (x, y)) = {
+            let mut captura = self.delegado.captura.borrow_mut();
+            (captura.duena(), captura.mover(x / escala, y / escala))
+        };
+        let Some((_, lock)) = duena.filter(|_| (x, y) != (0, 0)) else {
+            return;
+        };
         let punto = self.punto_web(self.puntero);
-        self.enviar(InputEvent::MouseMove(MouseMoveEvent::new(punto.into())));
+        self.enviar(InputEvent::MouseMove(MouseMoveEvent::new_locked(
+            punto.into(),
+            LockedMovement { lock, x, y },
+        )));
     }
 
     /// Dice si el evento termina aquí.
@@ -1858,7 +1898,7 @@ impl Ventana {
                 if event.logical_key == Key::Named(NamedKey::Escape) =>
             {
                 if event.state == ElementState::Pressed {
-                    puntero::quitar(true);
+                    self.quitar_captura(true);
                     self.revisar_captura();
                 }
                 true
@@ -1968,7 +2008,8 @@ impl Ventana {
             }))
         };
         match ime {
-            Ime::Preedit(texto, _) if !texto.is_empty() || self.componiendo => {
+            // El vacío solo anuncia que viene el texto definitivo, o que se ha cancelado.
+            Ime::Preedit(texto, _) if !texto.is_empty() => {
                 if !self.componiendo {
                     self.enviar(composicion(CompositionState::Start, ""));
                     self.componiendo = true;
@@ -1980,6 +2021,10 @@ impl Ventana {
                     self.enviar(composicion(CompositionState::Start, ""));
                 }
                 self.enviar(composicion(CompositionState::End, texto));
+                self.componiendo = false;
+            },
+            Ime::Disabled if self.componiendo => {
+                self.enviar(composicion(CompositionState::End, ""));
                 self.componiendo = false;
             },
             _ => {},

@@ -45,9 +45,23 @@ fn relleno(ui: &mut Ui, contenido: impl FnOnce(&mut Ui)) {
 
 // ----- Buscar entre las pestañas -----
 
-pub fn buscador_de_pestanas(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
+/// El botón dice cuántas hay abiertas.
+pub fn buscador_de_pestanas(ui: &mut Ui, c: &mut Contexto, m: &Paleta, p: &Paleta) {
     let ayuda = "Buscar entre las pestañas (Ctrl+Mayús+A)";
-    let respuesta = iconos::boton_medida(ui, p, Icono::Abajo, ayuda, true, 32.0);
+    let respuesta = iconos::boton(ui, m, Icono::Nada, ayuda, true);
+    let centro = respuesta.rect.center();
+    let marco = Rect::from_center_size(centro, vec2(20.0, 17.0));
+    ui.painter()
+        .rect_stroke(marco, 4.0, Stroke::new(1.4_f32, m.texto), egui::StrokeKind::Inside);
+    let total = c.pestanas.len();
+    let cifra = if total > 99 { "99".to_owned() } else { total.to_string() };
+    ui.painter().text(
+        centro + vec2(0.0, 0.5),
+        egui::Align2::CENTER_CENTER,
+        cifra,
+        tema::rotulo(11.5),
+        m.texto,
+    );
     if respuesta.clicked() {
         c.estado.filtro_pestanas.clear();
         c.estado.enfocar_filtro_pestanas = true;
@@ -55,7 +69,7 @@ pub fn buscador_de_pestanas(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
     Popup::from_toggle_button_response(&respuesta)
         .id(id_buscador())
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .align(RectAlign::BOTTOM_START)
+        .align(RectAlign::BOTTOM_END)
         .gap(6.0)
         .show(|ui| {
             ui.set_width(360.0);
@@ -93,10 +107,9 @@ fn resultados(ui: &mut Ui, c: &mut Contexto, p: &Paleta, intro: bool) {
         let (zona, respuesta) =
             ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
         if i == c.activa {
-            ui.painter()
-                .rect_filled(zona, 7.0, p.acento.gamma_multiply(0.18));
+            iconos::seleccion(ui, p, zona);
         } else if respuesta.hovered() {
-            ui.painter().rect_filled(zona, 7.0, p.resalte);
+            ui.painter().rect_filled(zona, 6.0, p.resalte);
         }
         let y = zona.center().y;
         let icono = Rect::from_center_size(pos2(zona.left() + 20.0, y), vec2(16.0, 16.0));
@@ -143,7 +156,7 @@ fn resultados(ui: &mut Ui, c: &mut Contexto, p: &Paleta, intro: bool) {
             let (zona, respuesta) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
             if respuesta.hovered() {
-                ui.painter().rect_filled(zona, 7.0, p.resalte);
+                ui.painter().rect_filled(zona, 6.0, p.resalte);
             }
             let textura = c.estado.iconos.de(ui.ctx(), c.almacen, &guardada.url);
             let centro = pos2(zona.left() + 20.0, zona.center().y);
@@ -230,14 +243,7 @@ fn nombre_de_permiso(permiso: &str) -> &'static str {
 }
 
 /// Botón a la izquierda de la dirección: dice si la conexión es segura.
-pub fn sitio(ui: &mut Ui, c: &mut Contexto, p: &Paleta, visible: &str) {
-    let es_web = c.pestana().contenido == Contenido::Web && !visible.is_empty();
-    if !es_web {
-        let icono = if visible.is_empty() { Icono::Lupa } else { Icono::Archivo };
-        let (zona, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-        iconos::pintar(ui.painter(), zona.center(), icono, 14.0, p.tenue);
-        return;
-    }
+pub fn sitio(ui: &mut Ui, c: &mut Contexto, h: &Paleta, p: &Paleta, visible: &str) {
     let insegura = visible.starts_with("http://");
     let cifrada = visible.starts_with("https://");
     let icono = if cifrada {
@@ -249,16 +255,16 @@ pub fn sitio(ui: &mut Ui, c: &mut Contexto, p: &Paleta, visible: &str) {
     };
     let respuesta = if insegura {
         // Con palabras: un icono solo pasa inadvertido.
-        let texto = RichText::new("No segura").font(tema::semi(12.5)).color(p.peligro);
+        let texto = RichText::new("No segura").font(tema::semi(12.5)).color(h.peligro);
         ui.add(
             egui::Button::new(texto)
-                .fill(p.peligro.gamma_multiply(0.14))
+                .fill(h.peligro.gamma_multiply(0.14))
                 .stroke(Stroke::NONE)
                 .min_size(vec2(0.0, 26.0)),
         )
         .on_hover_text("Información del sitio")
     } else {
-        iconos::boton_medida(ui, p, icono, "Información del sitio", true, 28.0)
+        iconos::boton_medida(ui, h, icono, "Información del sitio", true, 28.0)
     };
 
     let url = c.pestana().url.clone();
@@ -334,7 +340,7 @@ pub fn sitio(ui: &mut Ui, c: &mut Contexto, p: &Paleta, visible: &str) {
 
 // ----- Escudo -----
 
-pub fn escudo(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
+pub fn escudo(ui: &mut Ui, c: &mut Contexto, h: &Paleta, p: &Paleta) {
     let url = c.pestana().url.clone();
     let sitio = (c.pestana().contenido == Contenido::Web)
         .then(|| direccion::sitio(&url))
@@ -344,18 +350,18 @@ pub fn escudo(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
         None => c.almacen.ajustes.bloquear_rastreadores,
     };
     let bloqueados = c.pestana().bloqueados;
-    let respuesta = iconos::boton(ui, p, Icono::Escudo, "Escudo", true);
+    let respuesta = iconos::boton_medida(ui, h, Icono::Escudo, "Escudo", true, 30.0);
     if !activo {
         // Tachado: protección apagada aquí.
         let z = respuesta.rect.shrink(8.0);
-        for (color, grosor) in [(p.marco, 4.5_f32), (p.texto, 1.5_f32)] {
+        for (color, grosor) in [(h.marco, 4.5_f32), (h.texto, 1.5_f32)] {
             ui.painter().line_segment(
                 [z.left_bottom(), z.right_top()],
                 Stroke::new(grosor, color),
             );
         }
     } else if bloqueados > 0 {
-        insignia(ui, p, respuesta.rect, bloqueados);
+        insignia(ui, h, respuesta.rect, bloqueados);
     }
 
     panel(&respuesta, 330.0, RectAlign::BOTTOM_END, |ui| {
@@ -469,25 +475,25 @@ fn insignia(ui: &Ui, p: &Paleta, boton: Rect, numero: u32) {
     let texto = if numero > 99 { "99+".to_owned() } else { numero.to_string() };
     let galera = ui
         .painter()
-        .layout_no_wrap(texto, tema::semi(9.5), p.sobre_acento);
-    let medida = vec2((galera.size().x + 8.0).max(15.0), 15.0);
-    let zona = Rect::from_center_size(boton.right_top() + vec2(-8.0, 9.0), medida);
-    ui.painter().rect_filled(zona.expand(1.5), 9.0, p.marco);
-    ui.painter().rect_filled(zona, 7.5, p.acento);
+        .layout_no_wrap(texto, tema::rotulo(9.5), p.sobre_acento);
+    let medida = vec2((galera.size().x + 7.0).max(14.0), 13.0);
+    let zona = Rect::from_center_size(boton.right_top() + vec2(-7.0, 7.5), medida);
+    ui.painter().rect_filled(zona.expand(1.5), 5.5, p.marco);
+    ui.painter().rect_filled(zona, 4.0, p.acento);
     let posicion = zona.center() - galera.size() / 2.0;
     ui.painter().galley(posicion, galera, p.sobre_acento);
 }
 
 // ----- Descargas -----
 
-pub fn descargas(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
+pub fn descargas(ui: &mut Ui, c: &mut Contexto, m: &Paleta, p: &Paleta) {
     let en_curso: Vec<_> = c
         .descargas
         .iter()
         .filter(|d| d.estado() == Estado::EnCurso)
         .cloned()
         .collect();
-    let respuesta = iconos::boton(ui, p, Icono::Descarga, "Descargas", true);
+    let respuesta = iconos::boton(ui, m, Icono::Descarga, "Descargas", true);
     if !en_curso.is_empty() {
         // Avance conjunto bajo el icono, visible sin abrir nada.
         use std::sync::atomic::Ordering::Relaxed;
@@ -499,9 +505,9 @@ pub fn descargas(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
             pos2(b.left() + 7.0, b.bottom() - 5.0),
             vec2(b.width() - 14.0, 3.0),
         );
-        ui.painter().rect_filled(via, 1.5, p.borde);
+        ui.painter().rect_filled(via, 1.5, m.borde);
         let hecha = Rect::from_min_size(via.min, vec2(via.width() * avance, 3.0));
-        ui.painter().rect_filled(hecha, 1.5, p.acento);
+        ui.painter().rect_filled(hecha, 1.5, m.acento);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(200));
     }
@@ -540,8 +546,8 @@ pub fn descargas(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
 
 // ----- Menú principal -----
 
-pub fn menu_principal(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
-    let respuesta = iconos::boton(ui, p, Icono::Menu, "Menú", true);
+pub fn menu_principal(ui: &mut Ui, c: &mut Contexto, m: &Paleta, p: &Paleta) {
+    let respuesta = iconos::boton(ui, m, Icono::Menu, "Menú", true);
     let es_web = c.pestana().contenido == Contenido::Web;
     let zoom = c.pestana().zoom;
     panel(&respuesta, 300.0, RectAlign::BOTTOM_END, |ui| {

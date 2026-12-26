@@ -362,7 +362,7 @@ impl AudioRenderThread {
             break_loop
         };
 
-        loop {
+        'rendering: loop {
             if self.sink.has_enough_data() || self.state == ProcessingState::Suspended {
                 // If we are not processing audio or
                 // if we have already pushed enough data into the audio sink
@@ -375,11 +375,12 @@ impl AudioRenderThread {
             } else {
                 // If we have not pushed enough data into the audio sink yet,
                 // we process the control message queue
-                if event_queue
-                    .try_recv()
-                    .is_ok_and(|msg| handle_msg(self, msg))
-                {
-                    break;
+                // Cambio local de Oxido: entera, como dice la norma. De uno en uno, la página
+                // esperaba por cada respuesta a que se calcularan los bloques atrasados.
+                while let Ok(msg) = event_queue.try_recv() {
+                    if handle_msg(self, msg) {
+                        break 'rendering;
+                    }
                 }
 
                 if self.state == ProcessingState::Suspended {

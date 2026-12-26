@@ -10,7 +10,7 @@ use app_units::Au;
 use embedder_traits::{
     ClipboardAction, ContextMenuAction, ContextMenuElementInformation,
     ContextMenuElementInformationFlags, ContextMenuItem, ContextMenuRequest, EmbedderControlId,
-    EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg, PipelineRect, TooltipRequest,
+    EditingAction, EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg, PipelineRect, TooltipRequest,
 };
 use euclid::{Point2D, Rect, Size2D};
 use js::context::JSContext;
@@ -361,6 +361,22 @@ impl DocumentEmbedderControls {
             info.flags
                 .insert(ContextMenuElementInformationFlags::EditableText);
         }
+        // Cambio local de Oxido.
+        if can_paste {
+            items.extend(vec![
+                ContextMenuItem::Item {
+                    label: "Undo".into(),
+                    action: ContextMenuAction::Undo,
+                    enabled: editing_context.can_undo(),
+                },
+                ContextMenuItem::Item {
+                    label: "Redo".into(),
+                    action: ContextMenuAction::Redo,
+                    enabled: editing_context.can_redo(),
+                },
+                ContextMenuItem::Separator,
+            ]);
+        }
         items.extend(vec![
             ContextMenuItem::Item {
                 label: "Cut".into(),
@@ -545,6 +561,16 @@ impl ContextMenuNodes {
             ContextMenuAction::SelectAll => {
                 let editing_context = document.editing_context(cx.no_gc(), &self.node);
                 editing_context.select_all(cx);
+            },
+            // Cambio local de Oxido.
+            ContextMenuAction::Undo | ContextMenuAction::Redo => {
+                let editing_context = document.editing_context(cx.no_gc(), &self.node);
+                let action = if action == ContextMenuAction::Undo {
+                    EditingAction::Undo
+                } else {
+                    EditingAction::Redo
+                };
+                editing_context.perform_editing_action(cx, action);
             },
         }
     }

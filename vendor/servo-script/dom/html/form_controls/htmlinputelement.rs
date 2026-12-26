@@ -436,9 +436,18 @@ impl HTMLInputElement {
         InputActivationType::new_from_input_type(&self.input_type()).is_some()
     }
 
-    #[inline]
-    pub(crate) fn changed_by_user_while_focused(&self) -> bool {
-        self.changed_by_user_while_focused.get()
+    /// Cambio local de Oxido: avisa con `change` de lo que el usuario ha escrito, una sola vez, al
+    /// salir del campo o al pulsar Intro.
+    /// <https://html.spec.whatwg.org/multipage/#event-input-change>
+    pub(crate) fn commit_change_by_user(&self, cx: &mut JSContext) {
+        if !self.does_change_event_apply() ||
+            self.has_defined_activation_behavior() ||
+            !self.changed_by_user_while_focused.take()
+        {
+            return;
+        }
+        self.set_user_validity(cx.no_gc(), true);
+        self.fire_value_change_events(cx, ValueChangeEvents::Change);
     }
 
     pub(crate) fn set_user_validity(&self, no_gc: &NoGC, value: bool) {
@@ -1274,6 +1283,7 @@ impl TextControlElement for HTMLInputElement {
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
         match action {
             KeyReaction::TriggerDefaultAction => {
+                self.commit_change_by_user(cx);
                 self.implicit_submission(cx);
             },
             KeyReaction::DispatchInput(text, input_type) => {
@@ -1287,6 +1297,11 @@ impl TextControlElement for HTMLInputElement {
             },
             KeyReaction::Nothing => (),
         }
+    }
+
+    fn note_change_by_user(&self) {
+        self.value_dirty.set(true);
+        self.changed_by_user_while_focused.set(true);
     }
 }
 

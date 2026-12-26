@@ -256,6 +256,17 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
     }
 
     fn text_node_selection(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+        // Cambio local de Oxido: el cursor de una línea vacía se pinta al principio de lo que genera
+        // el `<br>`, o del texto de ejemplo que ponga la página en una zona editable vacía.
+        if matches!(
+            self.pseudo_element_chain.primary,
+            None | Some(PseudoElement::Before)
+        ) && self.node.has_caret_on_empty_line()
+        {
+            let start = Some(Utf32CodeUnits(0));
+            return Some(RangeAny::new(start, start));
+        }
+
         // Pseudo-elements do not ever have a selection.
         if !self.pseudo_element_chain.is_empty() {
             return None;
@@ -270,6 +281,14 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
 
     fn text_node_needs_caret_placeholder(&self) -> bool {
         self.node.text_node_needs_caret_placeholder()
+    }
+
+    fn has_caret_on_empty_line(&self) -> bool {
+        self.node.has_caret_on_empty_line()
+    }
+
+    fn has_line_when_empty(&self) -> bool {
+        self.pseudo_element_chain.is_empty() && self.node.has_line_when_empty()
     }
 
     fn replaced_is_selected(&self) -> bool {

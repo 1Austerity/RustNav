@@ -115,7 +115,7 @@ use embedder_traits::{
     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, PrintCommand, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
+    NewWebViewDetails, PaintHitTestResult, PointerLockId, PrintCommand, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
     WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
@@ -140,8 +140,8 @@ use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng, make_rng};
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_traits::{
-    ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, MouseButtons,
-    NewPipelineInfo, ScriptThreadMessage, UpdatePipelineIdReason,
+    ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, FrameFullscreenChange,
+    MouseButtons, NewPipelineInfo, ScriptThreadMessage, UpdatePipelineIdReason,
 };
 use servo_background_hang_monitor::HangMonitorRegister;
 use servo_base::generic_channel;
@@ -161,7 +161,9 @@ use servo_canvas::canvas_paint_thread::CanvasPaintThread;
 use servo_canvas_traits::ConstellationCanvasMsg;
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 use servo_config::{opts, pref};
+use servo_constellation_traits::permissions_policy::FramePolicy;
 use servo_constellation_traits::{
+    FrameFullscreenRequest,
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
     IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
@@ -477,6 +479,9 @@ pub struct Constellation<STF, SWF> {
     /// The set of all the browsing contexts in the browser.
     browsing_contexts: FxHashMap<BrowsingContextId, BrowsingContext>,
 
+    /// Cambio local de Oxido: lo que concede a cada marco la página que lo contiene.
+    frame_policies: FxHashMap<BrowsingContextId, FramePolicy>,
+
     /// Pipeline IDs are namespaced in order to avoid name collisions,
     /// and the namespaces are allocated by the constellation.
     next_pipeline_namespace_id: Cell<PipelineNamespaceId>,
@@ -754,6 +759,7 @@ where
                     pipelines: Default::default(),
                     worker_animation_frame_providers: Default::default(),
                     browsing_contexts: Default::default(),
+                    frame_policies: Default::default(),
                     next_pipeline_namespace_id: Cell::new(FIRST_CONTENT_PIPELINE_NAMESPACE_ID),
                     time_profiler_chan: state.time_profiler_chan,
                     mem_profiler_chan: state.mem_profiler_chan.clone(),
@@ -1064,6 +1070,7 @@ where
             user_content_manager_id,
             target_snapshot_params,
             frame_name: name,
+            frame_policy: self.frame_policies.get(&browsing_context_id).cloned(),
         };
         let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
             Ok(pipeline) => pipeline,
@@ -1281,7 +1288,11 @@ where
                 self.handle_request_from_background_hang_monitor(message);
             },
             #[cfg(feature = "multiprocess")]
-            Request::RemoveProcess(index) => self.process_manager.remove(index),
+            Request::RemoveProcess(index) => {
+                if let Some(event_loop_id) = self.process_manager.remove(index) {
+                    self.handle_process_gone(event_loop_id);
+                }
+            },
             #[cfg(not(feature = "multiprocess"))]
             Request::RemoveProcess(_) => {},
         }
@@ -1441,6 +1452,9 @@ where
                     new_viewport_details,
                     size_type,
                 );
+            },
+            EmbedderToConstellationMessage::PointerLockLost(webview_id, lock) => {
+                self.handle_pointer_lock_lost_msg(webview_id, lock);
             },
             EmbedderToConstellationMessage::Print(webview_id, command) => {
                 self.handle_print_msg(webview_id, command);
@@ -2109,6 +2123,12 @@ where
                     pipeline.title = title;
                 }
             },
+            ScriptToConstellationMessage::SetFramePolicy(browsing_context_id, policy) => {
+                self.handle_set_frame_policy_msg(source_pipeline_id, browsing_context_id, policy)
+            },
+            ScriptToConstellationMessage::FrameFullscreen(request) => {
+                self.handle_frame_fullscreen_msg(source_pipeline_id, request)
+            },
             ScriptToConstellationMessage::IFrameSizes(iframe_sizes) => {
                 self.handle_iframe_size_msg(webview_id, iframe_sizes)
             },
@@ -2730,7 +2750,7 @@ where
 
                     if let Ok(process) = content.spawn_multiprocess() {
                         let crossbeam_receiver = receiver.route_preserving_errors();
-                        self.process_manager.add(crossbeam_receiver, process);
+                        self.process_manager.add(crossbeam_receiver, process, None);
                     } else {
                         return warn!("Failed to spawn process for SW manager.");
                     }
@@ -3204,6 +3224,24 @@ where
             &format!("Send failed ({error})"),
             &None,
         );
+    }
+
+    /// Cambio local de Oxido: el proceso de estas páginas ha terminado. Si alguna seguía en uso, ha
+    /// sido de golpe, sin pasar por el aviso de un `panic!`.
+    #[cfg(feature = "multiprocess")]
+    fn handle_process_gone(&mut self, event_loop_id: ScriptEventLoopId) {
+        let in_use = self.browsing_contexts.values().any(|context| {
+            self.pipelines
+                .get(&context.pipeline_id)
+                .is_some_and(|pipeline| pipeline.event_loop.id() == event_loop_id)
+        });
+        if in_use {
+            self.handle_panic(
+                Some(event_loop_id),
+                "The process of the page is gone".into(),
+                None,
+            );
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -6119,6 +6157,84 @@ where
         );
     }
 
+    /// Cambio local de Oxido: la página que tenía capturado el ratón es la que reconoce el número.
+    fn handle_pointer_lock_lost_msg(&mut self, webview_id: WebViewId, lock: PointerLockId) {
+        for pipeline in self.pipelines.values() {
+            if pipeline.webview_id == webview_id {
+                let _ = pipeline
+                    .event_loop
+                    .send(ScriptThreadMessage::PointerLockLost(pipeline.id, lock));
+            }
+        }
+    }
+
+    /// Cambio local de Oxido: la página que contiene un marco.
+    fn container_of(&self, pipeline_id: PipelineId) -> Option<(BrowsingContextId, PipelineId)> {
+        let browsing_context_id = self.pipelines.get(&pipeline_id)?.browsing_context_id;
+        let browsing_context = self.browsing_contexts.get(&browsing_context_id)?;
+        Some((browsing_context_id, browsing_context.parent_pipeline_id?))
+    }
+
+    /// Cambio local de Oxido: ver permissions_policy.rs de servo-constellation-traits.
+    fn handle_set_frame_policy_msg(
+        &mut self,
+        source: PipelineId,
+        browsing_context_id: BrowsingContextId,
+        policy: FramePolicy,
+    ) {
+        // Una página solo decide sobre sus marcos. Los que aún no están son los recién creados.
+        let is_its_own = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .is_none_or(|context| context.parent_pipeline_id == Some(source));
+        if !is_its_own || !self.pipelines.contains_key(&source) {
+            return warn!("{source}: Setting the policy of {browsing_context_id}, not its frame");
+        }
+        // Cuenta lo que se conceda cuando el documento se cree, y puede que esté ya de camino.
+        let loading = self
+            .webviews
+            .values()
+            .flat_map(|webview| webview.pending_changes.iter())
+            .filter(|change| change.browsing_context_id == browsing_context_id);
+        for change in loading {
+            if let Some(pipeline) = self.pipelines.get(&change.new_pipeline_id) {
+                let _ = pipeline
+                    .event_loop
+                    .send(ScriptThreadMessage::SetFramePolicy(
+                        pipeline.id,
+                        policy.clone(),
+                    ));
+            }
+        }
+        self.frame_policies.insert(browsing_context_id, policy);
+    }
+
+    /// Cambio local de Oxido: ver fullscreen_frames.rs de servo-script.
+    fn handle_frame_fullscreen_msg(&mut self, source: PipelineId, request: FrameFullscreenRequest) {
+        let target = match request {
+            FrameFullscreenRequest::EnterContainer => {
+                self.container_of(source).map(|(frame, container)| {
+                    let change = FrameFullscreenChange::EnterContainer(frame, source);
+                    (container, change)
+                })
+            },
+            FrameFullscreenRequest::ExitContainer => self
+                .container_of(source)
+                .map(|(frame, container)| (container, FrameFullscreenChange::ExitContainer(frame))),
+            FrameFullscreenRequest::ExitContents(contents) => self
+                .container_of(contents)
+                .filter(|(_, container)| *container == source)
+                .map(|_| (contents, FrameFullscreenChange::ExitContents)),
+        };
+        if let Some((target, change)) = target &&
+            let Some(pipeline) = self.pipelines.get(&target)
+        {
+            let _ = pipeline
+                .event_loop
+                .send(ScriptThreadMessage::FrameFullscreen(target, change));
+        }
+    }
+
     /// Cambio local de Oxido: envía un paso de la impresión al documento que se imprime y a sus
     /// marcos. Ver printing.rs de servo-script.
     fn handle_print_msg(&mut self, webview_id: WebViewId, command: PrintCommand) {
@@ -6368,6 +6484,7 @@ where
         browsing_context_id: BrowsingContextId,
     ) -> Option<BrowsingContext> {
         debug!("{}: Closing", browsing_context_id);
+        self.frame_policies.remove(&browsing_context_id);
 
         self.close_browsing_context_children(
             webview_id,

@@ -48,11 +48,23 @@ use strum::IntoStaticStr;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 
+use crate::permissions_policy::FramePolicy;
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
     WindowSizeType,
 };
+
+/// Cambio local de Oxido.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum FrameFullscreenRequest {
+    /// El documento entra, y el marco que lo contiene también debe hacerlo.
+    EnterContainer,
+    /// El documento sale, y el marco que lo contiene también.
+    ExitContainer,
+    /// Un marco sale, y este documento, que está dentro, también.
+    ExitContents(PipelineId),
+}
 
 pub type ScriptToConstellationSender =
     GenericSender<(WebViewId, PipelineId, ScriptToConstellationMessage)>;
@@ -865,6 +877,12 @@ pub enum ScriptToConstellationMessage {
     GetWebGPUChan(GenericSender<Option<WebGPU>>),
     /// Notify the constellation of a pipeline's document's title.
     TitleChanged(PipelineId, String),
+    /// Cambio local de Oxido: lo que la página concede a uno de sus marcos. Se manda antes de
+    /// cargarlo y cada vez que cambia.
+    SetFramePolicy(BrowsingContextId, FramePolicy),
+    /// Cambio local de Oxido: un documento entra o sale de la pantalla completa y afecta a otro
+    /// que está al otro lado de un marco, quizá en otro proceso.
+    FrameFullscreen(FrameFullscreenRequest),
     /// Notify the constellation that the size of some `<iframe>`s has changed.
     IFrameSizes(Vec<IFrameSizeMsg>),
     /// Request results from the memory reporter.

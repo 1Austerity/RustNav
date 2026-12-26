@@ -56,6 +56,7 @@ mod from_embedder {
                 Self::ChangeViewportDetails(..) => target!("ChangeViewportDetails"),
                 // Cambio local de Oxido: la impresión.
                 Self::Print(..) => target!("Print"),
+                Self::PointerLockLost(..) => target!("PointerLockLost"),
                 Self::ThemeChange(..) => target!("ThemeChange"),
                 Self::TickAnimation(..) => target!("TickAnimation"),
                 Self::WebDriverCommand(..) => target!("WebDriverCommand"),
@@ -199,6 +200,8 @@ mod from_script {
                 #[cfg(feature = "webgpu")]
                 Self::GetWebGPUChan(..) => target!("GetWebGPUChan"),
                 Self::TitleChanged(..) => target!("TitleChanged"),
+                Self::SetFramePolicy(..) => target!("SetFramePolicy"),
+                Self::FrameFullscreen(..) => target!("FrameFullscreen"),
                 Self::IFrameSizes(..) => target!("IFrameSizes"),
                 Self::ReportMemory(..) => target!("ReportMemory"),
                 Self::FinishJavaScriptEvaluation(..) => target!("FinishJavaScriptEvaluation"),

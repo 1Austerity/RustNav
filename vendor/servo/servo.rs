@@ -26,7 +26,7 @@ use fonts::{SystemFontService, SystemFontServiceProxy};
 ))]
 use gaol::sandbox::{ChildSandbox, ChildSandboxMethods};
 #[cfg(feature = "multiprocess")]
-use ipc_channel::ipc::{self, IpcSender};
+use ipc_channel::ipc;
 use layout::LayoutFactoryImpl;
 #[cfg(feature = "multiprocess")]
 use layout_api::ScriptThreadFactory;
@@ -661,6 +661,19 @@ impl ServoInner {
             EmbedderMsg::SetCursor(webview_id, cursor) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_cursor(cursor);
+                }
+            },
+            EmbedderMsg::RequestPointerLock(webview_id, user_gesture, response) => {
+                let lock = self.get_webview_handle(webview_id).and_then(|webview| {
+                    webview
+                        .delegate()
+                        .request_pointer_lock(webview, user_gesture)
+                });
+                let _ = response.send(lock);
+            },
+            EmbedderMsg::ReleasePointerLock(webview_id, lock) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().notify_pointer_lock_released(webview, lock);
                 }
             },
             EmbedderMsg::SetFavicon(webview_id, image) => {
@@ -1453,13 +1466,23 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
 /// Content process entry point.
 #[cfg(feature = "multiprocess")]
 pub fn run_content_process(token: String) {
-    let (unprivileged_content_sender, unprivileged_content_receiver) =
-        ipc::channel::<UnprivilegedContent>().unwrap();
-    let connection_bootstrap: IpcSender<IpcSender<UnprivilegedContent>> =
-        IpcSender::connect(token).unwrap();
-    connection_bootstrap
-        .send(unprivileged_content_sender)
-        .unwrap();
+    // Cambio local de Oxido: en Windows el canal viene con el proceso (ver sandboxing.rs).
+    #[cfg(target_os = "windows")]
+    let unprivileged_content_receiver = {
+        let _ = token;
+        ipc::join_parent::<UnprivilegedContent>().unwrap()
+    };
+    #[cfg(not(target_os = "windows"))]
+    let unprivileged_content_receiver = {
+        let (unprivileged_content_sender, unprivileged_content_receiver) =
+            ipc::channel::<UnprivilegedContent>().unwrap();
+        let connection_bootstrap: ipc::IpcSender<ipc::IpcSender<UnprivilegedContent>> =
+            ipc::IpcSender::connect(token).unwrap();
+        connection_bootstrap
+            .send(unprivileged_content_sender)
+            .unwrap();
+        unprivileged_content_receiver
+    };
 
     let unprivileged_content = unprivileged_content_receiver.recv().unwrap();
     opts::initialize_options(unprivileged_content.opts());
@@ -1537,18 +1560,24 @@ fn create_sandbox() {
         .expect("Failed to activate sandbox!");
 }
 
-#[cfg(any(
-    target_os = "windows",
-    target_os = "ios",
-    target_os = "android",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
-    target_env = "ohos",
+// Cambio local de Oxido: en Windows el proceso ya nace encerrado (ver sandboxing.rs).
+#[cfg(target_os = "windows")]
+fn create_sandbox() {}
+
+#[cfg(all(
+    not(target_os = "windows"),
+    any(
+        target_os = "ios",
+        target_os = "android",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_env = "ohos",
+    )
 ))]
 fn create_sandbox() {
-    panic!("Sandboxing is not supported on Windows, iOS, ARM, RISC-V targets and android.");
+    panic!("Sandboxing is not supported on iOS, ARM, RISC-V targets and android.");
 }
 
 struct DefaultEventLoopWaker;

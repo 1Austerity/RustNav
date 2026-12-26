@@ -21,7 +21,7 @@ use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
     JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
-    PrintCommand, ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
+    PointerLockId, PrintCommand, ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
 };
 use euclid::{Scale, Size2D};
 use fonts_traits::{SystemFontServiceProxySender, WebFontLoadEvent};
@@ -48,6 +48,7 @@ use servo_bluetooth_traits::BluetoothRequest;
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::prefs::PrefValue;
+use servo_constellation_traits::permissions_policy::FramePolicy;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
     ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
@@ -101,6 +102,20 @@ pub struct NewPipelineInfo {
     pub target_snapshot_params: TargetSnapshotParams,
     /// Name of this iframe, if any
     pub frame_name: Option<String>,
+    /// Cambio local de Oxido: lo que concede a este marco la página que lo contiene.
+    pub frame_policy: Option<FramePolicy>,
+}
+
+/// Cambio local de Oxido: lo que un documento tiene que hacer porque otro, al otro lado de un
+/// marco, ha entrado o salido de la pantalla completa.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum FrameFullscreenChange {
+    /// Lo que hay dentro de este marco suyo ha entrado, y es este documento.
+    EnterContainer(BrowsingContextId, PipelineId),
+    /// Lo que hay dentro de este marco suyo ha salido.
+    ExitContainer(BrowsingContextId),
+    /// Ha salido el marco que lo contiene.
+    ExitContents,
 }
 
 /// When a pipeline is closed, should its browsing context be discarded too?
@@ -184,6 +199,12 @@ pub enum ScriptThreadMessage {
     /// Cambio local de Oxido: un paso de la impresión de una página. Dice si es este el documento
     /// que llena las hojas o uno de sus marcos.
     Print(PipelineId, PrintCommand, bool),
+    /// Cambio local de Oxido: lo que se concede a este marco ha cambiado mientras cargaba.
+    SetFramePolicy(PipelineId, FramePolicy),
+    /// Cambio local de Oxido: pantalla completa a través de los marcos.
+    FrameFullscreen(PipelineId, FrameFullscreenChange),
+    /// Cambio local de Oxido: la ventana ha soltado el ratón que tenía una de las páginas.
+    PointerLockLost(PipelineId, PointerLockId),
     /// Window switched from fullscreen mode.
     ExitFullScreen(PipelineId),
     /// Notifies the script that the document associated with this pipeline should 'unload'.

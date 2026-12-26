@@ -98,6 +98,8 @@ pub struct Ajustes {
     pub bloquear_emergentes: bool,
     /// Sin compilador JIT ni WebAssembly ni WebGL 2: menos superficie de ataque.
     pub seguridad_reforzada: bool,
+    /// Un proceso para cada sitio, encerrado y sin acceso a los archivos del usuario.
+    pub aislar_sitios: bool,
     pub borrar_cookies_al_salir: bool,
     pub suspender_pestanas: bool,
     /// Minutos sin mirar una pestaña antes de liberar su memoria.
@@ -131,6 +133,7 @@ impl Default for Ajustes {
             solo_https: true,
             bloquear_emergentes: true,
             seguridad_reforzada: false,
+            aislar_sitios: false,
             borrar_cookies_al_salir: false,
             suspender_pestanas: true,
             minutos_para_suspender: 5,

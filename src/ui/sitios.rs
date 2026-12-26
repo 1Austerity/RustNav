@@ -7,10 +7,38 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 
 use crate::almacen::Almacen;
 
+/// Icono de una web, ya en la tarjeta gráfica.
+#[derive(Clone)]
+pub struct IconoSitio {
+    pub textura: TextureHandle,
+    /// Casi negro: sobre un fondo oscuro no se vería sin algo claro detrás.
+    pub oscuro: bool,
+}
+
+impl IconoSitio {
+    pub fn nuevo(ctx: &egui::Context, nombre: String, imagen: ColorImage) -> Self {
+        Self {
+            oscuro: es_oscuro(&imagen),
+            textura: ctx.load_texture(nombre, imagen, TextureOptions::LINEAR),
+        }
+    }
+}
+
+/// Mira solo lo que se ve: lo transparente no cuenta.
+fn es_oscuro(imagen: &ColorImage) -> bool {
+    let (mut luz, mut peso) = (0.0, 0.0);
+    for pixel in &imagen.pixels {
+        // Los colores ya vienen multiplicados por la opacidad.
+        luz += 0.3 * pixel.r() as f32 + 0.59 * pixel.g() as f32 + 0.11 * pixel.b() as f32;
+        peso += pixel.a() as f32;
+    }
+    peso > 0.0 && luz / peso < 0.28
+}
+
 #[derive(Default)]
 pub struct Iconos {
     /// `None`: ya se buscó en disco y no hay.
-    cargados: HashMap<String, Option<TextureHandle>>,
+    cargados: HashMap<String, Option<IconoSitio>>,
 }
 
 fn ruta(almacen: &Almacen, sitio: &str) -> PathBuf {
@@ -27,19 +55,19 @@ impl Iconos {
         ctx: &egui::Context,
         almacen: &Almacen,
         url: &str,
-    ) -> Option<TextureHandle> {
+    ) -> Option<IconoSitio> {
         let sitio = crate::direccion::sitio(url)?;
         if let Some(conocido) = self.cargados.get(&sitio) {
             return conocido.clone();
         }
-        let textura = image::open(ruta(almacen, &sitio)).ok().map(|imagen| {
+        let icono = image::open(ruta(almacen, &sitio)).ok().map(|imagen| {
             let imagen = imagen.to_rgba8();
             let medida = [imagen.width() as usize, imagen.height() as usize];
             let imagen = ColorImage::from_rgba_unmultiplied(medida, imagen.as_raw());
-            ctx.load_texture(format!("sitio-{sitio}"), imagen, TextureOptions::LINEAR)
+            IconoSitio::nuevo(ctx, format!("sitio-{sitio}"), imagen)
         });
-        self.cargados.insert(sitio, textura.clone());
-        textura
+        self.cargados.insert(sitio, icono.clone());
+        icono
     }
 
     pub fn guardar(
@@ -49,12 +77,8 @@ impl Iconos {
         sitio: &str,
         imagen: &ColorImage,
     ) {
-        let textura = ctx.load_texture(
-            format!("sitio-{sitio}"),
-            imagen.clone(),
-            TextureOptions::LINEAR,
-        );
-        self.cargados.insert(sitio.to_owned(), Some(textura));
+        let icono = IconoSitio::nuevo(ctx, format!("sitio-{sitio}"), imagen.clone());
+        self.cargados.insert(sitio.to_owned(), Some(icono));
         if almacen.privado {
             return;
         }
@@ -79,5 +103,25 @@ impl Iconos {
 
     pub fn vaciar(&mut self) {
         self.cargados.clear();
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use egui::Color32;
+
+    #[test]
+    fn reconoce_los_iconos_que_no_se_verian() {
+        let icono = |color: Color32| {
+            // La mitad, transparente, como en casi todos los logotipos.
+            let mut imagen = ColorImage::filled([4, 4], Color32::TRANSPARENT);
+            imagen.pixels[..8].fill(color);
+            es_oscuro(&imagen)
+        };
+        assert!(icono(Color32::from_rgb(31, 35, 40)));
+        assert!(!icono(Color32::from_rgb(255, 69, 0)));
+        assert!(!icono(Color32::WHITE));
+        assert!(!icono(Color32::TRANSPARENT));
     }
 }

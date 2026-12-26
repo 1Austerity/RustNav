@@ -72,7 +72,7 @@ pub struct Pestana {
     pub contenido: Contenido,
     pub url: String,
     pub titulo: String,
-    pub icono: Option<egui::TextureHandle>,
+    pub icono: Option<crate::ui::sitios::IconoSitio>,
     pub cargando: bool,
     pub zoom: f32,
     pub bloqueados: u32,

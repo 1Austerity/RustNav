@@ -469,6 +469,35 @@ impl GenericLayoutDataTrait for DOMLayoutData {
             (range_in_text_run.end + start_in_ifc).to_utf8_code_units_in(AssumeUnder4GB, string);
         Some(string[start.0 as usize..end.0 as usize].to_owned())
     }
+
+    /// Cambio local de Oxido: lo que se ve de un texto, letra a letra, y de qué parte del nodo sale
+    /// cada una. Lo usa el cursor, que no se para en los espacios que no se pintan.
+    fn rendered_characters(&self) -> Option<Vec<(char, Utf32CodeUnits, Utf32CodeUnits)>> {
+        let inner = self.0.borrow();
+        let self_box = inner.self_box.borrow();
+        let Some(LayoutBox::Text(text_run)) = self_box.as_ref() else {
+            return None;
+        };
+        let text_run = text_run.borrow();
+        let run_data = &text_run.run_data;
+        let range = &text_run.text_range;
+        let string = run_data
+            .text_content
+            .get()?
+            .get(range.start.0 as usize..range.end.0 as usize)?;
+        let mut start = run_data.map_transformed_offset_to_dom_offset(Utf32CodeUnits(0));
+        Some(
+            string
+                .chars()
+                .zip(1..)
+                .map(|(character, next)| {
+                    let end = run_data.map_transformed_offset_to_dom_offset(Utf32CodeUnits(next));
+                    let start = std::mem::replace(&mut start, end);
+                    (character, start, end)
+                })
+                .collect(),
+        )
+    }
 }
 
 pub struct BoxSlot<'dom> {

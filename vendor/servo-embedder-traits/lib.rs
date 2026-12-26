@@ -544,6 +544,11 @@ pub enum EmbedderMsg {
     SetClipboardText(WebViewId, String),
     /// Changes the cursor.
     SetCursor(WebViewId, Cursor),
+    /// Cambio local de Oxido: la página quiere capturar el ratón. Dice si el usuario acaba de
+    /// pulsar algo en ella.
+    RequestPointerLock(WebViewId, bool, GenericCallback<Option<PointerLockId>>),
+    /// Cambio local de Oxido: la página ya no necesita el ratón.
+    ReleasePointerLock(WebViewId, PointerLockId),
     /// Inform the embedder that a new favicon was set for the current top-level frame. In the case
     /// that there is no favicon, `None` is sent.
     SetFavicon(WebViewId, Option<Image>),

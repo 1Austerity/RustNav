@@ -143,14 +143,37 @@ pub fn content_process_sandbox_profile() {
     process::exit(1);
 }
 
-#[cfg(any(
-    target_os = "windows",
-    target_os = "android",
-    target_env = "ohos",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64"
+/// Cambio local de Oxido: en Windows, el proceso de una página recibe su canal al nacer. No lo busca por
+/// su nombre, así que puede empezar ya sin permisos (ver broker.rs de ipc-channel).
+#[cfg(target_os = "windows")]
+pub fn spawn_multiprocess(
+    content: UnprivilegedContent,
+) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
+    let path_to_self = env::current_exe().map_err(ipc_channel::IpcError::Io)?;
+    let mut child_process = process::Command::new(path_to_self);
+    setup_common(&mut child_process, "parent".into());
+    // Un proceso encerrado solo recibe las variables que se le dan. Esta es de `tests/fallos.rs`.
+    if let Some(value) = env::var_os("RUSTNAV_PANICO") {
+        child_process.env("RUSTNAV_PANICO", value);
+    }
+
+    let (child, sender) = ipc_channel::ipc::spawn_child(&child_process, content.opts().sandbox)
+        .map_err(ipc_channel::IpcError::Io)?;
+    sender.send(content)?;
+
+    Ok(crate::process_manager::Process::Unsandboxed(child))
+}
+
+#[cfg(all(
+    not(target_os = "windows"),
+    any(
+        target_os = "android",
+        target_env = "ohos",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )
 ))]
 pub fn spawn_multiprocess(
     content: UnprivilegedContent,

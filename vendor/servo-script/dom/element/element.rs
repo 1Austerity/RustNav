@@ -18,7 +18,7 @@ use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
-use embedder_traits::EmbedderMsg;
+use embedder_traits::{EmbedderMsg, PointerLockId};
 use euclid::{Point2D, Rect, Size2D};
 use hashlink::LruCache;
 use html5ever::serialize::TraversalScope;
@@ -209,6 +209,7 @@ use crate::dom::window::Window;
 use crate::dom::window::scroll_snap::scroll_margin;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::{Promise, RootedPromise};
+use crate::routed_promise::{RoutedPromiseListener, callback_promise};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::ServoDangerousStyleElement;
 use crate::realms::enter_auto_realm;
@@ -3665,6 +3666,29 @@ impl Element {
     }
 }
 
+/// Cambio local de Oxido: la ventana contesta si la página puede capturar el ratón.
+impl RoutedPromiseListener<crate::DomTypeHolder, Option<PointerLockId>> for Element {
+    fn handle_response(
+        &self,
+        cx: &mut JSContext,
+        lock: Option<PointerLockId>,
+        promise: &RootedPromise,
+    ) {
+        if self
+            .owner_document()
+            .event_handler()
+            .finish_pointer_lock_request(self, lock)
+        {
+            promise.resolve_native(cx, &());
+        } else {
+            promise.reject_error(
+                cx,
+                Error::NotAllowed(Some("The pointer cannot be locked now".into())),
+            );
+        }
+    }
+}
+
 impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-namespaceuri>
     fn GetNamespaceURI(&self) -> Option<DOMString> {
@@ -4914,14 +4938,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     ) -> RootedPromise {
         let promise = Promise::new_in_realm(cx);
         let document = self.owner_document();
-        if document.is_fully_active() && document.event_handler().request_pointer_lock(self) {
-            promise.resolve_native(cx, &());
-        } else {
-            promise.reject_error(
-                cx,
-                Error::NotAllowed(Some("The pointer cannot be locked now".into())),
-            );
+        if !document.is_fully_active() || !document.event_handler().can_request_pointer_lock(self) {
+            self.handle_response(cx, None, &promise);
+            return promise;
         }
+        let callback = callback_promise(
+            &promise,
+            self,
+            self.owner_global()
+                .task_manager()
+                .user_interaction_task_source(),
+        );
+        document.send_to_embedder(EmbedderMsg::RequestPointerLock(
+            document.webview_id(),
+            document.window().has_transient_activation(),
+            callback,
+        ));
         promise
     }
 

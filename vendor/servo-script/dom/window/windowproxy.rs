@@ -392,6 +392,7 @@ impl WindowProxy {
                 iframe_element_referrer_policy: ReferrerPolicy::EmptyString,
             },
             frame_name: None,
+            frame_policy: None,
         };
 
         with_script_thread(|script_thread| {

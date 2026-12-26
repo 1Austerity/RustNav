@@ -107,6 +107,10 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
     /// Get the text rendered by this node, if it is a `CharacterData` node and produces
     /// a `TextRun` in the box tree.
     fn rendered_text(&self, range: RangeAny<Utf32CodeUnits>) -> Option<String>;
+
+    /// Cambio local de Oxido: los caracteres que pinta este nodo de texto, cada uno con la parte del
+    /// texto del documento de la que sale.
+    fn rendered_characters(&self) -> Option<Vec<(char, Utf32CodeUnits, Utf32CodeUnits)>>;
 }
 
 pub trait LayoutDataTrait: GenericLayoutDataTrait + Default {}

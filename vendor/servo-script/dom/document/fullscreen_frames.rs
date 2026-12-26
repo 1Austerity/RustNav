@@ -5,22 +5,25 @@
 //! Cambio local de Oxido: pantalla completa en marcos de otro sitio.
 //!
 //! Un documento no puede tocar el elemento `<iframe>` que lo contiene si es de otro sitio,
-//! porque vive en otro hilo. Los portales de juegos van siempre así. Aquí se guarda lo que
-//! la página concede a cada marco y cómo avisar al hilo de cada lado. También dónde está cada
-//! marco, para colocar en la ventana el vídeo protegido que haya dentro.
+//! porque vive en otro hilo o en otro proceso. Los portales de juegos van siempre así. Los dos
+//! lados se avisan a través de Constellation.
+//!
+//! Aquí se guarda también dónde está cada marco, para colocar en la ventana el vídeo protegido
+//! que haya dentro. Eso solo sirve si todas las páginas están en el mismo proceso, igual que el
+//! resto del vídeo protegido.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use script_traits::FrameFullscreenChange;
 use servo_base::id::{BrowsingContextId, PipelineId};
-use servo_url::ImmutableOrigin;
+use servo_constellation_traits::{FrameFullscreenRequest, ScriptToConstellationMessage};
 use style::Atom;
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::document::{Document, LocalDescendantNavigablesIterator};
-use crate::dom::document::permissions_policy::{ContainerPolicy, PermissionsPolicy};
 use crate::dom::element::element::Element;
 use crate::dom::html::embedded_content::htmliframeelement::HTMLIFrameElement;
 use crate::dom::node::{Node, NodeTraits};
@@ -30,73 +33,38 @@ use crate::tasks::task_source::SendableTaskSource;
 use js::context::JSContext;
 
 struct Frame {
-    container_policy: ContainerPolicy,
-    parent_policy: Arc<PermissionsPolicy>,
     parent: PipelineId,
-    parent_origin: ImmutableOrigin,
     /// `None` si el marco está directamente en la página principal.
     parent_context: Option<BrowsingContextId>,
     parent_tasks: SendableTaskSource,
-    /// El documento de otro sitio que está a pantalla completa dentro del marco.
-    fullscreen_child: Option<(PipelineId, SendableTaskSource)>,
     /// Esquina del contenido en la ventana de la página contenedora, en píxeles de la pantalla.
     corner: Option<(f32, f32)>,
 }
 
 static FRAMES: LazyLock<Mutex<FxHashMap<BrowsingContextId, Frame>>> = LazyLock::new(Default::default);
 
-fn tasks_of(document: &Document) -> SendableTaskSource {
-    document
-        .owner_global()
-        .task_manager()
-        .dom_manipulation_task_source()
-        .to_sendable()
-}
-
-/// Apunta, o pone al día, lo que la página concede a uno de sus marcos.
+/// Apunta de quién es un marco nuevo.
 pub(crate) fn register(iframe: &HTMLIFrameElement) {
     let Some(context) = iframe.browsing_context_id() else {
         return;
     };
     let document = iframe.owner_document();
     let window = document.window();
-    let element = iframe.upcast::<Element>();
-    let attribute = |name: &str| {
-        let name = html5ever::LocalName::from(name);
-        element
-            .has_attribute(&name)
-            .then(|| element.get_string_attribute(&name).to_string())
-    };
-    let parent_origin = document.origin().immutable().clone();
-    let src_origin = attribute("src")
-        .filter(|_| attribute("srcdoc").is_none())
-        .and_then(|src| document.encoding_parse_a_url(&src).ok())
-        .filter(|url| url.scheme() != "about")
-        .map_or_else(|| parent_origin.clone(), |url| url.origin());
-    let container_policy = ContainerPolicy::new(
-        attribute("allow").as_deref(),
-        attribute("allowfullscreen").is_some(),
-        &parent_origin,
-        &src_origin,
-    );
     let mut frames = FRAMES.lock();
     // Las páginas que se cierran no quitan sus marcos uno a uno.
     frames.retain(|_, frame| !frame.parent_tasks.canceller.cancelled());
-    let (fullscreen_child, corner) = frames
-        .remove(&context)
-        .map_or((None, None), |frame| (frame.fullscreen_child, frame.corner));
     frames.insert(
         context,
         Frame {
-            container_policy,
-            parent_policy: document.permissions_policy(),
             parent: document.pipeline_id(),
-            parent_origin,
             parent_context: (!window.is_top_level())
                 .then(|| window.window_proxy().browsing_context_id()),
-            parent_tasks: tasks_of(&document),
-            fullscreen_child,
-            corner,
+            parent_tasks: document
+                .owner_global()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .to_sendable(),
+            corner: None,
         },
     );
 }
@@ -154,32 +122,50 @@ pub(crate) fn unregister(context: BrowsingContextId) {
     FRAMES.lock().remove(&context);
 }
 
-/// Lo que puede usar un documento nuevo que se va a mostrar en el marco `context`.
-pub(crate) fn policy_for(context: BrowsingContextId, origin: &ImmutableOrigin) -> PermissionsPolicy {
-    FRAMES
-        .lock()
-        .get(&context)
-        .map_or_else(PermissionsPolicy::nothing, |frame| {
-            PermissionsPolicy::for_frame(
-                &frame.parent_policy,
-                &frame.parent_origin,
-                &frame.container_policy,
-                origin,
-            )
-        })
+/// Si la página que contiene a `document` es de otro sitio.
+fn has_cross_origin_container(document: &Document) -> bool {
+    let window = document.window();
+    !window.is_top_level() && window.window_proxy().frame_element().is_none()
 }
 
-/// El marco que contiene a `document`, si es de una página de otro sitio.
-fn cross_origin_container(document: &Document) -> Option<BrowsingContextId> {
-    let window = document.window();
-    if window.is_top_level() {
-        return None;
+fn request(document: &Document, request: FrameFullscreenRequest) {
+    document
+        .window()
+        .send_to_constellation(ScriptToConstellationMessage::FrameFullscreen(request));
+}
+
+/// Un documento del otro lado de un marco ha entrado o salido de la pantalla completa.
+pub(crate) fn handle_change(
+    cx: &mut JSContext,
+    document: &Document,
+    change: FrameFullscreenChange,
+) {
+    match change {
+        FrameFullscreenChange::EnterContainer(context, contents) => {
+            if let Some(iframe) = document
+                .iframes()
+                .element(context)
+                .filter(|_| document.overlay_handler().is_allowed_to_use_fullscreen())
+            {
+                iframe.replace_fullscreen_contents(Some(contents));
+                enter_with_containers(cx, DomRoot::upcast(iframe), false);
+            }
+        },
+        FrameFullscreenChange::ExitContainer(context) => {
+            let Some(iframe) = document.iframes().element(context) else {
+                return;
+            };
+            // Ya está saliendo por su cuenta; no hace falta que se lo devuelvan.
+            iframe.replace_fullscreen_contents(None);
+            if !iframe.iframe_fullscreen_flag() &&
+                document.overlay_handler().fullscreen_element() == Some(DomRoot::upcast(iframe))
+            {
+                let mut realm = enter_auto_realm(cx, document);
+                document.overlay_handler().exit_fullscreen(&mut realm);
+            }
+        },
+        FrameFullscreenChange::ExitContents => unfullscreen_with_descendants(cx, document),
     }
-    let window_proxy = window.window_proxy();
-    window_proxy
-        .frame_element()
-        .is_none()
-        .then(|| window_proxy.browsing_context_id())
 }
 
 /// Pasos 11 a 13 de <https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen>, que
@@ -224,91 +210,44 @@ pub(crate) fn enter_with_containers(
             );
     }
 
-    let Some(document) = outermost else {
-        return;
-    };
-    let Some(context) = cross_origin_container(&document) else {
-        return;
-    };
-    let child = (document.pipeline_id(), tasks_of(&document));
-    if let Some(frame) = FRAMES.lock().get_mut(&context) {
-        frame.fullscreen_child = Some(child);
-        let parent = frame.parent;
-        frame
-            .parent_tasks
-            .queue(task!(fullscreen_the_container: move |cx| {
-                let Some(iframe) = ScriptThread::find_document(parent)
-                    .filter(|document| document.overlay_handler().is_allowed_to_use_fullscreen())
-                    .and_then(|document| document.iframes().element(context))
-                else {
-                    return;
-                };
-                enter_with_containers(cx, DomRoot::upcast(iframe), false);
-            }));
+    if let Some(document) = outermost &&
+        has_cross_origin_container(&document)
+    {
+        request(&document, FrameFullscreenRequest::EnterContainer);
     }
 }
 
 /// `document` deja la pantalla completa: si lo contiene una página de otro sitio, también ella.
 pub(crate) fn exit_container(document: &Document) {
-    let Some(context) = cross_origin_container(document) else {
-        return;
-    };
-    if let Some(frame) = FRAMES.lock().get_mut(&context) {
-        // Ya está saliendo por su cuenta; no hace falta que se lo devuelvan.
-        frame.fullscreen_child = None;
-        let parent = frame.parent;
-        frame
-            .parent_tasks
-            .queue(task!(unfullscreen_the_container: move |cx| {
-                let Some(document) = ScriptThread::find_document(parent) else {
-                    return;
-                };
-                let is_shown = document
-                    .iframes()
-                    .element(context)
-                    .filter(|iframe| !iframe.iframe_fullscreen_flag())
-                    .is_some_and(|iframe| {
-                        document.overlay_handler().fullscreen_element() ==
-                            Some(DomRoot::upcast(iframe))
-                    });
-                if is_shown {
-                    let mut realm = enter_auto_realm(cx, &*document);
-                    document.overlay_handler().exit_fullscreen(&mut realm);
-                }
-            }));
+    if has_cross_origin_container(document) {
+        request(document, FrameFullscreenRequest::ExitContainer);
     }
 }
 
 /// Un marco deja la pantalla completa: también lo que haya dentro, si es de otro sitio.
 pub(crate) fn exit_contents(iframe: &HTMLIFrameElement) {
-    let Some(context) = iframe.browsing_context_id() else {
-        return;
-    };
-    let child = FRAMES
-        .lock()
-        .get_mut(&context)
-        .and_then(|frame| frame.fullscreen_child.take());
-    let Some((pipeline_id, tasks)) = child else {
-        return;
-    };
-    tasks.queue(task!(unfullscreen_the_contents: move |cx| {
-        let Some(document) = ScriptThread::find_document(pipeline_id) else {
-            return;
+    if let Some(contents) = iframe.replace_fullscreen_contents(None) {
+        request(
+            &iframe.owner_document(),
+            FrameFullscreenRequest::ExitContents(contents),
+        );
+    }
+}
+
+fn unfullscreen_with_descendants(cx: &mut JSContext, document: &Document) {
+    let mut documents = vec![DomRoot::from_ref(document)];
+    documents.extend(LocalDescendantNavigablesIterator::new(document));
+    for document in documents {
+        let Some(element) = document.overlay_handler().fullscreen_element() else {
+            continue;
         };
-        let mut documents = vec![document.clone()];
-        documents.extend(LocalDescendantNavigablesIterator::new(&document));
-        for document in documents {
-            let Some(element) = document.overlay_handler().fullscreen_element() else {
-                continue;
-            };
-            document
-                .overlay_handler()
-                .append_to_list_of_pending_fullscreen_events(
-                    cx.no_gc(),
-                    Atom::from("fullscreenchange"),
-                    &element,
-                );
-            document.overlay_handler().unfullscreen_a_document(cx.no_gc());
-        }
-    }));
+        document
+            .overlay_handler()
+            .append_to_list_of_pending_fullscreen_events(
+                cx.no_gc(),
+                Atom::from("fullscreenchange"),
+                &element,
+            );
+        document.overlay_handler().unfullscreen_a_document(cx.no_gc());
+    }
 }

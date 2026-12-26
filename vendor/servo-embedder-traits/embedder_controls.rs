@@ -107,6 +107,10 @@ pub enum ContextMenuAction {
     CopyImageLink,
     OpenImageInNewView,
 
+    // Cambio local de Oxido.
+    Undo,
+    Redo,
+
     Cut,
     Copy,
     Paste,

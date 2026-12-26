@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: python3 pruebas/avisos.py
@@ -30,10 +30,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: cargo test --release --locked -p cifrado -p puntero
+      - run: cargo test --release --locked -p cifrado
+      # Cómo se reparten los accesos entre el navegador y las páginas.
+      - run: cargo test --release --locked -p ipc-channel --lib
       - run: cargo check --release --locked -p medios --tests
 
   inventario:
@@ -41,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # Falla si un archivo cambiado no dice por qué, o si falta rehacer vendor/PARCHES.md.
@@ -50,7 +52,9 @@ jobs:
   navegador:
     name: Navegador entero
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-    runs-on: windows-latest
+    # Con Visual Studio 2022, como en el equipo. «windows-latest» cambia de versión sin avisar, y la de
+    # 2026 pide un Clang más nuevo que el que trae la propia máquina: mozangle no compilaba.
+    runs-on: windows-2022
     timeout-minutes: 350
     concurrency:
       group: navegador
@@ -61,21 +65,29 @@ jobs:
       RUSTFLAGS: -C control-flow-guard=yes
       CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             C:/c
-          key: navegador-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: navegador-${{ hashFiles('Cargo.lock') }}-
+          key: navegador-2022-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: navegador-2022-${{ hashFiles('Cargo.lock') }}-
       # Los descodificadores de vídeo, que Windows Server no trae puestos.
       - run: Install-WindowsFeature Server-Media-Foundation
       - run: echo "PYTHON3=$((Get-Command python).Source)" >> $env:GITHUB_ENV
       - run: cargo test --release --locked --features pruebas --no-run
+      # Se guarda aquí, y no al final, para que un fallo en las pruebas no obligue a compilarlo todo otra vez.
+      - uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            C:/c
+          key: navegador-2022-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       - run: cargo test --release --locked --features pruebas --no-fail-fast
       # Las librerías del motor con pruebas de los cambios locales.
-      - run: cargo test --release --locked -p servo-canvas -p servo-net -p servo-storage -p servo-media-audio --lib --no-fail-fast
+      - run: cargo test --release --locked -p servo-canvas -p servo-net -p servo-storage -p servo-media-audio -p servo-constellation-traits --lib --no-fail-fast

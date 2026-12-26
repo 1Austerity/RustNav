@@ -13,6 +13,7 @@ mod hueco;
 mod impresora;
 mod logo;
 mod pestana;
+mod raton;
 mod ritmo;
 mod seguridad;
 mod teclado;
@@ -118,9 +119,13 @@ impl App {
         // De fábrica, el motor termina el proceso entero en cuanto falla una página: está pensado
         // para sus propias pruebas. Aquí solo se pierde esa página (ver `Aviso::Fallo`).
         opciones.hard_fail = false;
-        #[cfg(feature = "procesos")]
-        {
-            opciones.multiprocess = std::env::var_os("RUSTNAV_PROCESOS").is_some();
+        opciones.multiprocess = almacen.ajustes.aislar_sitios;
+        opciones.sandbox = almacen.ajustes.aislar_sitios;
+        // Con `libre`, sin encerrarlos: sirve para saber qué falla por eso.
+        #[cfg(feature = "pruebas")]
+        if let Some(procesos) = std::env::var_os("RUSTNAV_PROCESOS") {
+            opciones.multiprocess = true;
+            opciones.sandbox = procesos != "libre";
         }
         if self.privado {
             opciones.temporary_storage = true;
@@ -448,11 +453,9 @@ impl ApplicationHandler<Evento> for App {
 
     fn device_event(&mut self, bucle: &ActiveEventLoop, _: DeviceId, evento: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = evento
-            && puntero::activa()
+            && let Some(ventana) = self.ventanas.iter_mut().find(|v| v.captura())
         {
-            for ventana in &mut self.ventanas {
-                ventana.mover_capturado(delta);
-            }
+            ventana.mover_capturado(delta);
             self.procesar_motor(bucle);
         }
     }
@@ -543,9 +546,8 @@ fn preferencias_de_estilos() {
     stylo_static_prefs::set_pref!("layout.css.word-break.break-word.enabled", true);
 }
 
-/// Prototipo del estudio de aislamiento: el proceso de una página, que recibe por `vale` el canal con
-/// el navegador (ver CLAUDE.md, apartado 14).
-#[cfg(feature = "procesos")]
+/// Con los sitios aislados, el navegador se abre a sí mismo así para cada uno. Este proceso no lee los
+/// ajustes ni tiene ventana: todo lo que necesita le llega por su canal.
 fn proceso_de_pagina() -> bool {
     let mut argumentos = std::env::args().skip_while(|a| a != "--content-process");
     let Some(vale) = argumentos.nth(1) else {
@@ -553,20 +555,12 @@ fn proceso_de_pagina() -> bool {
     };
     preferencias_de_estilos();
     video::preparar();
-    // Un momento después, porque sin permisos no puede ni conectarse.
-    if let Some(nivel) = std::env::var_os("RUSTNAV_NIVEL") {
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            seguridad::bajar_integridad(nivel == "minimo");
-        });
-    }
     servo::run_content_process(vale);
     true
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
     seguridad::endurecer_proceso();
-    #[cfg(feature = "procesos")]
     if proceso_de_pagina() {
         return Ok(());
     }

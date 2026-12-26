@@ -10,7 +10,8 @@
 use std::cell::Ref;
 
 use atomic_refcell::{AtomicRef, AtomicRefMut};
-use embedder_traits::EditingAction;
+use app_units::Au;
+use embedder_traits::{EditingAction, EditingDirection, EditingMotion, ModifySelection};
 use js::context::JSContext;
 use layout_api::QueryMsg;
 use script_bindings::domstring::TracedDOMString;
@@ -21,7 +22,9 @@ use servo_base::text::Utf16CodeUnits;
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::caret_text::{CaretMotion, CaretText};
 use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::event::{EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
@@ -51,18 +54,88 @@ pub(crate) trait TextControlElement {
     fn is_read_only_or_disabled(&self) -> bool;
     fn handle_text_content_changed(&self, cx: &mut JSContext);
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction);
+    /// Cambio local de Oxido: el usuario ha cambiado el texto sin escribir, al cortar o al pegar.
+    fn note_change_by_user(&self);
+    /// Cambio local de Oxido: el nodo con el texto que se ve, si puede ocupar varias líneas.
+    fn multiline_value_node(&self) -> Option<DomRoot<Node>> {
+        None
+    }
+
+    /// Cambio local de Oxido: sube, baja o va a un extremo de la línea que se ve. El motor original
+    /// solo cuenta los saltos escritos, así que en un párrafo largo se los salta todos de golpe.
+    fn move_by_visible_line(
+        &self,
+        cx: &mut JSContext,
+        direction: EditingDirection,
+        motion: EditingMotion,
+        modify: ModifySelection,
+    ) -> bool {
+        let motion = match motion {
+            EditingMotion::Line => CaretMotion::Line,
+            EditingMotion::LineStartOrEnd => CaretMotion::LineBoundary,
+            EditingMotion::Page => CaretMotion::Page,
+            _ => return false,
+        };
+        let Some(value) = self.multiline_value_node() else {
+            return false;
+        };
+        let (origin, mut column) = self.text_input().origin_of_line_motion(direction, modify);
+        let page_height =
+            Au::from_px(self.as_element().client_rect(cx).size.height).scale_by(0.875);
+        let Some((text, index)) = CaretText::of_text_control(cx, &value, origin) else {
+            return false;
+        };
+        // Sin saber dónde está el cursor no se puede buscar la línea de al lado.
+        if value.len() != self.text_input().len_utf16().0 || text.caret_rect(cx, index).is_none() {
+            return false;
+        }
+        let target = text.move_from(cx, index, motion, direction, &mut column, page_height);
+        let Some(position) = text
+            .dom_position(target)
+            .filter(|position| *position.container == *value)
+        else {
+            return false;
+        };
+        let column = column.filter(|_| motion != CaretMotion::LineBoundary);
+        self.text_input_mut()
+            .move_cursor_to(Utf16CodeUnits(position.offset), modify, column);
+        true
+    }
 
     fn insert_content(&self, cx: &mut JSContext, text_content: &str) {
         self.text_input_mut().insert(text_content);
+        self.note_change_by_user();
         self.handle_text_content_changed(cx);
     }
 
     fn remove_the_contents_of_the_selection(&self, cx: &mut JSContext) {
         self.text_input_mut().delete_selection();
+        self.note_change_by_user();
         self.handle_text_content_changed(cx);
     }
 
     fn perform_editing_action(&self, cx: &mut JSContext, action: EditingAction) -> bool {
+        // Cambio local de Oxido: en un campo de solo lectura se mueve el cursor y la tecla Intro
+        // envía el formulario, pero el texto no cambia.
+        // https://html.spec.whatwg.org/multipage/#concept-fe-mutable
+        let leaves_text_alone = match action {
+            EditingAction::MoveCursor(..) => true,
+            EditingAction::InsertNewline | EditingAction::InsertParagraph => {
+                self.text_input().mode() == Lines::Single
+            },
+            _ => false,
+        };
+        if !leaves_text_alone && self.is_read_only_or_disabled() {
+            return false;
+        }
+
+        if let EditingAction::MoveCursor(direction, motion, modify) = action &&
+            self.move_by_visible_line(cx, direction, motion, modify)
+        {
+            self.handle_key_reaction(cx, KeyReaction::RedrawSelection);
+            return true;
+        }
+
         let canceled = self.maybe_fire_beforeinput_event_for_editing_action(cx, &action);
         if canceled {
             return false;
@@ -88,8 +161,30 @@ pub(crate) trait TextControlElement {
             EditingAction::InsertCompositionText(text) => {
                 (Some(text.as_str()), InputEventType::InsertCompositionText)
             },
-            EditingAction::Backspace(_) => (None, InputEventType::DeleteContentBackward),
-            EditingAction::Delete => (None, InputEventType::DeleteContentForward),
+            EditingAction::EndComposition(text)
+                if self.text_input().composition_end_changes_text(text) =>
+            {
+                (Some(text.as_str()), InputEventType::InsertCompositionText)
+            },
+            EditingAction::Backspace(motion) | EditingAction::Delete(motion) => {
+                let direction = if matches!(action, EditingAction::Backspace(_)) {
+                    EditingDirection::Backward
+                } else {
+                    EditingDirection::Forward
+                };
+                let motion = if self.has_uncollapsed_selection() {
+                    EditingMotion::Grapheme
+                } else {
+                    *motion
+                };
+                (None, InputEventType::for_deletion(motion, direction))
+            },
+            EditingAction::Undo if self.text_input().can_undo() => {
+                (None, InputEventType::HistoryUndo)
+            },
+            EditingAction::Redo if self.text_input().can_redo() => {
+                (None, InputEventType::HistoryRedo)
+            },
             EditingAction::InsertNewline | EditingAction::InsertParagraph
                 if self.text_input().mode() == Lines::Multiple =>
             {

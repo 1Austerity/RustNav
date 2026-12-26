@@ -9,6 +9,7 @@
 //! on other parts of Servo.
 
 mod from_script_message;
+pub mod permissions_policy;
 mod structured_data;
 
 use std::collections::VecDeque;
@@ -20,7 +21,7 @@ use embedder_traits::user_contents::{
 };
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, InputEventAndId, JavaScriptEvaluationId,
-    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, PrintCommand, Theme, TraversalId, UrlRequest,
+    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, PointerLockId, PrintCommand, Theme, TraversalId, UrlRequest,
     ViewportDetails, WebDriverCommandMsg,
 };
 pub use from_script_message::*;
@@ -57,6 +58,8 @@ pub enum EmbedderToConstellationMessage {
     TraverseHistory(SessionHistoryTraversalRequest),
     /// Inform the Constellation that a `WebView`'s [`ViewportDetails`] have changed.
     ChangeViewportDetails(WebViewId, ViewportDetails, WindowSizeType),
+    /// Cambio local de Oxido: la ventana ha soltado el ratón que tenía una de las páginas.
+    PointerLockLost(WebViewId, PointerLockId),
     /// Cambio local de Oxido: un paso de la impresión de una página.
     Print(WebViewId, PrintCommand),
     /// Inform the constellation of a theme change.

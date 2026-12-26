@@ -14,7 +14,7 @@ use url::Url;
 
 use super::iconos::{self, Icono};
 use super::tema::{self, Paleta, TEMAS};
-use super::{Contexto, carta, paneles};
+use super::{Contexto, carta, destino, paneles};
 use crate::accion::Accion;
 use crate::almacen::{Ajustes, Buscador, NOMBRE_APP, Tema};
 use crate::bloqueador::{Bloqueador, LISTAS};
@@ -24,7 +24,7 @@ use crate::pestana::Contenido;
 
 const ANCHO_PAGINA: f32 = 1000.0;
 const ANCHO_INDICE: f32 = 210.0;
-const ANCHO_INICIO: f32 = 680.0;
+const ANCHO_INICIO: f32 = 980.0;
 pub const SECCION_PRIVACIDAD: usize = 2;
 
 const MESES: [&str; 12] = [
@@ -104,156 +104,108 @@ pub fn menu_de_enlace(ui: &mut Ui, c: &mut Contexto, p: &Paleta, url: &str) {
 
 // ----- Pestaña nueva -----
 
+/// Arriba, la carta con la hora; en su orilla, el campo de destino; debajo, a dónde ir.
 fn inicio(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
+    let m = p.sobre_marco();
+    let ancho = ANCHO_INICIO.min(zona.width() - 56.0);
+    let izquierda = zona.center().x - ancho / 2.0;
+    let orilla = zona.top() + (zona.height() * 0.40).clamp(170.0, 400.0);
+    let mar = zona.with_max_y(orilla);
+    ui.painter().rect_filled(mar, 0.0, p.mar);
     let a = &c.almacen.ajustes;
     if a.fondo_inicio {
         let semilla = carta::semilla_de_hoy(a.cambios_fondo);
-        c.estado.fondo.pintar(ui, zona, p, semilla);
+        c.estado.fondo.pintar(ui, mar, p, semilla);
     }
 
-    let ancho = ANCHO_INICIO.min(zona.width() - 48.0);
-    let izquierda = zona.center().x - ancho / 2.0;
-    let mut y = zona.top() + (zona.height() * 0.17).max(16.0);
-
-    // Hora a la izquierda y fecha a la derecha, alineadas con el buscador.
+    let campo = Rect::from_min_size(pos2(izquierda, orilla - 29.0), vec2(ancho, 58.0));
     let ahora = Local::now();
     let hora = ui.painter().text(
-        pos2(izquierda - 3.0, y),
-        egui::Align2::LEFT_TOP,
+        pos2(izquierda - 3.0, campo.top() - 8.0),
+        egui::Align2::LEFT_BOTTOM,
         ahora.format("%H:%M").to_string(),
-        tema::rotulo(84.0),
-        p.texto,
+        tema::rotulo(80.0),
+        m.texto,
     );
     ui.painter().text(
-        pos2(izquierda + ancho, hora.bottom() - 29.0),
-        egui::Align2::RIGHT_BOTTOM,
+        pos2(hora.right() + 20.0, hora.bottom() - 17.0),
+        egui::Align2::LEFT_BOTTOM,
         fecha_larga(ahora.date_naive()),
         FontId::proportional(17.0),
-        p.texto,
+        m.texto,
     );
     ui.ctx()
         .request_repaint_after(Duration::from_secs(60 - ahora.second().min(59) as u64));
-    y = hora.bottom() + 4.0;
+    controles_de_la_carta(ui, c, &m, campo);
+    destino::campo_de_inicio(ui, c, p, campo);
 
-    let campo = Rect::from_min_size(pos2(izquierda, y), vec2(ancho, 54.0));
-    buscador(ui, c, p, campo);
-    y = campo.bottom() + 18.0;
-
+    let resto = Rect::from_min_max(
+        pos2(izquierda, campo.bottom() + 26.0),
+        pos2(izquierda + ancho, zona.bottom() - 52.0),
+    );
     if c.almacen.privado {
-        let hueco = Rect::from_min_size(pos2(izquierda, y), vec2(ancho, 120.0));
-        aviso_privado(ui, p, hueco);
+        aviso_privado(ui, p, resto);
     } else {
-        accesos(ui, c, p, Rect::from_min_size(pos2(izquierda, y), vec2(ancho, 0.0)), zona);
+        listas_de_inicio(ui, c, p, resto);
+        cuenta_del_escudo(ui, c, p, resto);
     }
-    pie(ui, c, p, zona);
 }
 
-fn buscador(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
-    let id = egui::Id::new("busqueda-inicio");
-    let con_foco = ui.ctx().memory(|m| m.has_focus(id));
-    ui.painter()
-        .add(p.sombra().as_shape(zona, egui::CornerRadius::same(14)));
-    ui.painter().rect_filled(zona, 14.0, p.elevada);
-    let contorno = if con_foco { (1.8_f32, p.acento) } else { (1.0_f32, p.borde) };
-    ui.painter().rect_stroke(
-        zona,
-        14.0,
-        Stroke::new(contorno.0, contorno.1),
-        StrokeKind::Inside,
+fn controles_de_la_carta(ui: &mut Ui, c: &mut Contexto, m: &Paleta, campo: Rect) {
+    let franja = Rect::from_min_max(
+        campo.left_top() - vec2(0.0, 50.0),
+        campo.right_top() - vec2(0.0, 12.0),
     );
     let mut ui = ui.new_child(
         UiBuilder::new()
-            .max_rect(zona.shrink2(vec2(9.0, 8.0)))
-            .layout(Layout::left_to_right(Align::Center)),
+            .id_salt("carta")
+            .max_rect(franja)
+            .layout(Layout::right_to_left(Align::Center)),
     );
-
-    // El buscador se elige aquí mismo, sin pasar por Ajustes.
-    let actual = c.almacen.ajustes.buscador;
-    let texto = ui
-        .painter()
-        .layout_no_wrap(actual.nombre().into(), tema::semi(13.0), p.texto);
-    let (boton, respuesta) =
-        ui.allocate_exact_size(vec2(texto.size().x + 40.0, 36.0), Sense::click());
-    if respuesta.hovered() {
-        ui.painter().rect_filled(boton, 9.0, p.resalte);
+    ui.spacing_mut().item_spacing.x = 2.0;
+    if iconos::boton(&mut ui, m, Icono::Pincel, "Cambiar colores y fondo", true).clicked() {
+        c.estado.seccion_ajustes = 0;
+        c.acciones.push(Accion::MostrarPagina(Contenido::Ajustes));
     }
-    iconos::foco(&ui, p, &respuesta, 9.0);
-    let alto = texto.size().y;
-    let ancho = texto.size().x;
-    let posicion = pos2(boton.left() + 12.0, boton.center().y - alto / 2.0);
-    ui.painter().galley(posicion, texto, p.texto);
-    let flecha = pos2(boton.left() + ancho + 25.0, boton.center().y + 1.0);
-    iconos::pintar(ui.painter(), flecha, Icono::Abajo, 9.0, p.tenue);
-    let respuesta = respuesta.on_hover_text("Elegir el buscador");
-    egui::Popup::menu(&respuesta).gap(6.0).show(|ui| {
-        ui.set_width(190.0);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for opcion in Buscador::TODOS {
-            let marca = if opcion == actual { "Actual" } else { "" };
-            if iconos::entrada_menu(ui, p, None, opcion.nombre(), marca, true).clicked() {
-                c.almacen.ajustes.buscador = opcion;
-                c.almacen.marcar_ajustes();
-                ui.close();
-            }
-        }
-    });
-    let division = ui.cursor().left() - 2.0;
-    ui.painter().vline(
-        division,
-        zona.y_range().shrink(15.0),
-        Stroke::new(1.0_f32, p.borde),
-    );
-    ui.add_space(4.0);
-
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let hay = !c.estado.busqueda_inicio.trim().is_empty();
-        let buscar = iconos::boton_medida(ui, p, Icono::Adelante, "Buscar", hay, 36.0);
-        let campo = ui.add(
-            TextEdit::singleline(&mut c.estado.busqueda_inicio)
-                .id(id)
-                .hint_text(RichText::new("Busca en la web").size(16.0).color(p.tenue))
-                .font(FontId::proportional(16.0))
-                .frame(Frame::NONE)
-                .vertical_align(Align::Center)
-                .desired_width(ui.available_width()),
-        );
-        let intro = campo.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if (intro || buscar.clicked()) && hay {
-            let texto = std::mem::take(&mut c.estado.busqueda_inicio);
-            c.acciones.push(Accion::Ir(texto));
-        }
-    });
+    if c.almacen.ajustes.fondo_inicio
+        && iconos::boton(&mut ui, m, Icono::Sincronizar, "Dibujar otra carta", true).clicked()
+    {
+        c.almacen.ajustes.cambios_fondo = c.almacen.ajustes.cambios_fondo.wrapping_add(1);
+        c.almacen.marcar_ajustes();
+    }
 }
 
-struct Acceso {
-    titulo: String,
-    url: String,
-    marcador: bool,
+pub struct Acceso {
+    pub titulo: String,
+    pub url: String,
+    pub marcador: bool,
 }
 
-/// Marcadores primero; los huecos que queden, con lo más visitado.
-fn elegir_accesos(c: &Contexto) -> Vec<Acceso> {
-    const MAXIMO: usize = 8;
-    let mut salida: Vec<Acceso> = c
-        .almacen
+fn marcadores_directos(c: &Contexto, maximo: usize) -> Vec<Acceso> {
+    c.almacen
         .marcadores
         .iter()
-        .take(MAXIMO)
+        .take(maximo)
         .map(|m| Acceso {
             titulo: m.titulo.clone(),
             url: m.url.clone(),
             marcador: true,
         })
-        .collect();
+        .collect()
+}
+
+/// Lo más visitado, con un acceso por sitio: si no, uno muy usado los llenaría todos.
+fn mas_visitados(c: &Contexto, maximo: usize, ya: &[Acceso]) -> Vec<Acceso> {
     let mut visitas: Vec<_> = c.almacen.historial.iter().rev().collect();
     visitas.sort_by_key(|v| std::cmp::Reverse(v.veces));
+    let mut salida: Vec<Acceso> = Vec::new();
     for visita in visitas {
-        if salida.len() >= MAXIMO {
+        if salida.len() >= maximo {
             break;
         }
-        // Un acceso por sitio: si no, uno muy visitado los llenaría todos.
         let sitio = direccion::sitio(&visita.url);
-        if sitio.is_some() && !salida.iter().any(|a| direccion::sitio(&a.url) == sitio) {
+        let repetido = |a: &Acceso| direccion::sitio(&a.url) == sitio;
+        if sitio.is_some() && !ya.iter().chain(&salida).any(repetido) {
             salida.push(Acceso {
                 titulo: visita.titulo.clone(),
                 url: visita.url.clone(),
@@ -264,13 +216,66 @@ fn elegir_accesos(c: &Contexto) -> Vec<Acceso> {
     salida
 }
 
-fn accesos(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect, pagina: Rect) {
-    let lista = elegir_accesos(c);
-    if lista.is_empty() {
+/// Marcadores primero; los huecos que queden, con lo más visitado.
+pub fn elegir_accesos(c: &Contexto, maximo: usize) -> Vec<Acceso> {
+    let mut salida = marcadores_directos(c, maximo);
+    salida.extend(mas_visitados(c, maximo - salida.len(), &salida));
+    salida
+}
+
+/// La hora si es de hoy; si no, el día.
+fn cuando(fecha: i64) -> String {
+    let fecha = DateTime::from_timestamp(fecha, 0)
+        .unwrap_or_default()
+        .with_timezone(&Local);
+    if fecha.date_naive() == Local::now().date_naive() {
+        fecha.format("%H:%M").to_string()
+    } else {
+        let mes: String = MESES[fecha.month0() as usize].chars().take(3).collect();
+        format!("{} {mes}", fecha.day())
+    }
+}
+
+fn listas_de_inicio(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
+    const HUECO: f32 = 32.0;
+    const FILA: f32 = 34.0;
+    let filas = (((zona.height() - 30.0) / FILA).floor().max(0.0) as usize).min(8);
+    if filas == 0 {
+        return;
+    }
+    let marcadores = marcadores_directos(c, filas);
+    let visitados = mas_visitados(c, filas, &marcadores);
+    let recientes: Vec<(Acceso, String)> = c
+        .almacen
+        .historial
+        .iter()
+        .rev()
+        .take(filas)
+        .map(|v| {
+            let acceso = Acceso {
+                titulo: v.titulo.clone(),
+                url: v.url.clone(),
+                marcador: false,
+            };
+            (acceso, cuando(v.fecha))
+        })
+        .collect();
+    let sin_nota = |lista: Vec<Acceso>| -> Vec<(Acceso, String)> {
+        lista.into_iter().map(|a| (a, String::new())).collect()
+    };
+    let listas: Vec<_> = [
+        ("Marcadores", sin_nota(marcadores)),
+        ("Lo que más visitas", sin_nota(visitados)),
+        ("Últimas páginas", recientes),
+    ]
+    .into_iter()
+    .filter(|(_, lista)| !lista.is_empty())
+    .collect();
+    if listas.is_empty() {
         let texto = "Aquí aparecerán tus marcadores y los sitios que más visites.";
         iconos::linea(
             ui.painter(),
-            pos2(zona.left() + 2.0, zona.top() + 12.0),
+            pos2(zona.left(), zona.top() + 12.0),
             texto,
             FontId::proportional(14.0),
             p.tenue,
@@ -278,50 +283,45 @@ fn accesos(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect, pagina: Rect) 
         );
         return;
     }
-    const HUECO: f32 = 8.0;
-    let columnas = ((zona.width() + HUECO) / (150.0 + HUECO)).floor().clamp(1.0, 4.0);
-    let medida = vec2((zona.width() - HUECO * (columnas - 1.0)) / columnas, 46.0);
-    for (i, acceso) in lista.iter().enumerate() {
-        let (columna, fila) = (i as f32 % columnas, (i as f32 / columnas).floor());
-        let celda = Rect::from_min_size(
-            zona.min
-                + vec2(
-                    columna * (medida.x + HUECO),
-                    fila * (medida.y + HUECO),
-                ),
-            medida,
+    // El ancho es siempre el de tres: con menos listas no se estiran.
+    let columnas = ((zona.width() + HUECO) / (240.0 + HUECO)).floor().clamp(1.0, 3.0);
+    let ancho = (zona.width() - HUECO * (columnas - 1.0)) / columnas;
+    for (n, (titulo, lista)) in listas.iter().take(columnas as usize).enumerate() {
+        let x = zona.left() + n as f32 * (ancho + HUECO);
+        iconos::linea(
+            ui.painter(),
+            pos2(x, zona.top() + 9.0),
+            titulo,
+            tema::semi(14.0),
+            p.texto,
+            ancho,
         );
-        // No se pisa el pie cuando la ventana es baja.
-        if celda.bottom() > pagina.bottom() - 52.0 {
-            break;
+        for (i, (acceso, nota)) in lista.iter().enumerate() {
+            let fila = Rect::from_min_size(
+                pos2(x - 10.0, zona.top() + 26.0 + i as f32 * FILA),
+                vec2(ancho + 20.0, FILA),
+            );
+            fila_de_inicio(ui, c, p, acceso, nota, fila, (n, i));
         }
-        acceso_directo(ui, c, p, acceso, celda, i);
     }
 }
 
-fn acceso_directo(
+fn fila_de_inicio(
     ui: &mut Ui,
     c: &mut Contexto,
     p: &Paleta,
     acceso: &Acceso,
+    nota: &str,
     zona: Rect,
-    i: usize,
+    lugar: (usize, usize),
 ) {
-    let respuesta = ui.interact(zona, egui::Id::new(("acceso", i)), Sense::click());
-    let sobre = ui
-        .ctx()
-        .animate_bool_with_time(respuesta.id, respuesta.hovered(), 0.10);
-    let fondo = p.panel.gamma_multiply(egui::lerp(0.72..=1.0, sobre));
-    ui.painter().rect_filled(zona, 11.0, fondo);
-    ui.painter().rect_stroke(
-        zona,
-        11.0,
-        Stroke::new(1.0_f32, p.borde.lerp_to_gamma(p.acento, sobre * 0.8)),
-        StrokeKind::Inside,
-    );
-    iconos::foco(ui, p, &respuesta, 11.0);
+    let respuesta = ui.interact(zona, egui::Id::new(("acceso", lugar)), Sense::click());
+    if respuesta.hovered() {
+        ui.painter().rect_filled(zona, 6.0, p.resalte);
+    }
+    iconos::foco(ui, p, &respuesta, 6.0);
     let y = zona.center().y;
-    let icono = Rect::from_center_size(pos2(zona.left() + 23.0, y), vec2(20.0, 20.0));
+    let icono = Rect::from_center_size(pos2(zona.left() + 18.0, y), vec2(16.0, 16.0));
     let textura = c.estado.iconos.de(ui.ctx(), c.almacen, &acceso.url);
     iconos::sitio(ui.painter(), p, icono, textura.as_ref(), &acceso.url);
     let titulo = if acceso.titulo.is_empty() {
@@ -329,13 +329,25 @@ fn acceso_directo(
     } else {
         acceso.titulo.clone()
     };
+    let mut derecha = zona.right() - 10.0;
+    if !nota.is_empty() {
+        let escrita = ui.painter().text(
+            pos2(derecha, y),
+            egui::Align2::RIGHT_CENTER,
+            nota,
+            tema::rotulo(12.5),
+            p.tenue,
+        );
+        derecha = escrita.left() - 10.0;
+    }
+    let x = zona.left() + 36.0;
     iconos::linea(
         ui.painter(),
-        pos2(zona.left() + 42.0, y),
+        pos2(x, y),
         &titulo,
         FontId::proportional(13.5),
         p.texto,
-        zona.width() - 52.0,
+        derecha - x,
     );
     respuesta.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Link, true, &titulo)
@@ -365,55 +377,26 @@ fn acceso_directo(
 
 fn aviso_privado(ui: &mut Ui, p: &Paleta, zona: Rect) {
     let mut ui = ui.new_child(UiBuilder::new().max_rect(zona));
-    Frame::new()
-        .fill(p.panel)
-        .stroke(Stroke::new(1.0_f32, p.borde))
-        .corner_radius(11.0)
-        .inner_margin(Margin::symmetric(18, 14))
-        .show(&mut ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Esta ventana no deja rastro en el equipo").font(tema::semi(15.0)));
-            ui.add(
-                Label::new(
-                    RichText::new(
-                        "Al cerrarla se olvidan el historial, las cookies y las pestañas. Los \
-                         archivos que descargues y los marcadores que guardes se conservan. Tu \
-                         proveedor de internet y las webs que visites pueden seguir viéndote.",
-                    )
-                    .color(p.tenue),
-                )
-                .wrap(),
-            );
-        });
+    ui.set_max_width(620.0);
+    ui.label(RichText::new("Esta ventana no deja rastro en el equipo").font(tema::semi(15.0)));
+    ui.add_space(4.0);
+    ui.add(
+        Label::new(
+            RichText::new(
+                "Al cerrarla se olvidan el historial, las cookies y las pestañas. Los archivos \
+                 que descargues y los marcadores que guardes se conservan. Tu proveedor de \
+                 internet y las webs que visites pueden seguir viéndote.",
+            )
+            .color(p.tenue),
+        )
+        .wrap(),
+    );
 }
 
-/// Lo que ha parado el escudo y los controles del fondo.
-fn pie(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
-    let franja = Rect::from_min_max(
-        pos2(zona.left() + 14.0, zona.bottom() - 46.0),
-        pos2(zona.right() - 14.0, zona.bottom() - 10.0),
-    );
-    let mut derecha = ui.new_child(
-        UiBuilder::new()
-            .id_salt("pie-derecha")
-            .max_rect(franja)
-            .layout(Layout::right_to_left(Align::Center)),
-    );
-    derecha.spacing_mut().item_spacing.x = 2.0;
-    if iconos::boton(&mut derecha, p, Icono::Pincel, "Cambiar colores y fondo", true).clicked() {
-        c.estado.seccion_ajustes = 0;
-        c.acciones.push(Accion::MostrarPagina(Contenido::Ajustes));
-    }
-    if c.almacen.ajustes.fondo_inicio
-        && iconos::boton(&mut derecha, p, Icono::Sincronizar, "Dibujar otro fondo", true).clicked()
-    {
-        c.almacen.ajustes.cambios_fondo = c.almacen.ajustes.cambios_fondo.wrapping_add(1);
-        c.almacen.marcar_ajustes();
-    }
-    let limite = derecha.min_rect().left();
-
+/// Lo que ha parado el escudo desde que se usa. Pulsarlo lleva a sus opciones.
+fn cuenta_del_escudo(ui: &mut Ui, c: &mut Contexto, p: &Paleta, encima: Rect) {
     let datos = &c.almacen.estadisticas;
-    if c.almacen.privado || datos.bloqueados == 0 {
+    if datos.bloqueados == 0 {
         return;
     }
     let desde = DateTime::from_timestamp(datos.desde, 0)
@@ -425,21 +408,47 @@ fn pie(ui: &mut Ui, c: &mut Contexto, p: &Paleta, zona: Rect) {
         "rastreadores bloqueados"
     };
     let texto = format!(
-        "{} {palabra} desde el {} de {}",
-        con_miles(datos.bloqueados),
+        "{palabra} desde el {} de {}",
         desde.day(),
         MESES[desde.month0() as usize]
     );
-    let y = franja.center().y;
-    iconos::pintar(ui.painter(), pos2(franja.left() + 12.0, y), Icono::Escudo, 15.0, p.acento);
-    iconos::linea(
+    let y = encima.bottom() + 26.0;
+    let x = encima.left();
+    iconos::pintar(ui.painter(), pos2(x + 8.0, y), Icono::Escudo, 15.0, p.acento);
+    let ancho = encima.width() - 24.0;
+    let cifra = con_miles(datos.bloqueados);
+    let ocupado = iconos::linea(
         ui.painter(),
-        pos2(franja.left() + 28.0, y),
-        &texto,
-        FontId::proportional(13.0),
-        p.tenue,
-        limite - franja.left() - 40.0,
+        pos2(x + 26.0, y),
+        &cifra,
+        tema::rotulo(14.0),
+        p.texto,
+        ancho,
     );
+    let resto = pos2(x + 32.0 + ocupado, y);
+    let ocupado = 32.0
+        + ocupado
+        + iconos::linea(
+            ui.painter(),
+            resto,
+            &texto,
+            FontId::proportional(13.0),
+            p.tenue,
+            ancho - ocupado,
+        );
+    let zona = Rect::from_min_max(pos2(x - 8.0, y - 15.0), pos2(x + ocupado + 10.0, y + 15.0));
+    let respuesta = ui.interact(zona, egui::Id::new("cuenta-del-escudo"), Sense::click());
+    if respuesta.hovered() {
+        ui.painter().rect_filled(zona, 6.0, p.resalte);
+    }
+    iconos::foco(ui, p, &respuesta, 6.0);
+    respuesta.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{cifra} {texto}"))
+    });
+    if respuesta.on_hover_text("Ver las opciones de privacidad").clicked() {
+        c.estado.seccion_ajustes = SECCION_PRIVACIDAD;
+        c.acciones.push(Accion::MostrarPagina(Contenido::Ajustes));
+    }
 }
 
 // ----- Páginas con índice -----
@@ -482,7 +491,7 @@ fn con_indice(
         (izquierda, franja.bottom() + 4.0)
     } else {
         let columna = Rect::from_min_max(
-            pos2(izquierda, zona.top() + 36.0),
+            pos2(izquierda, zona.top() + 44.0),
             pos2(izquierda + ANCHO_INDICE, zona.bottom()),
         );
         let mut ui = ui.new_child(UiBuilder::new().max_rect(columna));
@@ -492,12 +501,11 @@ fn con_indice(
                 ui.allocate_exact_size(vec2(ANCHO_INDICE, 38.0), Sense::click());
             let elegida = i == activa;
             if elegida {
-                ui.painter()
-                    .rect_filled(fila, 9.0, p.acento.gamma_multiply(0.16));
+                iconos::seleccion(&ui, p, fila);
             } else if respuesta.hovered() {
-                ui.painter().rect_filled(fila, 9.0, p.resalte);
+                ui.painter().rect_filled(fila, 6.0, p.resalte);
             }
-            iconos::foco(&ui, p, &respuesta, 9.0);
+            iconos::foco(&ui, p, &respuesta, 6.0);
             let color = if elegida { p.acento } else { p.tenue };
             let y = fila.center().y;
             iconos::pintar(ui.painter(), pos2(fila.left() + 21.0, y), *icono, 15.0, color);
@@ -563,7 +571,7 @@ fn biblioteca(
 
 fn encabezado(ui: &mut Ui, titulo: &str) {
     ui.label(RichText::new(titulo).heading());
-    ui.add_space(10.0);
+    ui.add_space(14.0);
 }
 
 fn campo_filtro(ui: &mut Ui, c: &mut Contexto, p: &Paleta, pista: &str) -> String {
@@ -619,7 +627,7 @@ fn historial(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
             }
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(14.0);
     let consulta = campo_filtro(ui, c, p, "Buscar en el historial");
 
     let visitas: Vec<_> = c
@@ -669,7 +677,7 @@ fn historial(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
                 fecha[..1].to_uppercase() + &fecha[1..]
             };
             ui.add_space(16.0);
-            ui.label(RichText::new(nombre).font(tema::semi(15.0)));
+            ui.label(RichText::new(nombre).font(tema::semi(14.0)));
             ui.add_space(6.0);
         }
         let (zona, respuesta) =
@@ -679,16 +687,16 @@ fn historial(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
         }
         let sobre = ui.rect_contains_pointer(zona);
         if sobre {
-            ui.painter().rect_filled(zona, 9.0, p.resalte);
+            ui.painter().rect_filled(zona, 6.0, p.resalte);
         }
-        iconos::foco(ui, p, &respuesta, 9.0);
+        iconos::foco(ui, p, &respuesta, 6.0);
         let y = zona.center().y;
         let fuente = FontId::proportional(12.5);
         iconos::linea(
             ui.painter(),
             pos2(zona.left() + 10.0, y),
             &momento.format("%H:%M").to_string(),
-            fuente.clone(),
+            tema::rotulo(12.5),
             p.tenue,
             50.0,
         );
@@ -744,7 +752,7 @@ fn marcadores(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
         nota(
             ui,
             p,
-            "Para guardar una página, pulsa la estrella de la barra de direcciones o Ctrl+D.",
+            "Para guardar una página, pulsa la estrella que hay junto a su dirección o Ctrl+D.",
         );
         return;
     }
@@ -769,9 +777,9 @@ fn marcadores(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
             ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
         let sobre = ui.rect_contains_pointer(zona);
         if sobre {
-            ui.painter().rect_filled(zona, 9.0, p.resalte);
+            ui.painter().rect_filled(zona, 6.0, p.resalte);
         }
-        iconos::foco(ui, p, &respuesta, 9.0);
+        iconos::foco(ui, p, &respuesta, 6.0);
         let centro = pos2(zona.left() + 20.0, zona.center().y);
         let icono = Rect::from_center_size(centro, vec2(18.0, 18.0));
         let textura = c.estado.iconos.de(ui.ctx(), c.almacen, &marcador.url);
@@ -828,7 +836,7 @@ fn editar_marcador(ui: &mut Ui, c: &mut Contexto, p: &Paleta, i: usize) {
     Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0_f32, p.borde))
-        .corner_radius(11.0)
+        .corner_radius(8.0)
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -959,9 +967,9 @@ pub fn fila_descarga(ui: &mut Ui, c: &mut Contexto, p: &Paleta, e: &Elemento) {
     let sentido = if terminada { Sense::click() } else { Sense::hover() };
     let (zona, respuesta) = ui.allocate_exact_size(vec2(ui.available_width(), alto), sentido);
     if ui.rect_contains_pointer(zona) {
-        ui.painter().rect_filled(zona, 9.0, p.resalte);
+        ui.painter().rect_filled(zona, 6.0, p.resalte);
     }
-    iconos::foco(ui, p, &respuesta, 9.0);
+    iconos::foco(ui, p, &respuesta, 6.0);
     let programa = descargas::es_ejecutable(&e.ruta);
     let (icono, color) = match &e.estado {
         Estado::Fallida(_) => (Icono::Aviso, p.peligro),
@@ -1228,20 +1236,30 @@ fn miniatura(
         (muestras[1], cuadro.with_min_x(medio)),
     ] {
         let pintor = ui.painter().with_clip_rect(corte.intersect(ui.clip_rect()));
-        pintor.rect_filled(cuadro, 7.0, m.marco);
-        let pestana = Rect::from_min_size(cuadro.min + vec2(5.0, 5.0), vec2(26.0, 7.0));
-        pintor.rect_filled(pestana, 2.5, m.elevada);
-        let linea = Rect::from_min_size(pestana.min + vec2(4.0, 2.5), vec2(12.0, 2.0));
-        pintor.rect_filled(linea, 1.0, m.texto);
-        let hoja = Rect::from_min_max(cuadro.min + vec2(5.0, 16.0), cuadro.max - vec2(5.0, 5.0));
-        pintor.rect_filled(hoja, 3.0, m.fondo);
-        let boton = Rect::from_min_size(
-            pos2(hoja.right() - 22.0, hoja.bottom() - 11.0),
-            vec2(17.0, 6.0),
+        pintor.rect_filled(cuadro, 5.0, m.marco);
+        // La línea con la pestaña abierta, y debajo la página.
+        let pagina = Rect::from_min_max(cuadro.min + vec2(3.0, 13.0), cuadro.max - vec2(3.0, 3.0));
+        pintor.rect_filled(pagina, 3.0, m.fondo);
+        let abierta = Rect::from_min_max(
+            pos2(cuadro.left() + cuadro.width() * 0.22, cuadro.top()),
+            pos2(cuadro.left() + cuadro.width() * 0.68, cuadro.top() + 14.0),
         );
-        pintor.rect_filled(boton, 3.0, m.acento);
-        let parrafo = Rect::from_min_size(hoja.min + vec2(6.0, 6.0), vec2(24.0, 2.5));
-        pintor.rect_filled(parrafo, 1.0, m.tenue);
+        pintor.rect_filled(abierta, 0.0, m.fondo);
+        let nombre = Rect::from_center_size(abierta.center(), vec2(abierta.width() * 0.6, 2.5));
+        pintor.rect_filled(nombre, 1.0, m.texto);
+        for x in [cuadro.left() + 8.0, abierta.right() + 5.0, abierta.right() + 14.0] {
+            let punto = Rect::from_center_size(pos2(x + 2.0, abierta.center().y), vec2(5.0, 2.5));
+            pintor.rect_filled(punto, 1.0, m.sobre_marco().tenue);
+        }
+        for (ancho, y, color) in [(0.34, 8.0, m.texto), (0.62, 14.0, m.tenue), (0.5, 19.0, m.tenue)] {
+            let parrafo = Rect::from_min_size(
+                pagina.min + vec2(8.0, y),
+                vec2(pagina.width() * ancho, 2.0),
+            );
+            pintor.rect_filled(parrafo, 1.0, color);
+        }
+        let boton = Rect::from_min_size(pagina.right_bottom() - vec2(22.0, 11.0), vec2(16.0, 5.0));
+        pintor.rect_filled(boton, 1.5, m.acento);
     }
     let trazo = if elegida {
         Stroke::new(2.0_f32, p.acento)
@@ -1251,7 +1269,7 @@ fn miniatura(
         Stroke::new(1.0_f32, p.borde)
     };
     ui.painter()
-        .rect_stroke(cuadro.expand(2.0), 9.0, trazo, StrokeKind::Inside);
+        .rect_stroke(cuadro.expand(2.0), 7.0, trazo, StrokeKind::Inside);
     ui.painter().text(
         pos2(cuadro.center().x, zona.bottom() - 10.0),
         egui::Align2::CENTER_CENTER,
@@ -1298,7 +1316,8 @@ fn apariencia(ui: &mut Ui, a: &mut Ajustes, p: &Paleta) {
         }
     });
     ui.add_space(14.0);
-    ajuste(ui, p, "Pestañas", "En el lateral caben más y se leen mejor sus títulos.", |ui| {
+    let detalle = "Arriba, la activa se abre y lleva dentro su dirección. En el lateral caben más.";
+    ajuste(ui, p, "Pestañas", detalle, |ui| {
         elegir(
             ui,
             p,
@@ -1310,7 +1329,7 @@ fn apariencia(ui: &mut Ui, a: &mut Ajustes, p: &Paleta) {
         ui,
         p,
         "Barra de marcadores",
-        "Se muestra bajo la barra de direcciones cuando tienes alguno.",
+        "En la cabecera de cada página, cuando tienes alguno.",
         &mut a.barra_marcadores,
     );
     ajuste_si_no(
@@ -1335,7 +1354,7 @@ fn apariencia(ui: &mut Ui, a: &mut Ajustes, p: &Paleta) {
 fn elegir<T: PartialEq + Copy>(ui: &mut Ui, p: &Paleta, valor: &mut T, opciones: &[(T, &str)]) {
     Frame::new()
         .fill(p.resalte)
-        .corner_radius(9.0)
+        .corner_radius(7.0)
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -1346,7 +1365,7 @@ fn elegir<T: PartialEq + Copy>(ui: &mut Ui, p: &Paleta, valor: &mut T, opciones:
                     let boton = egui::Button::new(RichText::new(*nombre).size(13.0).color(color))
                         .fill(if elegida { p.acento } else { Color32::TRANSPARENT })
                         .stroke(Stroke::NONE)
-                        .corner_radius(7.0)
+                        .corner_radius(5.0)
                         .min_size(vec2(0.0, 28.0));
                     if ui.add(boton).clicked() {
                         *valor = *opcion;
@@ -1357,7 +1376,7 @@ fn elegir<T: PartialEq + Copy>(ui: &mut Ui, p: &Paleta, valor: &mut T, opciones:
 }
 
 fn inicio_y_busqueda(ui: &mut Ui, a: &mut Ajustes, p: &Paleta) {
-    ajuste(ui, p, "Buscador", "Se usa al escribir palabras en la barra de direcciones.", |ui| {
+    ajuste(ui, p, "Buscador", "Se usa al escribir palabras en lugar de una dirección.", |ui| {
         egui::ComboBox::from_id_salt("buscador")
             .width(170.0)
             .selected_text(a.buscador.nombre())
@@ -1430,6 +1449,15 @@ fn privacidad(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
         "Apaga el compilador JIT, WebAssembly y WebGL 2, blancos habituales de los ataques. \
          Algunas webs irán más lentas o fallarán. Se aplica al volver a abrir el navegador.",
         &mut a.seguridad_reforzada,
+    );
+    ajuste_si_no(
+        ui,
+        p,
+        "Aislar los sitios (en pruebas)",
+        "Cada sitio funciona en su propio proceso, que no puede abrir tus archivos ni el navegador. \
+         Usa algo más de memoria y no reproduce vídeo protegido. Se aplica al volver a abrir el \
+         navegador.",
+        &mut a.aislar_sitios,
     );
     if !a.sitios_sin_escudo.is_empty() {
         let detalle = a.sitios_sin_escudo.join(", ");
@@ -1507,7 +1535,7 @@ fn filtros(
 fn acerca_de(ui: &mut Ui, c: &mut Contexto, p: &Paleta) {
     ui.horizontal(|ui| {
         let (zona, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
-        carta::logotipo(ui, zona.center(), 72.0, &mut c.estado.logotipo);
+        carta::logotipo(ui, zona.center(), 72.0, p.oscuro, &mut c.estado.logotipos);
         ui.add_space(8.0);
         ui.vertical(|ui| {
             ui.add_space(12.0);

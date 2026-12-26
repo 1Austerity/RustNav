@@ -25,9 +25,14 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use servo_base::generic_channel::GenericCallback;
 
+use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
+use crate::dom::caret_text::CaretMotion;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
-use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+use crate::dom::execcommand::basecommand::CommandName;
+use crate::dom::execcommand::execcommands::UserEdit;
+use crate::dom::execcommand::history::HistoryDirection;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
 use crate::dom::text_control::TextControlElement;
@@ -392,12 +397,17 @@ impl Document {
         }
 
         // This function does not do any checks for whether or not we are actually inside an
-        // editing host, since those checks are performed by exec_command_for_command_id either way.
-        let (command, argument) = match editing_action {
-            // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::MoveCursor(..) |
-            EditingAction::StartComposition |
-            EditingAction::EndComposition(..) => return false,
+        // editing host, since those checks are performed by `execute_user_edit` either way.
+        //
+        // Cambio local de Oxido: `execCommand` avisa a la página sin decirle qué se escribe ni dónde.
+        // Los editores necesitan esos datos cuando es el usuario quien edita, así que aquí se llama a
+        // `execute_user_edit`, que hace lo mismo y además los da.
+        let (command, value, edit) = match editing_action {
+            EditingAction::MoveCursor(direction, motion, modify) => {
+                return self.move_caret(cx, *direction, *motion, *modify);
+            },
+            EditingAction::Undo => return self.apply_editing_history(cx, HistoryDirection::Undo),
+            EditingAction::Redo => return self.apply_editing_history(cx, HistoryDirection::Redo),
             EditingAction::SelectAll | EditingAction::Clipboard(_) => {
                 unreachable!("Should have been handled before this point.")
             },
@@ -407,41 +417,219 @@ impl Document {
                 // > pressing Shift-Enter or Option-Enter while the cursor is in an editable
                 // > node, the user agent must call execCommand("insertlinebreak") on the
                 // > relevant document.
-                (DOMString::from_static("insertlinebreak"), DOMString::new())
+                (
+                    CommandName::InsertLineBreak,
+                    DOMString::new(),
+                    UserEdit::new(InputEventType::InsertLineBreak, None),
+                )
             },
             EditingAction::InsertParagraph => {
                 // > When the user instructs the user agent to insert a line break inside an
                 // > editing host, such as by pressing the Enter key while the cursor is in an
                 // > editable node, the user agent must call execCommand("insertparagraph") on
                 // > the relevant document.
-                (DOMString::from_static("insertparagraph"), DOMString::new())
+                (
+                    CommandName::InsertParagraph,
+                    DOMString::new(),
+                    UserEdit::new(InputEventType::InsertParagraph, None),
+                )
             },
             // > When the user instructs the user agent to delete the previous character inside an
             // > editing host, such as by pressing the Backspace key while the cursor is in an
             // > editable node, the user agent must call execCommand("delete") on the relevant
             // > document.
-            //
-            // TODO: Handle other types of motions here.
-            EditingAction::Backspace(..) => (DOMString::from_static("delete"), DOMString::new()),
             // > When the user instructs the user agent to delete the next character inside an
             // > editing host, such as by pressing the Delete key while the cursor is in an
             // > editable node, the user agent must call execCommand("forwarddelete") on the
             // > relevant document
-            EditingAction::Delete => (DOMString::from_static("forwarddelete"), DOMString::new()),
+            EditingAction::Backspace(motion) | EditingAction::Delete(motion) => {
+                let (command, direction) = if matches!(editing_action, EditingAction::Backspace(_))
+                {
+                    (CommandName::Delete, EditingDirection::Backward)
+                } else {
+                    (CommandName::ForwardDelete, EditingDirection::Forward)
+                };
+                let Some(selection) = self.selection() else {
+                    return false;
+                };
+                if !selection.collapsed() {
+                    let input_type =
+                        InputEventType::for_deletion(EditingMotion::Grapheme, direction);
+                    (command, DOMString::new(), UserEdit::new(input_type, None))
+                } else {
+                    let mut edit =
+                        UserEdit::new(InputEventType::for_deletion(*motion, direction), None);
+                    let by_word = *motion == EditingMotion::Word;
+                    if let Some((start, end, selects)) =
+                        selection.deletion_target(cx, direction, by_word)
+                    {
+                        edit.selects = selects.then(|| (start.clone(), end.clone()));
+                        edit.target = Some((start, end));
+                    }
+                    (command, DOMString::new(), edit)
+                }
+            },
             // > When the user instructs the user agent to insert text inside an editing host, such
             // > as by typing on the keyboard while the cursor is in an editable node, the user
             // > agent must call execCommand("inserttext", false, value) on the relevant document,
             // > with value equal to the text the user provided. If the user inserts multiple
             // > characters at once or in quick succession, this specification does not define
             // > whether it is treated as one insertion or several consecutive insertions.
-            // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::InsertText(text) | EditingAction::InsertCompositionText(text) => (
-                DOMString::from_static("inserttext"),
-                DOMString::from(text.as_str()),
-            ),
+            EditingAction::InsertText(text) => {
+                let value = DOMString::from(text.as_str());
+                (
+                    CommandName::InsertText,
+                    value.clone(),
+                    UserEdit::new(InputEventType::InsertText, Some(value)),
+                )
+            },
+            EditingAction::StartComposition => {
+                self.replace_composition_text(String::new());
+                return false;
+            },
+            EditingAction::InsertCompositionText(text) | EditingAction::EndComposition(text) => {
+                let is_end = matches!(editing_action, EditingAction::EndComposition(_));
+                let next = if is_end { String::new() } else { text.clone() };
+                let previous = self.replace_composition_text(next);
+                if previous == *text {
+                    return true;
+                }
+                let value = DOMString::from(text.as_str());
+                let mut edit =
+                    UserEdit::new(InputEventType::InsertCompositionText, Some(value.clone()));
+                edit.selects = self.composition_range(&previous);
+                let command = if text.is_empty() {
+                    if edit.selects.is_none() {
+                        return true;
+                    }
+                    CommandName::Delete
+                } else {
+                    CommandName::InsertText
+                };
+                edit.target.clone_from(&edit.selects);
+                (command, value, edit)
+            },
         };
 
-        self.exec_command_for_command_id(cx, command, argument)
+        self.finish_user_edit(cx, command, value, edit)
+    }
+
+    /// Cambio local de Oxido: hace una edición del usuario y deja el cursor a la vista.
+    fn finish_user_edit(
+        &self,
+        cx: &mut JSContext,
+        command: CommandName,
+        value: DOMString,
+        mut edit: UserEdit<'_>,
+    ) -> bool {
+        if edit.target.is_none() {
+            edit.target = self
+                .selection()
+                .and_then(|selection| selection.composed_positions());
+        }
+        let edited = self.execute_user_edit(cx, command, value, edit);
+        if edited && let Some(selection) = self.selection() {
+            selection.scroll_focus_into_view(cx);
+        }
+        edited
+    }
+
+    /// Cambio local de Oxido: dónde está el texto provisional de la composición, que es lo que hay
+    /// justo antes del cursor. Si no está ahí, la página ha cambiado algo y no se toca.
+    fn composition_range(
+        &self,
+        previous: &str,
+    ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
+        if previous.is_empty() {
+            return None;
+        }
+        let end = self.selection()?.composed_focus_position()?;
+        let data = end.container.downcast::<CharacterData>()?;
+        let length = previous.encode_utf16().count() as u32;
+        let offset = end.offset.checked_sub(length)?;
+        if data.SubstringData(offset, length).ok()?.str() != previous {
+            return None;
+        }
+        let start =
+            RootedSelectionBoundary::new_with_utf16_offset(end.container.clone(), offset);
+        Some((start, end))
+    }
+
+    /// Cambio local de Oxido: la zona editable en la que está el cursor, si es ahí donde llegan las
+    /// teclas.
+    pub(crate) fn editing_host_in_use(&self) -> Option<DomRoot<Node>> {
+        let host = self
+            .selection()?
+            .composed_focus_position()?
+            .container
+            .editing_host_of()?;
+        let focused_area = self.focus_handler().focused_area();
+        let receives_keys = focused_area.element().is_none_or(|element| {
+            let focused = element.upcast::<Node>();
+            host.is_inclusive_ancestor_of(focused) || focused.is_ancestor_of(&host)
+        });
+        receives_keys.then_some(host)
+    }
+
+    /// Cambio local de Oxido: mueve el cursor con las flechas y demás teclas. Fuera de una zona
+    /// editable esas teclas desplazan la página, salvo con mayúsculas y algo ya elegido.
+    fn move_caret(
+        &self,
+        cx: &mut JSContext,
+        direction: EditingDirection,
+        motion: EditingMotion,
+        modify: ModifySelection,
+    ) -> bool {
+        let Some(selection) = self.selection() else {
+            return false;
+        };
+        let extends_selection = modify == ModifySelection::Yes && !selection.collapsed();
+        if !extends_selection && self.editing_host_in_use().is_none() {
+            return false;
+        }
+        let motion = match motion {
+            EditingMotion::Character | EditingMotion::Grapheme => CaretMotion::Character,
+            EditingMotion::Word => CaretMotion::WordByKeyboard,
+            EditingMotion::Line => CaretMotion::Line,
+            EditingMotion::LineStartOrEnd => CaretMotion::LineBoundary,
+            EditingMotion::Page => CaretMotion::Page,
+            EditingMotion::DocumentStartOrEnd => CaretMotion::DocumentBoundary,
+        };
+        if !selection.move_focus(cx, motion, direction, modify) {
+            return false;
+        }
+        selection.scroll_focus_into_view(cx);
+        true
+    }
+
+    /// Cambio local de Oxido: deshace o rehace lo último que se editó donde está el cursor.
+    fn apply_editing_history(&self, cx: &mut JSContext, direction: HistoryDirection) -> bool {
+        let Some(host) = self.editing_host_in_use() else {
+            return false;
+        };
+        if !self.editing_history().can_apply(&host, direction) {
+            return false;
+        }
+        let (command, input_type) = match direction {
+            HistoryDirection::Undo => (CommandName::Undo, InputEventType::HistoryUndo),
+            HistoryDirection::Redo => (CommandName::Redo, InputEventType::HistoryRedo),
+        };
+        let edit = UserEdit::new(input_type, None);
+        if !self.fire_input_event(cx, atom!("beforeinput"), &host, command, Some(&edit)) {
+            return false;
+        }
+        let Some(selection) = self.GetSelection(cx) else {
+            return false;
+        };
+        if !self
+            .editing_history()
+            .apply(cx, &host, &selection, direction)
+        {
+            return false;
+        }
+        self.fire_input_event(cx, atom!("input"), &host, command, Some(&edit));
+        selection.scroll_focus_into_view(cx);
+        true
     }
 
     fn handle_mousedown_event(
@@ -655,10 +843,35 @@ impl EditingContext {
             EditingContext::TextControl(element) => {
                 !element.text_control_element().is_read_only_or_disabled()
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-                false
+            // Cambio local de Oxido.
+            EditingContext::Document(document) => document.editing_host_in_use().is_some(),
+        }
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn can_undo(&self) -> bool {
+        self.can_apply_history(HistoryDirection::Undo)
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn can_redo(&self) -> bool {
+        self.can_apply_history(HistoryDirection::Redo)
+    }
+
+    fn can_apply_history(&self, direction: HistoryDirection) -> bool {
+        match self {
+            EditingContext::TextControl(element) => {
+                let element = element.text_control_element();
+                let input = element.text_input();
+                !element.is_read_only_or_disabled() &&
+                    match direction {
+                        HistoryDirection::Undo => input.can_undo(),
+                        HistoryDirection::Redo => input.can_redo(),
+                    }
             },
+            EditingContext::Document(document) => document
+                .editing_host_in_use()
+                .is_some_and(|host| document.editing_history().can_apply(&host, direction)),
         }
     }
 
@@ -669,8 +882,11 @@ impl EditingContext {
                     .text_control_element()
                     .remove_the_contents_of_the_selection(cx);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            // Cambio local de Oxido.
+            EditingContext::Document(document) => {
+                let mut edit = UserEdit::new(InputEventType::DeleteByCut, None);
+                edit.fires_beforeinput = false;
+                document.finish_user_edit(cx, CommandName::Delete, DOMString::new(), edit);
             },
         }
     }
@@ -681,7 +897,23 @@ impl EditingContext {
             EditingContext::TextControl(element) => element
                 .text_control_element()
                 .fire_beforeinput_event(cx, None, InputEventType::DeleteByCut),
-            EditingContext::Document(..) => false,
+            // Cambio local de Oxido.
+            EditingContext::Document(document) => {
+                let Some(host) = document.editing_host_in_use() else {
+                    return true;
+                };
+                let mut edit = UserEdit::new(InputEventType::DeleteByCut, None);
+                edit.target = document
+                    .selection()
+                    .and_then(|selection| selection.composed_positions());
+                !document.fire_input_event(
+                    cx,
+                    atom!("beforeinput"),
+                    &host,
+                    CommandName::Cut,
+                    Some(&edit),
+                )
+            },
         }
     }
 
@@ -713,8 +945,21 @@ impl EditingContext {
                     .text_control_element()
                     .insert_content(cx, text_content);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            // Cambio local de Oxido: los avisos de antes y de después van aquí, con lo que se pega.
+            EditingContext::Document(document) => {
+                let text = text_content.replace("\r\n", "\n").replace('\r', "\n");
+                let value = DOMString::from(text);
+                let mut store = DragDataStore::new();
+                let _ = store.add(Kind::Text {
+                    data: value.clone(),
+                    type_: DOMString::from_static("text/plain"),
+                });
+                store.set_mode(Mode::ReadOnly);
+                let data_transfer =
+                    DataTransfer::new(cx, document.window(), Rc::new(RefCell::new(Some(store))));
+                let mut edit = UserEdit::new(InputEventType::InsertFromPaste, None);
+                edit.data_transfer = Some(&data_transfer);
+                document.finish_user_edit(cx, CommandName::InsertText, value, edit);
             },
         }
     }
@@ -738,9 +983,10 @@ impl EditingContext {
                 let Some(selection) = document.GetSelection(cx) else {
                     return;
                 };
+                // Cambio local de Oxido: dentro de una zona editable, solo lo que hay en ella.
                 if let Some(node) = document
-                    .GetBody()
-                    .map(DomRoot::upcast::<Node>)
+                    .editing_host_in_use()
+                    .or_else(|| document.GetBody().map(DomRoot::upcast::<Node>))
                     .or_else(|| document.GetDocumentElement().map(DomRoot::upcast::<Node>))
                 {
                     let _ = selection.SelectAllChildren(cx, &node);
@@ -816,6 +1062,35 @@ pub(crate) fn editing_action_from_keyboard_event(
         .shortcut(CMD_OR_CONTROL, 'V', || {
             Some(EditingAction::Clipboard(ClipboardAction::Paste))
         })
+        // Cambio local de Oxido: deshacer, rehacer y los atajos de siempre de Windows.
+        .shortcut(CMD_OR_CONTROL, 'Z', || Some(EditingAction::Undo))
+        .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'Z', || {
+            Some(EditingAction::Redo)
+        })
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            CMD_OR_CONTROL,
+            'Y',
+            || Some(EditingAction::Redo),
+        )
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            Modifiers::SHIFT,
+            Key::Named(NamedKey::Delete),
+            || Some(EditingAction::Clipboard(ClipboardAction::Cut)),
+        )
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            CMD_OR_CONTROL,
+            Key::Named(NamedKey::Insert),
+            || Some(EditingAction::Clipboard(ClipboardAction::Copy)),
+        )
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            Modifiers::SHIFT,
+            Key::Named(NamedKey::Insert),
+            || Some(EditingAction::Clipboard(ClipboardAction::Paste)),
+        )
         // TODO: Figure out if the bit about Option+Enter works and whether or not this
         //       ends up providing the correct behavior on Mac. (i.e. whether or not
         //       Shift should be accepted in addition to Option.)
@@ -961,8 +1236,36 @@ pub(crate) fn editing_action_from_keyboard_event(
                 update_selection,
             ))
         })
+        // Cambio local de Oxido: al principio o al final de todo el texto.
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            Modifiers::CONTROL,
+            Key::Named(NamedKey::Home),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Backward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        .optional_shortcut(
+            !cfg!(target_os = "macos"),
+            Modifiers::CONTROL,
+            Key::Named(NamedKey::End),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Forward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
         .shortcut(Modifiers::empty(), Key::Named(NamedKey::Delete), || {
-            Some(EditingAction::Delete)
+            Some(EditingAction::Delete(EditingMotion::Grapheme))
+        })
+        .shortcut(ALT_OR_CONTROL, Key::Named(NamedKey::Delete), || {
+            Some(EditingAction::Delete(EditingMotion::Word))
         })
         .shortcut(Modifiers::empty(), Key::Named(NamedKey::Backspace), || {
             Some(EditingAction::Backspace(EditingMotion::Grapheme))

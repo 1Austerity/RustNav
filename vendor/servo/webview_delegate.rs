@@ -10,7 +10,7 @@ use embedder_traits::{
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
     ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
     FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
-    NewWebViewDetails, Notification, PermissionFeature, PrintCommand, PrintLayout, PromptResponse, RgbColor, ScreenGeometry,
+    NewWebViewDetails, Notification, PermissionFeature, PointerLockId, PrintCommand, PrintLayout, PromptResponse, RgbColor, ScreenGeometry,
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
     WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
@@ -1056,6 +1056,23 @@ pub trait WebViewDelegate {
     /// Cambio local de Oxido: la página ha empezado una descarga. Si se suelta sin leerla
     /// entera, se cancela.
     fn request_download(&self, _webview: WebView, _download: Download) {}
+
+    /// Cambio local de Oxido: la página quiere capturar el ratón, y dice si el usuario acaba de
+    /// pulsar algo en ella. Para dárselo hay que devolver un número que no se haya usado en este
+    /// [`WebView`], mandarle lo que se mueva con [`MouseMoveEvent::new_locked`] y, si se le quita,
+    /// avisarla con [`WebView::notify_pointer_lock_lost`].
+    ///
+    /// [`MouseMoveEvent::new_locked`]: crate::MouseMoveEvent::new_locked
+    fn request_pointer_lock(
+        &self,
+        _webview: WebView,
+        _user_gesture: bool,
+    ) -> Option<PointerLockId> {
+        None
+    }
+
+    /// Cambio local de Oxido: la página ya no necesita el ratón.
+    fn notify_pointer_lock_released(&self, _webview: WebView, _lock: PointerLockId) {}
 
     /// Cambio local de Oxido: este documento de la página pide que lo impriman. Hay que contestar
     /// con [`WebView::print`]: [`PrintCommand::Prepare`] o, si no se imprime,

@@ -2000,6 +2000,24 @@ impl ScriptThread {
                     window.handle_print_command(cx, command, is_root);
                 }
             },
+            ScriptThreadMessage::SetFramePolicy(pipeline_id, policy) => {
+                let mut loads = self.incomplete_loads.borrow_mut();
+                if let Some(load) = loads.iter_mut().find(|load| load.pipeline_id == pipeline_id) {
+                    load.frame_policy = Some(policy);
+                }
+            },
+            ScriptThreadMessage::FrameFullscreen(pipeline_id, change) => {
+                let document = self.documents.borrow().find_document(pipeline_id);
+                if let Some(document) = document {
+                    fullscreen_frames::handle_change(cx, &document, change);
+                }
+            },
+            ScriptThreadMessage::PointerLockLost(pipeline_id, lock) => {
+                let document = self.documents.borrow().find_document(pipeline_id);
+                if let Some(document) = document {
+                    document.event_handler().handle_pointer_lock_lost(lock);
+                }
+            },
             ScriptThreadMessage::ExitFullScreen(pipeline_id) => {
                 self.handle_exit_fullscreen(cx, pipeline_id)
             },
@@ -3866,7 +3884,10 @@ impl ScriptThread {
         // <https://w3c.github.io/webappsec-permissions-policy/#create-from-response>
         let origin = document.origin().immutable().clone();
         let inherited_policy = match incomplete.parent_info {
-            Some(_) => fullscreen_frames::policy_for(incomplete.browsing_context_id, &origin),
+            Some(_) => incomplete
+                .frame_policy
+                .as_ref()
+                .map_or_else(PermissionsPolicy::nothing, |policy| policy.for_document(&origin)),
             None => PermissionsPolicy::default(),
         };
         document.set_permissions_policy(

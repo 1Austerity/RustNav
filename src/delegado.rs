@@ -12,7 +12,7 @@ use servo::{
     EmbedderControlId, GamepadDelegate, GamepadHapticEffectRequest,
     GamepadHapticEffectRequestType, GamepadHapticEffectType, LoadStatus, MediaSessionEvent, NavigationRequest, Notification,
     OffscreenRenderingContext, UserContentManager,
-    PermissionRequest, PipelineId, PrintLayout, RenderingContext, ServoDelegate, WebResourceLoad, WebResourceResponse,
+    PermissionRequest, PipelineId, PointerLockId, PrintLayout, RenderingContext, ServoDelegate, WebResourceLoad, WebResourceResponse,
     WebView, WebViewDelegate, WebViewId,
 };
 use url::Url;
@@ -20,6 +20,7 @@ use winit::window::Window;
 
 use crate::bloqueador::Bloqueador;
 use crate::direccion;
+use crate::raton::Captura;
 
 pub enum Aviso {
     Titulo(WebViewId),
@@ -61,6 +62,7 @@ pub struct Delegado {
     /// Último clic o tecla del usuario y la página que lo recibió; cada gesto
     /// autoriza una sola acción de esa misma página.
     pub gesto: Cell<Option<(WebViewId, Instant)>>,
+    pub captura: RefCell<Captura>,
     /// Última vez que avanzó un vídeo o una canción en cada página.
     pub reproduciendo: RefCell<Vec<(WebViewId, Instant)>>,
 }
@@ -124,6 +126,9 @@ impl WebViewDelegate for Delegado {
         {
             self.gesto.set(None);
         }
+        if matches!(estado, LoadStatus::Started) {
+            self.captura.borrow_mut().olvidar(vista.id());
+        }
         self.avisar(Aviso::Carga(vista.id(), estado));
     }
 
@@ -136,6 +141,26 @@ impl WebViewDelegate for Delegado {
     }
 
     fn notify_cursor_changed(&self, _: WebView, _: servo::Cursor) {
+        self.ventana.request_redraw();
+    }
+
+    fn request_pointer_lock(&self, vista: WebView, gesto: bool) -> Option<PointerLockId> {
+        // Una pestaña que no se ve no puede quitárselo a la que sí.
+        if !vista.focused() {
+            return None;
+        }
+        // Otro marco de la página podía tenerlo ya, y ha de saber que lo pierde.
+        let anterior = self.captura.borrow().duena();
+        let turno = self.captura.borrow_mut().pedir(vista.id(), gesto)?;
+        if let Some((_, anterior)) = anterior.filter(|(duena, _)| *duena == vista.id()) {
+            vista.notify_pointer_lock_lost(anterior);
+        }
+        self.ventana.request_redraw();
+        Some(turno)
+    }
+
+    fn notify_pointer_lock_released(&self, vista: WebView, turno: PointerLockId) {
+        self.captura.borrow_mut().soltar(vista.id(), turno);
         self.ventana.request_redraw();
     }
 
@@ -161,6 +186,7 @@ impl WebViewDelegate for Delegado {
     }
 
     fn notify_crashed(&self, vista: WebView, motivo: String, _: Option<String>) {
+        self.captura.borrow_mut().olvidar(vista.id());
         self.avisar(Aviso::Fallo(vista.id(), motivo));
     }
 

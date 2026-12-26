@@ -108,6 +108,12 @@ impl MutationObserver {
     ) where
         F: FnOnce() -> Mutation<'a>,
     {
+        // Cambio local de Oxido: lo que cambia una orden de edición se apunta para deshacerlo.
+        let document = target.owner_doc();
+        if document.editing_history().is_recording() {
+            document.editing_history().record(target, &attr_type);
+        }
+
         if !target.global().as_window().get_exists_mut_observer() {
             return;
         }

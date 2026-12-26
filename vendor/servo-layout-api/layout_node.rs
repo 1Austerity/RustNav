@@ -197,6 +197,14 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// strut height during layout to ensure that empty `<input>` fields render properly.
     fn text_node_needs_caret_placeholder(&self) -> bool;
 
+    /// Cambio local de Oxido: si el cursor está en la línea vacía de este elemento, que es un `<br>` o
+    /// una zona editable sin nada dentro.
+    fn has_caret_on_empty_line(&self) -> bool;
+
+    /// Cambio local de Oxido: si este elemento ocupa una línea aunque no tenga nada dentro, para que
+    /// se vea dónde escribir.
+    fn has_line_when_empty(&self) -> bool;
+
     /// If this is an image element, returns its URL. If this is not an image element, fails.
     fn image_url(&self) -> Option<ServoUrl>;
 

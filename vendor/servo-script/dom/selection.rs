@@ -5,9 +5,12 @@
 use std::cell::{Cell, LazyCell};
 use std::cmp::Ordering;
 
+use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
+use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
+use embedder_traits::{EditingDirection, ModifySelection};
 use js::context::{JSContext, NoGC};
 use layout_api::QueryMsg;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,26 +24,33 @@ use servo_base::text::{
 
 use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::codegen::Bindings::SelectionBinding::{
     GetComposedRangesOptions, SelectionMethods,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayoutOptional};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::caret_text::{CaretMotion, CaretText, caret_rect_of_position};
 use crate::dom::comparator::compare_dom_positions;
 use crate::dom::document::Document;
 use crate::dom::eventtarget::EventTarget;
-use crate::dom::iterators::{PrePostIteration, UnrootedFollowingFlatTreeNodesTraversal};
+use crate::dom::iterators::{
+    PrePostIteration, ShadowIncluding, UnrootedFollowingFlatTreeNodesTraversal,
+};
 use crate::dom::range::Range;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionBoundary, SelectionRange};
 use crate::dom::staticrange::StaticRange;
 use crate::dom::traversal::FlatTreeForSelectionNoGcTraversal;
-use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement, ShadowRoot};
+use crate::dom::types::{HTMLBRElement, HTMLInputElement, HTMLTextAreaElement, ShadowRoot};
+use crate::dom::window::scrolling_box::ScrollAxisState;
 use crate::dom::{
     CharacterData, Element, FlatTreeParent, Node, NodeDamage, NodeFlags, NodeTraits, StartOrEnd,
 };
@@ -89,6 +99,13 @@ pub(crate) struct Selection {
     /// Whether or not this [`Selection`] needs to remark DOM nodes with selection flags
     /// after a change to its underlying [`Range`].
     visible_selection_dirty: Cell<bool>,
+    /// Cambio local de Oxido: la columna a la que vuelve el cursor al cruzar líneas más cortas.
+    /// Solo vale mientras se siga subiendo o bajando.
+    #[no_trace]
+    caret_column: Cell<Option<Au>>,
+    /// Cambio local de Oxido: el elemento de la línea vacía en la que está el cursor: un `<br>`, o una
+    /// zona editable sin nada dentro.
+    empty_line_with_caret: MutNullableDom<Node>,
 }
 
 impl Selection {
@@ -103,6 +120,8 @@ impl Selection {
             direction: Cell::new(Direction::Directionless),
             has_scheduled_selectionchange_event: Cell::new(false),
             visible_selection_dirty: Cell::new(false),
+            caret_column: Cell::new(None),
+            empty_line_with_caret: MutNullableDom::new(None),
         }
     }
 
@@ -228,6 +247,7 @@ impl Selection {
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn set_range(&self, _no_gc: &NoGC, new_range: Option<SelectionRange>) -> bool {
+        self.caret_column.set(None);
         let changed;
         {
             let mut range = self.range.borrow_mut();
@@ -362,6 +382,38 @@ impl Selection {
             self.paints_caret.get(),
         );
         self.set_visible_range(no_gc, flat_tree_selection);
+        self.update_empty_line_with_caret(no_gc);
+    }
+
+    /// Cambio local de Oxido: una línea vacía no tiene texto en el que pintar el cursor, solo un
+    /// `<br>` o ni eso. Al entrar en ella o salir se vuelve a maquetar ese elemento.
+    fn update_empty_line_with_caret(&self, no_gc: &NoGC) {
+        let current = self
+            .range
+            .borrow()
+            .as_ref()
+            .filter(|_| self.paints_caret.get())
+            .and_then(|range| {
+                let container = &range.start.container;
+                if container.is::<HTMLBRElement>() ||
+                    (container.is::<Element>() && container.children_count() == 0)
+                {
+                    return Some(container.as_rooted());
+                }
+                container
+                    .children_unrooted(no_gc)
+                    .nth(range.start.offset as usize)
+                    .filter(|child| child.is::<HTMLBRElement>())
+                    .map(|child| child.as_rooted())
+            });
+        let previous = self.empty_line_with_caret.get();
+        if previous == current {
+            return;
+        }
+        self.empty_line_with_caret.set(current.as_deref());
+        for node in previous.iter().chain(current.iter()) {
+            node.dirty(no_gc, NodeDamage::ContentOrHeritage);
+        }
     }
 
     fn should_paint_caret(&self, range: &SelectionRange, no_gc: &NoGC) -> bool {
@@ -534,6 +586,142 @@ impl Selection {
         Some(RootedSelectionBoundary::new_with_utf16_offset(
             container, offset,
         ))
+    }
+
+    /// Cambio local de Oxido: el extremo que se mueve.
+    pub(crate) fn composed_focus_position(&self) -> Option<RootedSelectionBoundary> {
+        let range = self.range.borrow();
+        let range = range.as_ref()?;
+        Some(match self.direction.get() {
+            Direction::Forwards => range.end.rooted(),
+            _ => range.start.rooted(),
+        })
+    }
+
+    /// Cambio local de Oxido: el principio y el final de lo elegido.
+    pub(crate) fn composed_positions(
+        &self,
+    ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
+        let range = self.range.borrow();
+        let range = range.as_ref()?;
+        Some((range.start.rooted(), range.end.rooted()))
+    }
+
+    /// Cambio local de Oxido: por dónde se puede mover el cursor desde un sitio: la zona editable en
+    /// la que está o, si no se puede escribir, la página.
+    fn caret_scope(&self, position: &RootedSelectionBoundary) -> DomRoot<Node> {
+        let container = &position.container;
+        container.editing_host_of().unwrap_or_else(|| {
+            self.document
+                .GetBody()
+                .map(DomRoot::upcast::<Node>)
+                .filter(|body| body.is_inclusive_ancestor_of(container))
+                .unwrap_or_else(|| container.GetRootNode(&GetRootNodeOptions { composed: false }))
+        })
+    }
+
+    /// Cambio local de Oxido: mueve el cursor, o el extremo de la selección con `ModifySelection::Yes`.
+    /// Devuelve `false` si no hay por dónde moverse.
+    pub(crate) fn move_focus(
+        &self,
+        cx: &mut JSContext,
+        motion: CaretMotion,
+        direction: EditingDirection,
+        modify: ModifySelection,
+    ) -> bool {
+        let Some(mut origin) = self.composed_focus_position() else {
+            return false;
+        };
+        // Sin mayúsculas, un trozo elegido se deja por el lado hacia el que se va.
+        let leaves_range = modify == ModifySelection::No && !self.collapsed();
+        if leaves_range && let Some(range) = self.range.borrow().as_ref() {
+            origin = match direction {
+                EditingDirection::Forward => range.end.rooted(),
+                EditingDirection::Backward => range.start.rooted(),
+            };
+        }
+
+        let scope = self.caret_scope(&origin);
+        let Some((text, index)) = CaretText::new(cx, &scope, origin) else {
+            return false;
+        };
+        let mut column = self.caret_column.get();
+        let target = if leaves_range && motion == CaretMotion::Character {
+            index
+        } else {
+            let window = self.document.window();
+            // Algo menos que la ventana, para que la última línea leída siga a la vista.
+            let page_height = Au::from_px(window.InnerHeight()).scale_by(0.875);
+            text.move_from(cx, index, motion, direction, &mut column, page_height)
+        };
+        let Some(position) = text.dom_position(target) else {
+            return false;
+        };
+        match modify {
+            ModifySelection::Yes => self.collapse_or_extend_to_dom_position(cx, &position),
+            ModifySelection::No => self.collapse_to_dom_position(cx, &position),
+        }
+        if matches!(motion, CaretMotion::Line | CaretMotion::Page) {
+            self.caret_column.set(column);
+        }
+        true
+    }
+
+    /// Cambio local de Oxido: lo que borra una pulsación, sin borrarlo. El segundo valor dice si hay
+    /// que elegir ese trozo antes de borrar, porque la orden normal solo quita media letra o no sabe
+    /// saltar una palabra o un elemento entero.
+    pub(crate) fn deletion_target(
+        &self,
+        cx: &mut JSContext,
+        direction: EditingDirection,
+        by_word: bool,
+    ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary, bool)> {
+        let origin = self.composed_focus_position()?;
+        let scope = origin.container.editing_host_of()?;
+        let (text, index) = CaretText::new(cx, &scope, origin)?;
+        let motion = if by_word {
+            CaretMotion::WordByKeyboard
+        } else {
+            CaretMotion::Character
+        };
+        let target = text.move_from(cx, index, motion, direction, &mut None, Au(0));
+        let (start, end) = (index.min(target), index.max(target));
+        let (start_position, end_position) = text.dom_positions_around(start, end)?;
+        // Unir dos párrafos lo hace mejor la orden normal, que sabe de listas y de citas.
+        let selects = start != end && text.is_within_line(start, end) &&
+            (by_word || text.needs_selection_to_delete(start, end));
+        Some((start_position, end_position, selects))
+    }
+
+    /// Cambio local de Oxido: desplaza la página lo justo para que se vea el cursor.
+    pub(crate) fn scroll_focus_into_view(&self, cx: &mut JSContext) {
+        let Some(focus) = self.composed_focus_position() else {
+            return;
+        };
+        let Some(rect) = caret_rect_of_position(cx, &focus) else {
+            return;
+        };
+        let Some(element) = focus
+            .container
+            .inclusive_ancestors(ShadowIncluding::Yes)
+            .find_map(DomRoot::downcast::<Element>)
+        else {
+            return;
+        };
+        let origin = element
+            .upcast::<Node>()
+            .content_box(cx)
+            .unwrap_or_default()
+            .origin;
+        let nearest = ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest);
+        element.scroll_into_view_with_options(
+            cx,
+            ScrollBehavior::Instant,
+            nearest,
+            nearest,
+            None,
+            Some(rect.translate(-origin.to_vector())),
+        );
     }
 
     /// <https://w3c.github.io/selection-api/#dfn-anchor>
@@ -1370,6 +1558,60 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         Ok(())
     }
 
+    /// Cambio local de Oxido: <https://w3c.github.io/selection-api/#dom-selection-modify>
+    fn Modify(
+        &self,
+        cx: &mut JSContext,
+        alter: DOMString,
+        direction: DOMString,
+        granularity: DOMString,
+    ) {
+        let modify = match_ignore_ascii_case! { &alter.str(),
+            "move" => ModifySelection::No,
+            "extend" => ModifySelection::Yes,
+            _ => return,
+        };
+        let right_to_left = || {
+            self.composed_focus_position()
+                .and_then(|focus| {
+                    focus
+                        .container
+                        .inclusive_ancestors(ShadowIncluding::Yes)
+                        .find_map(DomRoot::downcast::<Element>)
+                })
+                .and_then(|element| element.style_without_reflow())
+                .is_some_and(|style| !style.writing_mode.is_bidi_ltr())
+        };
+        let direction = match_ignore_ascii_case! { &direction.str(),
+            "forward" => EditingDirection::Forward,
+            "backward" => EditingDirection::Backward,
+            "right" => if right_to_left() {
+                EditingDirection::Backward
+            } else {
+                EditingDirection::Forward
+            },
+            "left" => if right_to_left() {
+                EditingDirection::Forward
+            } else {
+                EditingDirection::Backward
+            },
+            _ => return,
+        };
+        let motion = match_ignore_ascii_case! { &granularity.str(),
+            "character" => CaretMotion::Character,
+            "word" => CaretMotion::Word,
+            "sentence" => CaretMotion::Sentence,
+            "line" => CaretMotion::Line,
+            "paragraph" => CaretMotion::Paragraph,
+            "lineboundary" => CaretMotion::LineBoundary,
+            "sentenceboundary" => CaretMotion::SentenceBoundary,
+            "paragraphboundary" => CaretMotion::ParagraphBoundary,
+            "documentboundary" => CaretMotion::DocumentBoundary,
+            _ => return,
+        };
+        self.move_focus(cx, motion, direction, modify);
+    }
+
     /// <https://w3c.github.io/selection-api/#dom-selection-deletecontents>
     fn DeleteFromDocument(&self, cx: &mut JSContext) -> ErrorResult {
         // > The method must invoke deleteContents() on this's range if this is not empty
@@ -1492,6 +1734,13 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
 impl<'dom> LayoutDom<'dom, Selection> {
     pub(crate) fn range_for_layout(&self) -> Option<AtomicRef<'dom, SelectionRange>> {
         AtomicRef::filter_map(self.unsafe_get().visible_range.borrow(), Option::as_ref)
+    }
+
+    /// Cambio local de Oxido: si el cursor está en la línea vacía de este elemento.
+    #[expect(unsafe_code)]
+    pub(crate) fn caret_is_on_empty_line_of(&self, node: LayoutDom<'dom, Node>) -> bool {
+        let element = unsafe { self.unsafe_get().empty_line_with_caret.to_layout() };
+        element.is_some_and(|element| element == node)
     }
 
     pub(crate) fn paints_caret_for_layout(&self) -> bool {

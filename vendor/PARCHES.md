@@ -7,31 +7,47 @@ Archivos sin explicar: 0.
 
 | Librería | Versión | Archivos | Líneas |
 |---|---|---|---|
+| [ipc-channel](#ipc-channel) | 0.23.2 | 10 | +1472 −948 |
 | [mozangle](#mozangle) | 0.7.1 | 5 | +50 −4 |
-| [servo](#servo) | 0.9.0 | 5 | +92 −4 |
+| [servo](#servo) | 0.9.0 | 5 | +167 −22 |
 | [servo-canvas](#servo-canvas) | 0.9.0 | 8 | +1038 −381 |
 | [servo-canvas-traits](#servo-canvas-traits) | 0.9.0 | 2 | +221 −7 |
-| [servo-constellation](#servo-constellation) | 0.9.0 | 3 | +237 −21 |
-| [servo-constellation-traits](#servo-constellation-traits) | 0.9.0 | 1 | +3 −1 |
+| [servo-constellation](#servo-constellation) | 0.9.0 | 6 | +436 −43 |
+| [servo-constellation-traits](#servo-constellation-traits) | 0.9.0 | 3 | +463 −1 |
 | [servo-default-resources](#servo-default-resources) | 0.9.0 | 3 | +19 −9 |
-| [servo-embedder-traits](#servo-embedder-traits) | 0.9.0 | 1 | +41 −0 |
+| [servo-embedder-traits](#servo-embedder-traits) | 0.9.0 | 3 | +94 −3 |
 | [servo-fonts](#servo-fonts) | 0.9.0 | 5 | +180 −23 |
-| [servo-layout](#servo-layout) | 0.9.0 | 43 | +7287 −891 |
-| [servo-layout-api](#servo-layout-api) | 0.9.0 | 2 | +52 −2 |
-| [servo-media-audio](#servo-media-audio) | 0.9.0 | 14 | +777 −24 |
+| [servo-layout](#servo-layout) | 0.9.0 | 45 | +7345 −892 |
+| [servo-layout-api](#servo-layout-api) | 0.9.0 | 3 | +64 −2 |
+| [servo-media-audio](#servo-media-audio) | 0.9.0 | 14 | +784 −30 |
 | [servo-net](#servo-net) | 0.9.0 | 11 | +1080 −145 |
 | [servo-net-traits](#servo-net-traits) | 0.9.0 | 3 | +73 −1 |
 | [servo-paint](#servo-paint) | 0.9.0 | 4 | +81 −7 |
 | [servo-paint-api](#servo-paint-api) | 0.9.0 | 2 | +81 −4 |
-| [servo-script](#servo-script) | 0.9.0 | 192 | +20385 −2840 |
-| [servo-script-bindings](#servo-script-bindings) | 0.9.0 | 77 | +1511 −186 |
-| [servo-script-traits](#servo-script-traits) | 0.9.0 | 1 | +4 −1 |
+| [servo-script](#servo-script) | 0.9.0 | 210 | +23298 −3033 |
+| [servo-script-bindings](#servo-script-bindings) | 0.9.0 | 78 | +1518 −186 |
+| [servo-script-traits](#servo-script-traits) | 0.9.0 | 1 | +25 −1 |
 | [servo-storage](#servo-storage) | 0.9.0 | 6 | +1256 −387 |
 | [servo-storage-traits](#servo-storage-traits) | 0.9.0 | 5 | +266 −23 |
 | [servo-wakelock](#servo-wakelock) | 0.9.0 | 1 | +31 −7 |
 | [servo-webgl](#servo-webgl) | 0.9.0 | 1 | +209 −0 |
 | [stylo](#stylo) | 0.25.0 | 19 | +1100 −156 |
 | [stylo_atoms](#stylo_atoms) | 0.25.0 | 1 | +14 −0 |
+
+## ipc-channel
+
+| Archivo | Líneas | Primer motivo |
+|---|---|---|
+| `.github/workflows/main.yml` | +0 −94 | Borrado |
+| `.gitignore` | +0 −6 | Borrado |
+| `Cargo.toml` | +10 −42 | `serde` y `static_assertions` son de las pruebas |
+| `src/ipc.rs` | +37 −0 | Arranca un proceso que no podrá abrir ningún otro, y devuelve el canal para hablarle |
+| `src/platform/mod.rs` | +3 −0 | Procesos que no pueden abrir otros (ver windows/broker.rs) |
+| `src/platform/test.rs` | +1 −4 | En Windows ya no falla, porque lo recoge quien lee el mensaje |
+| `src/platform/windows/broker.rs` (nuevo) | +706 −0 | El navegador guarda y reparte los accesos que viajan entre procesos |
+| `src/platform/windows/mod.rs` | +254 −317 | Lleva resguardos, no identificadores |
+| `src/platform/windows/tests.rs` | +439 −479 | El reparto de accesos que hace el navegador (ver broker.rs) |
+| `src/test.rs` | +22 −6 | El proceso hijo toma su enlace con el padre antes que nada (ver broker.rs) |
 
 ## mozangle
 
@@ -48,10 +64,10 @@ Archivos sin explicar: 0.
 | Archivo | Líneas | Primer motivo |
 |---|---|---|
 | `lib.rs` | +3 −1 | Descargas |
-| `servo.rs` | +18 −0 | Descargas |
+| `servo.rs` | +65 −18 | Descargas |
 | `site_data_manager.rs` | +42 −1 | IndexedDB y `caches`, que comparten sitio y cuota |
-| `webview.rs` | +13 −1 | Un paso de la impresión de la página |
-| `webview_delegate.rs` | +16 −1 | La página ha empezado una descarga |
+| `webview.rs` | +24 −1 | La página pierde la captura del ratón que se le había dado en [`WebViewDelegate::request_pointer_lock`] |
+| `webview_delegate.rs` | +33 −1 | La página ha empezado una descarga |
 
 ## servo-canvas
 
@@ -77,15 +93,20 @@ Archivos sin explicar: 0.
 
 | Archivo | Líneas | Primer motivo |
 |---|---|---|
-| `constellation.rs` | +231 −19 | Una página que se imprime |
+| `constellation.rs` | +352 −23 | Una página que se imprime |
+| `event_loop.rs` | +3 −1 | Con qué proceso acaba cada grupo de páginas, para saber cuáles recargar si se cae |
+| `process_manager.rs` | +41 −9 | En Windows el proceso lo crea ipc-channel, para que no herede nada (ver broker.rs) |
+| `sandboxing.rs` | +31 −8 | En Windows, el proceso de una página recibe su canal al nacer |
 | `session_history.rs` | +4 −2 | La entrada actual es la más cercana de cada lista, la última; antes se cambiaba la más lejana |
-| `tracing.rs` | +2 −0 | La impresión |
+| `tracing.rs` | +5 −0 | La impresión |
 
 ## servo-constellation-traits
 
 | Archivo | Líneas | Primer motivo |
 |---|---|---|
-| `lib.rs` | +3 −1 | Un paso de la impresión de una página |
+| `from_script_message.rs` | +18 −0 | [derive(Clone, Copy, Debug, Deserialize, Serialize)] |
+| `lib.rs` | +6 −1 | La ventana ha soltado el ratón que tenía una de las páginas |
+| `permissions_policy.rs` (nuevo) | +439 −0 | Qué funciones delicadas puede usar cada documento |
 
 ## servo-default-resources
 
@@ -99,7 +120,9 @@ Archivos sin explicar: 0.
 
 | Archivo | Líneas | Primer motivo |
 |---|---|---|
-| `lib.rs` | +41 −0 | Cómo se prepara una página para imprimirla |
+| `embedder_controls.rs` | +4 −0 | Whether or not the element this context menu was activated for was a link |
+| `input_events.rs` | +44 −3 | Cambio local de Oxido |
+| `lib.rs` | +46 −0 | Cómo se prepara una página para imprimirla |
 
 ## servo-fonts
 
@@ -127,15 +150,17 @@ Archivos sin explicar: 0.
 | `display_list/native_control.rs` (nuevo) | +262 −0 | Dibujo de los controles de formulario que la página no ha rediseñado |
 | `display_list/paint_traversal.rs` | +13 −1 | El fondo que rellena el texto, con `background-clip: text` |
 | `display_list/stacking_context.rs` | +150 −32 | La parte de un contenedor con desplazamiento donde se pegan los elementos con `position: sticky`: su tamaño y su relleno, que no se tapa |
+| `dom.rs` | +29 −0 | Lo que se ve de un texto, letra a letra, y de qué parte del nodo sale cada una |
 | `dom_traversal.rs` | +69 −11 | Una imagen rota con texto alternativo se comporta como ese texto, con el icono delante |
 | `flexbox/layout.rs` | +90 −213 | La línea base se midió con los márgenes `auto` a cero |
 | `flow/columns.rs` (nuevo) | +518 −0 | Contenido en varias columnas (`column-count` y `column-width`) |
-| `flow/inline/construct.rs` | +43 −2 | Una primera letra con `float` (la capitular de muchos artículos) es una caja flotante de verdad |
+| `flow/construct.rs` | +17 −0 | Una zona editable vacía tiene la altura de una línea, y en ella el cursor |
+| `flow/inline/construct.rs` | +46 −3 | Una primera letra con `float` (la capitular de muchos artículos) es una caja flotante de verdad |
 | `flow/inline/ellipsis.rs` (nuevo) | +341 −0 | `text-overflow: ellipsis` y `-webkit-line-clamp` |
 | `flow/inline/inline_box.rs` | +2 −8 | El espacio entre líneas no forma parte de la caja (CSS Inline 3, «inline-sizing») |
 | `flow/inline/line.rs` | +6 −3 | Sin el hueco entre líneas, como en los demás navegadores |
 | `flow/inline/mod.rs` | +139 −22 | Cuánto bajan y suben los subíndices y superíndices, respecto al tamaño de letra de su padre |
-| `flow/inline/text_run.rs` | +30 −2 | `overflow-wrap` y `word-break: break-word` |
+| `flow/inline/text_run.rs` | +39 −2 | `overflow-wrap` y `word-break: break-word` |
 | `flow/mod.rs` | +133 −9 | La separación entre la viñeta y el texto |
 | `formatting_contexts.rs` | +99 −3 | Una celda sigue siendo una celda al cambiar su contenido |
 | `fragment_tree/base_fragment.rs` | +20 −1 | Cuánto lo ha movido y acortado el reparto en columnas |
@@ -164,7 +189,8 @@ Archivos sin explicar: 0.
 | Archivo | Líneas | Primer motivo |
 |---|---|---|
 | `layout_damage.rs` | +4 −1 | Ver `ServoRestyleDamage::COMPOSITED` en stylo |
-| `lib.rs` | +48 −1 | Usa el medio `print`, con o sin los fondos, o vuelve a `screen` |
+| `layout_node.rs` | +8 −0 | Si el cursor está en la línea vacía de este elemento, que es un `<br>` o una zona editable sin nada dentro |
+| `lib.rs` | +52 −1 | Los caracteres que pinta este nodo de texto, cada uno con la parte del texto del documento de la que sale |
 
 ## servo-media-audio
 
@@ -181,7 +207,7 @@ Archivos sin explicar: 0.
 | `lib.rs` | +3 −0 | Sin más detalle |
 | `oscillator_node.rs` | +5 −0 | Sin más detalle |
 | `param.rs` | +8 −0 | Los de DynamicsCompressorNode |
-| `render_thread.rs` | +27 −8 | La página ya no tiene este nodo (ver `AudioGraph::release`) |
+| `render_thread.rs` | +34 −14 | La página ya no tiene este nodo (ver `AudioGraph::release`) |
 | `wave_shaper_node.rs` | +15 −3 | Cambio local de Oxido: con cuántos canales se crearon `upsampler` y `downsampler` |
 | `worklet_node.rs` (nuevo) | +311 −0 | El nodo cuyo sonido calcula el código de la página |
 
@@ -229,7 +255,7 @@ Archivos sin explicar: 0.
 
 | Archivo | Líneas | Primer motivo |
 |---|---|---|
-| `Cargo.toml` | +11 −0 | Medidas de los trazos SVG (ya la usaba el motor) |
+| `Cargo.toml` | +9 −0 | Medidas de los trazos SVG (ya la usaba el motor) |
 | `css/stylesheet_loader.rs` | +16 −3 | Cada hoja lleva su permiso de lectura |
 | `dom/abort/abortcontroller.rs` | +2 −1 | Visible para `TaskController`, que hereda de aquí |
 | `dom/abort/abortsignal.rs` | +91 −11 | <https://wicg.github.io/scheduling-apis/#task-handle-abort-steps> |
@@ -262,6 +288,8 @@ Archivos sin explicar: 0.
 | `dom/canvas/2d/canvasrenderingcontext2d.rs` | +115 −2 | Estilos de texto, filtros, degradados cónicos e `isPointInStroke` |
 | `dom/canvas/2d/offscreencanvasrenderingcontext2d.rs` | +115 −2 | Lo mismo que en `canvasrenderingcontext2d.rs` |
 | `dom/canvas/2d/paintrenderingcontext2d.rs` | +34 −1 | Lo mismo que en `canvasrenderingcontext2d.rs` |
+| `dom/caret_text.rs` (nuevo) | +900 −0 | El texto por el que se mueve el cursor, tal como se ve: sin los espacios que no se pintan, con un salto entre bloques y con un hueco por cada imagen o control |
+| `dom/characterdata/characterdata.rs` | +12 −0 | Los caracteres que se pintan, cada uno con la parte del texto de la que sale |
 | `dom/clipboard/clipboard.rs` | +88 −3 | Leer el portapapeles exige preguntar a la persona, y el motor no tiene ese permiso |
 | `dom/clipboard/clipboarditem.rs` | +11 −0 | Lo que haya con este tipo, para `Clipboard.write()` |
 | `dom/css/css.rs` | +10 −2 | Cambia lo que vale esa variable en los estilos ya hechos |
@@ -279,25 +307,33 @@ Archivos sin explicar: 0.
 | `dom/css/mod.rs` | +4 −0 | Declara `csscounterstylerule`, `cssscoperule`, `cssstartingstylerule`, `csscontainerrule` |
 | `dom/css/stylesheet.rs` | +6 −0 | La hoja que importa a esta |
 | `dom/document/animation_manager.rs` | +504 −11 | Las animaciones hechas con `animate()` que están en marcha |
-| `dom/document/document.rs` | +412 −53 | Un desplazamiento suave en marcha |
-| `dom/document/document_event_handler.rs` | +148 −8 | El elemento que ha capturado el ratón, y con qué permiso (ver el módulo `puntero`) |
+| `dom/document/document.rs` | +438 −54 | Un desplazamiento suave en marcha |
+| `dom/document/document_embedder_controls.rs` | +27 −1 | The node that this menu was triggered on |
+| `dom/document/document_event_handler.rs` | +203 −9 | El elemento que ha capturado el ratón, y el número que le ha dado la ventana |
 | `dom/document/document_overlay_handler.rs` | +14 −14 | La lista se corta en las páginas de otro sitio, que se avisan aparte |
 | `dom/document/documentorshadowroot.rs` | +47 −4 | Un `@scope` sin selector vale para el elemento que contiene la hoja |
-| `dom/document/focus.rs` | +148 −0 | Los elementos con `autofocus` que esperan su turno |
-| `dom/document/fullscreen_frames.rs` (nuevo) | +315 −0 | Pantalla completa en marcos de otro sitio |
+| `dom/document/editing.rs` | +334 −31 | `execCommand` avisa a la página sin decirle qué se escribe ni dónde |
+| `dom/document/focus.rs` | +158 −11 | Los elementos con `autofocus` que esperan su turno |
+| `dom/document/fullscreen_frames.rs` (nuevo) | +254 −0 | Pantalla completa en marcos de otro sitio |
 | `dom/document/mod.rs` | +4 −1 | Sin más detalle |
-| `dom/document/permissions_policy.rs` (nuevo) | +386 −0 | Qué funciones delicadas puede usar cada documento |
-| `dom/element/element.rs` | +524 −129 | Vuelve a calcular el estilo del elemento y de todo lo que contiene, sin rehacer las cajas de lo que quede igual |
+| `dom/document/permissions_policy.rs` (nuevo) | +82 −0 | Qué funciones delicadas puede usar cada documento |
+| `dom/element/element.rs` | +557 −130 | Vuelve a calcular el estilo del elemento y de todo lo que contiene, sin rehacer las cajas de lo que quede igual |
 | `dom/encoding/textdecoder.rs` | +3 −2 | Acepta memoria compartida |
 | `dom/encoding/textdecodercommon.rs` | +11 −8 | Acepta memoria compartida, que se copia porque otro hilo puede cambiarla |
 | `dom/encoding/textdecoderstream.rs` | +3 −4 | Si la conversión falla, ya ha dejado puesta su excepción |
 | `dom/encoding/textencoder.rs` | +10 −40 | Una cadena de Rust ya es UTF-8, así que los pasos 3 a 6 son copiar los caracteres enteros que caben |
 | `dom/event/animationplaybackevent.rs` (nuevo) | +97 −0 | <https://drafts.csswg.org/web-animations-1/#animationplaybackevent> |
 | `dom/event/event.rs` | +6 −0 | Un worklet no tiene origen de tiempos |
+| `dom/event/inputevent.rs` | +24 −5 | Lo que se pega en una zona editable |
 | `dom/event/mod.rs` | +1 −0 | Declara `animationplaybackevent` |
 | `dom/event/mouseevent.rs` | +24 −0 | Cuánto se ha movido el ratón |
 | `dom/event/wheelevent.rs` | +28 −0 | En las unidades antiguas una muesca de la rueda son 120, y al revés |
 | `dom/eventsource.rs` | +2 −1 | Una conexión cortada es un error de red, pero aquí hay que volver a conectar |
+| `dom/execcommand/commands/inserttext.rs` | +31 −3 | Parte un texto en trozos que se pueden escribir de una vez: palabras separadas por un solo espacio |
+| `dom/execcommand/contenteditable/range.rs` | +25 −15 | Sin nada impuesto, se compara con lo que tiene el texto |
+| `dom/execcommand/execcommands.rs` | +297 −90 | Cambio local de Oxido: las órdenes que hacen lo mismo que una tecla o que el menú: deshacer, |
+| `dom/execcommand/history.rs` (nuevo) | +579 −0 | Deshacer y rehacer en lo que se edita con `contenteditable` |
+| `dom/execcommand/mod.rs` | +1 −0 | Declara `history` |
 | `dom/fetch/headers.rs` | +14 −0 | Las cabeceras de algo guardado en `caches` |
 | `dom/fetch/request.rs` | +15 −1 | Una petición guardada en `caches` |
 | `dom/fetch/response.rs` | +64 −1 | Una respuesta guardada en `caches` |
@@ -305,16 +341,21 @@ Archivos sin explicar: 0.
 | `dom/html/document_metadata/htmllinkelement.rs` | +9 −0 | <https://html.spec.whatwg.org/multipage/#dom-link-sizes> |
 | `dom/html/document_metadata/htmlstyleelement.rs` | +3 −0 | Dónde está la hoja, para `@scope` sin raíz |
 | `dom/html/embedded_content/htmlcanvaselement.rs` | +52 −10 | Las pistas de `captureStream()` que siguen en marcha |
-| `dom/html/embedded_content/htmliframeelement.rs` | +98 −28 | Lo mismo para `src`, con la dirección ya calculada |
+| `dom/html/embedded_content/htmliframeelement.rs` | +125 −28 | Lo mismo para `src`, con la dirección ya calculada |
 | `dom/html/embedded_content/htmlimageelement.rs` | +101 −4 | Con `loading=lazy`, lo que se descargará cuando la imagen se acerque a la pantalla |
 | `dom/html/embedded_content/htmlmediaelement.rs` | +379 −76 | La fuente por fragmentos conectada, si la hay |
 | `dom/html/embedded_content/htmlvideoelement.rs` | +12 −0 | La imagen es la misma que el vídeo, pero encogida |
 | `dom/html/embedded_content/media_elements/media_frame_renderer.rs` | +2 −1 | El vídeo no es transparente; así se dibuja más rápido |
-| `dom/html/form_controls/htmlinputelement.rs` | +2 −0 | El ancho natural del campo depende de `size` |
+| `dom/html/form_controls/htmlinputelement.rs` | +20 −3 | Avisa con `change` de lo que el usuario ha escrito, una sola vez, al salir del campo o al pulsar Intro |
 | `dom/html/form_controls/htmlselectelement.rs` | +176 −13 | Medidas de los demás navegadores |
-| `dom/html/form_controls/htmltextareaelement.rs` | +2 −1 | `cols` también cambia las medidas |
+| `dom/html/form_controls/htmltextareaelement.rs` | +23 −2 | Avisa con `change` de lo que el usuario ha escrito, una sola vez, al salir del campo |
 | `dom/html/form_controls/input_type/file_input_type.rs` | +5 −4 | En español |
 | `dom/html/form_controls/input_type/range_input_type.rs` | +5 −1 | El tirador no se sale de la barra en los extremos |
+| `dom/html/form_controls/input_type/text_input_widget.rs` | +6 −0 | El nodo con el texto que se ve |
+| `dom/html/form_controls/mod.rs` | +1 −0 | Declara `text_history` |
+| `dom/html/form_controls/text_control.rs` | +98 −3 | El usuario ha cambiado el texto sin escribir, al cortar o al pegar |
+| `dom/html/form_controls/text_history.rs` (nuevo) | +165 −0 | Lo que hace falta para deshacer y rehacer en un campo de texto |
+| `dom/html/form_controls/text_input.rs` | +256 −23 | Lo que se puede deshacer y rehacer |
 | `dom/html/htmlelement.rs` | +16 −8 | Step 1 |
 | `dom/html/interactive/htmldialogelement.rs` | +4 −4 | Step 1 |
 | `dom/html/links/htmlhyperlinkelementutils.rs` | +5 −2 | Descargas (ver download.rs de servo-net) |
@@ -344,9 +385,11 @@ Archivos sin explicar: 0.
 | `dom/media/mod.rs` | +13 −0 | Declara `mediacapabilities`, `mediaencryptedevent`, `mediakeymessageevent`, `blobevent`, `canvascapturemediastreamtrack`, `mediakeys`, `mediakeysession`, `mediakeystatusmap`, `mediakeysystemaccess`, `mediarecorder`, `mediasource`, `sourcebuffer`, `sourcebufferlist` |
 | `dom/media/sourcebuffer.rs` (nuevo) | +451 −0 | <https://w3c.github.io/media-source/#sourcebuffer> |
 | `dom/media/sourcebufferlist.rs` (nuevo) | +88 −0 | <https://w3c.github.io/media-source/#sourcebufferlist> |
-| `dom/mod.rs` | +2 −0 | Declara `scheduling` |
+| `dom/mod.rs` | +3 −0 | Declara `scheduling`, `caret_text` |
+| `dom/mutationobserver/mutationobserver.rs` | +6 −0 | Lo que cambia una orden de edición se apunta para deshacerlo |
 | `dom/navigator/navigator.rs` | +39 −0 | Guarda el mando justo en ese sitio de la lista |
 | `dom/node/customelementregistry.rs` | +13 −13 | Un fallo del motor dentro de esta llamada tiene que seguir su camino |
+| `dom/node/layout_dom.rs` | +26 −1 | Cambio local de Oxido: como en los demás navegadores, solo la zona editable entera, no los |
 | `dom/node/node.rs` | +92 −0 | Marca los elementos que dependen de un hijo añadido, o que se va a quitar, por un selector `:has()` |
 | `dom/performance/performance.rs` | +11 −0 | Los tiempos de red no se guardan hasta acabar la carga, pero las páginas los usan desde sus primeros scripts |
 | `dom/promise/promise.rs` | +37 −33 | Un fallo de Rust no puede atravesar C++; se aparta y se retoma al volver |
@@ -360,6 +403,7 @@ Archivos sin explicar: 0.
 | `dom/scheduling/taskcontroller.rs` (nuevo) | +56 −0 | <https://wicg.github.io/scheduling-apis/#sec-task-controller> |
 | `dom/scheduling/taskprioritychangeevent.rs` (nuevo) | +87 −0 | <https://wicg.github.io/scheduling-apis/#sec-task-priority-change-event> |
 | `dom/scheduling/tasksignal.rs` (nuevo) | +184 −0 | <https://wicg.github.io/scheduling-apis/#sec-task-signal> |
+| `dom/selection.rs` | +252 −3 | La columna a la que vuelve el cursor al cruzar líneas más cortas |
 | `dom/serviceworker/cache.rs` | +463 −198 | El original solo tenía `keys`, y siempre vacío |
 | `dom/serviceworker/cachestorage.rs` | +242 −307 | `match` y `keys`, y cada pregunta al almacén va con su promesa |
 | `dom/servoparser/mod.rs` | +4 −2 | Con la página cortada se enseña lo que ha llegado |
@@ -398,22 +442,22 @@ Archivos sin explicar: 0.
 | `dom/window/scroll_snap.rs` (nuevo) | +789 −0 | <https://drafts.csswg.org/css-scroll-snap-1/> |
 | `dom/window/scrolling_box.rs` | +53 −19 | Un elemento que solo se ve en parte se acaba de mostrar por el lado más cercano |
 | `dom/window/window.rs` | +401 −23 | Ver printing.rs |
-| `dom/window/windowproxy.rs` | +8 −5 | La ventana vive en otro hilo y solo se conocen los nombres de los marcos que están en este, que son justo los del mismo origen que quien pregunta |
+| `dom/window/windowproxy.rs` | +9 −5 | La ventana vive en otro hilo y solo se conocen los nombres de los marcos que están en este, que son justo los del mismo origen que quien pregunta |
 | `dom/workers/dedicatedworkerglobalscope.rs` | +36 −5 | Limpia al terminar el worker, también si ha fallado, igual que hace `SharedWorker` |
 | `dom/workers/workerglobalscope.rs` | +8 −4 | Tareas con prioridad |
 | `dom/worklet/paintworkletglobalscope.rs` | +5 −0 | Un fallo del motor dentro de esta llamada tiene que seguir su camino |
 | `dom/worklet/worklet.rs` | +156 −17 | Una página que ya no está no carga nada |
 | `dom/worklet/workletglobalscope.rs` | +41 −3 | Create a new stack-allocated `WorkletGlobalScope` |
 | `dom/xmlhttprequest/xmlhttprequest.rs` | +3 −1 | La respuesta pasa a ser un error de red, sin cuerpo |
-| `event_loop/script_thread.rs` | +136 −8 | Última vez que una página cambió algo en pantalla |
+| `event_loop/script_thread.rs` | +157 −8 | Última vez que una página cambió algo en pantalla |
 | `event_loop/svg_font.rs` | +33 −42 | Cada dibujo tiene su propia base de fuentes, así que no se puede recordar el identificador de una para la siguiente: el texto desaparecía a partir del segundo dibujo |
 | `event_loop/timers.rs` | +110 −15 | El número que ve la página con `requestIdleCallback` |
 | `fetch/fetch.rs` | +2 −1 | Una respuesta cortada también falla al leerla |
 | `layout_dom/servo_dangerous_style_element.rs` | +88 −15 | Apunta el tamaño de un contenedor y devuelve el que tenía |
 | `layout_dom/servo_dangerous_style_shadow_root.rs` | +6 −0 | Ver `ServoStylesheetInDocument::implicit_scope_root` |
-| `layout_dom/servo_layout_node.rs` | +5 −0 | La dirección con la que se vuelve a crear este nodo con `new` |
-| `messaging.rs` | +19 −0 | La impresión |
-| `navigation.rs` | +29 −6 | Un archivo que abre el usuario, y no una página |
+| `layout_dom/servo_layout_node.rs` | +24 −0 | La dirección con la que se vuelve a crear este nodo con `new` |
+| `messaging.rs` | +22 −0 | La impresión |
+| `navigation.rs` | +34 −6 | Lo que concede a este marco la página que lo contiene |
 | `runtime/job_queue.rs` | +102 −14 | <https://wicg.github.io/scheduling-apis/#sec-patches-html-hostmakejobcallback> |
 | `runtime/script_runtime.rs` | +140 −132 | Un fallo de Rust no puede atravesar C++; se aparta y se retoma al volver |
 | `scripting/module_loading.rs` | +68 −59 | Un fallo del motor dentro de esta llamada tiene que seguir su camino |
@@ -428,7 +472,7 @@ Archivos sin explicar: 0.
 |---|---|---|
 | `buffer_source.rs` | +318 −6 | Si `object` es un `SharedArrayBuffer` o una vista de uno |
 | `build.rs` | +5 −0 | El de `.cargo/config.toml`, si está puesto |
-| `codegen/Bindings.conf` | +121 −12 | Tareas con prioridad |
+| `codegen/Bindings.conf` | +122 −12 | Tareas con prioridad |
 | `codegen/codegen.py` | +37 −14 | Sin [AllowShared], la memoria compartida es siempre un TypeError, también en las uniones (https://webidl.spec.whatwg.org/#es-buffer-source-types) |
 | `interface.rs` | +4 −1 | Hay juegos que usan operaciones atómicas aunque tengan un solo hilo |
 | `webidls/Animatable.webidl` | +4 −2 | Animaciones desde JavaScript |
@@ -484,6 +528,7 @@ Archivos sin explicar: 0.
 | `webidls/MessagePort.webidl` | +2 −1 | También en los procesadores de sonido |
 | `webidls/MouseEvent.webidl` | +5 −0 | Https://w3c.github.io/pointerlock/#extensions-to-the-mouseevent-interface |
 | `webidls/Scheduler.webidl` (nuevo) | +36 −0 | Https://wicg.github.io/scheduling-apis/ |
+| `webidls/Selection.webidl` | +6 −0 | Sin más detalle |
 | `webidls/SourceBuffer.webidl` (nuevo) | +29 −0 | Https://w3c.github.io/media-source/#sourcebuffer |
 | `webidls/SourceBufferList.webidl` (nuevo) | +15 −0 | Https://w3c.github.io/media-source/#sourcebufferlist |
 | `webidls/StyleSheet.webidl` | +2 −1 | La hoja que importa a esta |
@@ -508,7 +553,7 @@ Archivos sin explicar: 0.
 
 | Archivo | Líneas | Primer motivo |
 |---|---|---|
-| `lib.rs` | +4 −1 | Un paso de la impresión de una página |
+| `lib.rs` | +25 −1 | Lo que concede a este marco la página que lo contiene |
 
 ## servo-storage
 

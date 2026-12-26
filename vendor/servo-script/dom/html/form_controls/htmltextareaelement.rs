@@ -173,6 +173,18 @@ impl HTMLTextAreaElement {
         self.update_user_valid_state(cx.no_gc());
     }
 
+    /// Cambio local de Oxido: avisa con `change` de lo que el usuario ha escrito, una sola vez, al
+    /// salir del campo.
+    /// <https://html.spec.whatwg.org/multipage/#event-input-change>
+    pub(crate) fn commit_change_by_user(&self, cx: &mut JSContext) {
+        if !self.changed_by_user_while_focused.take() {
+            return;
+        }
+        self.set_user_validity(cx.no_gc(), true);
+        self.upcast::<EventTarget>()
+            .fire_bubbling_event(cx, atom!("change"));
+    }
+
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
         let event_type = event.upcast::<Event>().type_();
         let document = self.owner_document();
@@ -180,7 +192,6 @@ impl HTMLTextAreaElement {
             document
                 .embedder_controls()
                 .hide_embedder_control_for_element(self.upcast());
-            self.set_user_validity(cx.no_gc(), self.changed_by_user_while_focused.get());
         } else if *event_type == *"focus" {
             // If there is a Document selection collapse it. This isn't really specified
             // and there are quite a few open specification issues about the interaction
@@ -339,6 +350,10 @@ impl TextControlElement for HTMLTextAreaElement {
         self.Value()
     }
 
+    fn multiline_value_node(&self) -> Option<DomRoot<Node>> {
+        self.text_input_widget.borrow().value_node()
+    }
+
     fn is_read_only_or_disabled(&self) -> bool {
         self.ReadOnly() || self.Disabled()
     }
@@ -373,6 +388,11 @@ impl TextControlElement for HTMLTextAreaElement {
             },
             KeyReaction::Nothing => (),
         }
+    }
+
+    fn note_change_by_user(&self) {
+        self.value_dirty.set(true);
+        self.changed_by_user_while_focused.set(true);
     }
 }
 

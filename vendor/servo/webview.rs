@@ -14,7 +14,7 @@ use dpi::PhysicalSize;
 use embedder_traits::{
     ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest, Image,
     InputEvent, InputEventAndId, InputEventId, JSValue, JavaScriptEvaluationError, LoadStatus,
-    MediaSessionActionType, NewWebViewDetails, PrintCommand, ScreenGeometry, ScreenshotCaptureError, Scroll,
+    MediaSessionActionType, NewWebViewDetails, PointerLockId, PrintCommand, ScreenGeometry, ScreenshotCaptureError, Scroll,
     Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Scale, Size2D};
@@ -716,6 +716,17 @@ impl WebView {
         self.servo()
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::ExitFullScreen(self.id()));
+    }
+
+    /// Cambio local de Oxido: la página pierde la captura del ratón que se le había dado en
+    /// [`WebViewDelegate::request_pointer_lock`].
+    pub fn notify_pointer_lock_lost(&self, lock: PointerLockId) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::PointerLockLost(
+                self.id(),
+                lock,
+            ));
     }
 
     /// Cambio local de Oxido: un paso de la impresión de la página.

@@ -40,43 +40,5 @@ pub fn endurecer_proceso() {
     }
 }
 
-/// Quita a este proceso el permiso de escribir en lo del usuario y de abrir otros procesos suyos. No
-/// tiene vuelta atrás. Solo para el estudio del aislamiento.
-#[cfg(all(windows, feature = "procesos"))]
-pub fn bajar_integridad(minimo: bool) {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{
-        CreateWellKnownSid, PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES,
-        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_MANDATORY_LABEL, TokenIntegrityLevel,
-        WinLowLabelSid, WinUntrustedLabelSid,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    const SE_GROUP_INTEGRITY: u32 = 0x20;
-
-    let clase = if minimo { WinUntrustedLabelSid } else { WinLowLabelSid };
-    let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
-    let mut largo = SECURITY_MAX_SID_SIZE;
-    let mut ficha = HANDLE::default();
-    // SAFETY: `sid` y `largo` viven hasta el final, y caben los identificadores más largos.
-    let hecho = unsafe {
-        let sid = PSID(sid.as_mut_ptr().cast());
-        CreateWellKnownSid(clase, None, Some(sid), &mut largo)
-            .and_then(|_| OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut ficha))
-            .and_then(|_| {
-                let etiqueta = TOKEN_MANDATORY_LABEL {
-                    Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY },
-                };
-                SetTokenInformation(
-                    ficha,
-                    TokenIntegrityLevel,
-                    (&raw const etiqueta).cast(),
-                    size_of_val(&etiqueta) as u32 + largo,
-                )
-            })
-    };
-    eprintln!("integridad {}: {hecho:?}", if minimo { "mínima" } else { "baja" });
-}
-
 #[cfg(not(windows))]
 pub fn endurecer_proceso() {}

@@ -158,7 +158,7 @@ use crate::dom::document::animation_manager::AnimationManager;
 use crate::dom::document::fullscreen_frames;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::iframe_collection::IFrameCollection;
-use crate::dom::document::permissions_policy::PermissionsPolicy;
+use crate::dom::document::permissions_policy::{PermissionsPolicy, allows_permission};
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::document::websocket::WebSocket;
 use crate::dom::document_embedder_controls::DocumentEmbedderControls;
@@ -178,6 +178,7 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::execcommand::basecommand::{CommandName, DefaultSingleLineContainerName};
 use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+use crate::dom::execcommand::history::EditingHistory;
 use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
@@ -803,6 +804,13 @@ pub(crate) struct Document {
     /// <https://w3c.github.io/editing/docs/execCommand/#state-override>
     #[no_trace]
     state_override: DomRefCell<FxHashMap<CommandName, bool>>,
+
+    /// Cambio local de Oxido: lo que se puede deshacer en las zonas editables.
+    editing_history: EditingHistory,
+
+    /// Cambio local de Oxido: el texto provisional de una composición (un acento, un emoji o un
+    /// idioma que se escribe eligiendo de una lista), que se sustituye con cada paso.
+    composition_text: DomRefCell<String>,
 
     /// <https://w3c.github.io/editing/docs/execCommand/#value-override>
     #[no_trace]
@@ -2627,6 +2635,8 @@ impl Document {
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
+        // Cambio local de Oxido: el ratón no se queda capturado por una página que se va.
+        self.event_handler().exit_pointer_lock();
         // Step 3-6 If oldDocument's page showing is true:
         if self.page_showing.get() {
             // Set oldDocument's page showing to false.
@@ -3946,9 +3956,11 @@ impl Document {
         // Step 3. If the result of running is feature enabled in document for origin on
         // feature, document, and document's origin is "Enabled", then return true.
         // Step 4. Return false.
-        self.permissions_policy
-            .borrow()
-            .allows_permission(feature, self.origin().immutable())
+        allows_permission(
+            &self.permissions_policy.borrow(),
+            feature,
+            self.origin().immutable(),
+        )
     }
 
     /// Add an [`IntersectionObserver`] to the [`Document`], to be processed in the [`Document`]'s event loop.
@@ -4747,6 +4759,8 @@ impl Document {
             protocol_handler_automation_mode: Default::default(),
             layout_animations_test_enabled: pref!(layout_animations_test_enabled),
             state_override: Default::default(),
+            editing_history: Default::default(),
+            composition_text: Default::default(),
             value_override: Default::default(),
             default_single_line_container_name: Default::default(),
             css_styling_flag: Default::default(),
@@ -5956,6 +5970,16 @@ impl Document {
         self.ever_had_favicon_link.set(value);
     }
 
+    /// Cambio local de Oxido.
+    pub(crate) fn editing_history(&self) -> &EditingHistory {
+        &self.editing_history
+    }
+
+    /// Cambio local de Oxido: cambia el texto provisional de la composición y devuelve el anterior.
+    pub(crate) fn replace_composition_text(&self, text: String) -> String {
+        std::mem::replace(&mut *self.composition_text.borrow_mut(), text)
+    }
+
     /// <https://w3c.github.io/editing/docs/execCommand/#state-override>
     pub(crate) fn state_override(&self, command_name: &CommandName) -> Option<bool> {
         self.state_override.borrow().get(command_name).copied()
@@ -5966,7 +5990,8 @@ impl Document {
         if let Some(state) = state {
             self.state_override.borrow_mut().insert(command_name, state);
         } else {
-            self.value_override.borrow_mut().remove(&command_name);
+            // Cambio local de Oxido: quitaba el otro.
+            self.state_override.borrow_mut().remove(&command_name);
         }
     }
 

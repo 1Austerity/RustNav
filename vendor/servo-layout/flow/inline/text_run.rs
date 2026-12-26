@@ -389,6 +389,8 @@ pub(crate) struct SharedTextRunData {
     /// Whether a caret placeholder should be added for empty text runs or for empty
     /// lines after a forced line break.
     pub needs_caret_placeholder: bool,
+    /// Cambio local de Oxido: si este es el salto de un `<br>` en cuya línea está el cursor.
+    pub has_caret_on_empty_line: bool,
     /// The [`OffsetMap`] used when creating this `TextRun`'s `InlineFormattingContext`. This
     /// is used for mapping between DOM text offsets and layout text offsets (and vice-versa).
     pub offset_map: ArcRefCell<OffsetMap>,
@@ -744,6 +746,13 @@ impl TextRun {
                 // see any content. We don't line break immediately, because we'd like to finish processing
                 // any ongoing inline boxes before ending the line.
                 TextRunItem::LineBreak(caret_placeholder) => {
+                    if self.run_data.has_caret_on_empty_line {
+                        ifc.current_line.caret_placeholder = Some(CaretPlaceholder {
+                            run_data: self.run_data.clone(),
+                            base_fragment_info: self.base_fragment_info,
+                            character_index: Utf32CodeUnits(0),
+                        });
+                    }
                     ifc.defer_forced_line_break_at_character_offset(caret_placeholder);
                 },
                 TextRunItem::Tab {

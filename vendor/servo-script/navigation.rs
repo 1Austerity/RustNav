@@ -30,6 +30,7 @@ use script_bindings::inheritance::Castable;
 use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+use servo_constellation_traits::permissions_policy::FramePolicy;
 use servo_constellation_traits::{
     LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
     TargetSnapshotParams,
@@ -186,6 +187,9 @@ pub(crate) struct InProgressLoad {
     pub(crate) target_snapshot_params: TargetSnapshotParams,
     /// Name of this iframe, if any
     pub(crate) frame_name: Option<String>,
+    /// Cambio local de Oxido: lo que concede a este marco la página que lo contiene.
+    #[no_trace]
+    pub(crate) frame_policy: Option<FramePolicy>,
 }
 
 impl InProgressLoad {
@@ -212,6 +216,7 @@ impl InProgressLoad {
             user_content_manager_id: new_pipeline_info.user_content_manager_id,
             target_snapshot_params: new_pipeline_info.target_snapshot_params,
             frame_name: new_pipeline_info.frame_name,
+            frame_policy: new_pipeline_info.frame_policy,
         }
     }
 

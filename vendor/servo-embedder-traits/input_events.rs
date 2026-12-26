@@ -119,15 +119,19 @@ pub enum ClipboardAction {
 pub enum EditingAction {
     Backspace(EditingMotion),
     Clipboard(ClipboardAction),
-    Delete,
+    Delete(EditingMotion),
     EndComposition(String),
     InsertCompositionText(String),
     InsertNewline,
     InsertParagraph,
     InsertText(String),
     MoveCursor(EditingDirection, EditingMotion, ModifySelection),
+    /// Cambio local de Oxido.
+    Redo,
     SelectAll,
     StartComposition,
+    /// Cambio local de Oxido.
+    Undo,
 }
 
 impl InputEvent {
@@ -284,6 +288,22 @@ pub struct MouseMoveEvent {
     // An internal flag used to avoid refreshing the cursor in response to move
     // events for touch devices since they are simulated in Servo using mouse events.
     pub is_compatibility_event_for_touch: bool,
+    /// Cambio local de Oxido: lo que se ha movido un ratón capturado, que no cambia de sitio.
+    pub locked_movement: Option<LockedMovement>,
+}
+
+/// Cambio local de Oxido: cada captura del ratón tiene un número distinto dentro de su ventana,
+/// para que nadie confunda la suya con otra posterior.
+/// <https://w3c.github.io/pointerlock/>
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub struct PointerLockId(pub u64);
+
+/// Cambio local de Oxido: movimiento, en píxeles de la página, de un ratón capturado.
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct LockedMovement {
+    pub lock: PointerLockId,
+    pub x: i32,
+    pub y: i32,
 }
 
 impl MouseMoveEvent {
@@ -291,14 +311,35 @@ impl MouseMoveEvent {
         Self {
             point,
             is_compatibility_event_for_touch: false,
+            locked_movement: None,
         }
+    }
+
+    /// Cambio local de Oxido: el ratón está capturado, y `point` es donde se capturó.
+    pub fn new_locked(point: WebViewPoint, movement: LockedMovement) -> Self {
+        Self {
+            locked_movement: Some(movement),
+            ..Self::new(point)
+        }
+    }
+
+    /// Cambio local de Oxido: este movimiento sustituye a otro que aún no se había entregado.
+    pub fn replacing(mut self, previous: &Self) -> Self {
+        if let (Some(movement), Some(previous)) =
+            (&mut self.locked_movement, previous.locked_movement) &&
+            movement.lock == previous.lock
+        {
+            movement.x = movement.x.saturating_add(previous.x);
+            movement.y = movement.y.saturating_add(previous.y);
+        }
+        self
     }
 
     #[doc(hidden)]
     pub fn new_compatibility_for_touch(point: WebViewPoint) -> Self {
         Self {
-            point,
             is_compatibility_event_for_touch: true,
+            ..Self::new(point)
         }
     }
 }

@@ -38,6 +38,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
+use crate::dom::document::permissions_policy::frame_policy;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_attribute};
@@ -116,6 +117,9 @@ pub(crate) struct HTMLIFrameElement {
     frozen_name: DomRefCell<Option<TracedDOMString>>,
     /// <https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag>
     iframe_fullscreen_flag: Cell<bool>,
+    /// Cambio local de Oxido: el documento de otro sitio que está a pantalla completa dentro.
+    #[no_trace]
+    fullscreen_contents: Cell<Option<PipelineId>>,
 }
 
 impl HTMLIFrameElement {
@@ -127,6 +131,26 @@ impl HTMLIFrameElement {
     /// <https://fullscreen.spec.whatwg.org/#iframe-fullscreen-flag>
     pub(crate) fn set_iframe_fullscreen_flag(&self, value: bool) {
         self.iframe_fullscreen_flag.set(value);
+    }
+
+    /// Cambio local de Oxido. Ver fullscreen_frames.rs.
+    pub(crate) fn replace_fullscreen_contents(
+        &self,
+        contents: Option<PipelineId>,
+    ) -> Option<PipelineId> {
+        self.fullscreen_contents.replace(contents)
+    }
+
+    /// Cambio local de Oxido: cuenta lo que se concede al marco, que puede estar en otro proceso.
+    fn send_frame_policy(&self) {
+        if let Some(browsing_context_id) = self.browsing_context_id() {
+            self.owner_window().send_to_constellation(
+                ScriptToConstellationMessage::SetFramePolicy(
+                    browsing_context_id,
+                    frame_policy(self),
+                ),
+            );
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
@@ -379,6 +403,7 @@ impl HTMLIFrameElement {
                     user_content_manager_id: window.user_content_manager_id(),
                     target_snapshot_params,
                     frame_name: self.frame_name(),
+                    frame_policy: Some(frame_policy(self)),
                 };
 
                 self.pipeline_id.set(Some(new_pipeline_id));
@@ -701,6 +726,7 @@ impl HTMLIFrameElement {
         self.webview_id.set(Some(webview_id));
         self.browsing_context_id.set(Some(browsing_context_id));
         crate::dom::document::fullscreen_frames::register(self);
+        self.send_frame_policy();
         // Step 8. Initialize the navigable navigable given documentState and parentNavigable.
         self.start_new_pipeline(
             cx,
@@ -785,6 +811,7 @@ impl HTMLIFrameElement {
             lazy_load_resumption_steps: Default::default(),
             pending_navigation: Default::default(),
             iframe_fullscreen_flag: Default::default(),
+            fullscreen_contents: Default::default(),
             frozen_name: Default::default(),
         }
     }
@@ -1216,7 +1243,7 @@ impl VirtualMethods for HTMLIFrameElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         if matches!(&**attr.local_name(), "allow" | "allowfullscreen" | "src" | "srcdoc") {
-            crate::dom::document::fullscreen_frames::register(self);
+            self.send_frame_policy();
         }
         match *attr.local_name() {
             // From <https://html.spec.whatwg.org/multipage/#attr-iframe-sandbox>:

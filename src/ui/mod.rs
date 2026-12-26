@@ -2,11 +2,12 @@
 
 mod barra;
 mod carta;
+mod destino;
 mod dialogos;
 pub mod iconos;
 mod paginas;
 mod paneles;
-mod sitios;
+pub mod sitios;
 pub mod tema;
 
 use std::rc::Rc;
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Color32, ColorImage, CornerRadius, CursorIcon, Frame, Margin, Mesh, Pos2, Rect, Shape, Stroke,
-    StrokeKind, TextureHandle, Ui, pos2, vec2,
+    Ui, vec2,
 };
 use servo::{
     Cursor, EmbedderControlId, OffscreenRenderingContext, PixelFormat, RenderingContext,
@@ -29,8 +30,9 @@ use crate::descargas::{Descarga, Oferta};
 use crate::pestana::{Contenido, Pestana};
 use self::tema::Paleta;
 
-/// Radio de las esquinas de la página dentro de la ventana.
-const RADIO_PAGINA: f32 = 10.0;
+/// Radio de las esquinas de la hoja dentro de la ventana, arriba y abajo.
+const RADIO_ARRIBA: u8 = 8;
+const RADIO_ABAJO: u8 = 5;
 const DURACION_AVISO: Duration = Duration::from_millis(3500);
 
 #[derive(Default)]
@@ -52,22 +54,26 @@ pub struct EstadoUi {
     pub zona_web: Rect,
     puntos_por_pixel: f32,
 
+    /// Lo escrito en el campo de destino.
     direccion: String,
+    /// El campo está desplegado sobre la página.
+    campo_abierto: bool,
+    /// Lo escrito ha cambiado desde que se abrió el campo.
     editando: bool,
     pedir_foco: bool,
     sugerencia: Option<usize>,
-    zona_sugerencias: Option<Rect>,
-    /// Lo que ocupa la barra de direcciones, para colgar de ella las sugerencias.
+    /// De dónde sale el campo o, en la pestaña nueva, dónde está.
     zona_campo: Rect,
+    /// La pestaña activa en la línea de la ventana.
+    hoja: Rect,
 
     busqueda: Option<BarraBusqueda>,
     filtro_pestanas: String,
     enfocar_filtro_pestanas: bool,
     pub iconos: sitios::Iconos,
     fondo: carta::Fondo,
-    logotipo: Option<TextureHandle>,
+    logotipos: carta::Logotipos,
     pub(crate) seccion_ajustes: usize,
-    pub(crate) busqueda_inicio: String,
     pub(crate) filtro: String,
     pub(crate) url_descarga: String,
     /// Descarga que espera el permiso del usuario.
@@ -88,19 +94,19 @@ impl Default for EstadoUi {
             zona_web: Rect::NOTHING,
             puntos_por_pixel: 1.0,
             direccion: String::new(),
+            campo_abierto: false,
             editando: false,
             pedir_foco: false,
             sugerencia: None,
-            zona_sugerencias: None,
             zona_campo: Rect::NOTHING,
+            hoja: Rect::NOTHING,
             busqueda: None,
             filtro_pestanas: String::new(),
             enfocar_filtro_pestanas: false,
             iconos: sitios::Iconos::default(),
             fondo: carta::Fondo::default(),
-            logotipo: None,
+            logotipos: carta::Logotipos::default(),
             seccion_ajustes: 0,
-            busqueda_inicio: String::new(),
             filtro: String::new(),
             url_descarga: String::new(),
             confirmar_descarga: None,
@@ -128,8 +134,8 @@ impl EstadoUi {
     }
 
     pub fn al_cambiar_pestana(&mut self) {
-        self.editando = false;
-        self.sugerencia = None;
+        self.cerrar_campo();
+        self.pedir_foco = false;
         self.busqueda = None;
         self.filtro.clear();
         self.marcador_editado = None;
@@ -146,8 +152,15 @@ impl EstadoUi {
         egui::Popup::open_id(ctx, paneles::id_buscador());
     }
 
-    pub fn soltar_direccion(&mut self, ctx: &egui::Context) {
+    fn cerrar_campo(&mut self) {
+        self.campo_abierto = false;
         self.editando = false;
+        self.sugerencia = None;
+        self.direccion.clear();
+    }
+
+    pub fn soltar_direccion(&mut self, ctx: &egui::Context) {
+        self.cerrar_campo();
         self.pedir_foco = false;
         ctx.memory_mut(|m| m.stop_text_input());
     }
@@ -244,34 +257,43 @@ pub fn dibujar(ui: &mut Ui, c: &mut Contexto) {
     ui.painter()
         .rect_filled(ui.ctx().content_rect(), 0.0, paleta.marco);
 
+    let verticales = c.almacen.ajustes.pestanas_verticales;
+    // Maximizada, la página llega a los bordes, para que la barra de desplazamiento quede en
+    // el límite de la pantalla. Si no, el casco asoma lo justo para poder agarrarlo.
+    let suelta = !c.pantalla_completa && !c.maximizada;
+    let borde = if suelta { 4 } else { 0 };
+    let margen = Margin {
+        left: if verticales { 0 } else { borde },
+        right: borde,
+        top: 0,
+        bottom: borde,
+    };
+    let abajo = if suelta { RADIO_ABAJO } else { 0 };
+    let mut radios = CornerRadius { nw: 0, ne: 0, sw: abajo, se: abajo };
     if !c.pantalla_completa {
-        let verticales = c.almacen.ajustes.pestanas_verticales;
-        if !verticales {
-            barra::tira_de_pestanas(ui, c, &paleta);
-        }
-        barra::herramientas(ui, c, &paleta);
+        barra::linea(ui, c, &paleta);
         if verticales {
             barra::lateral(ui, c, &paleta);
         }
-        if c.almacen.ajustes.barra_marcadores && !c.almacen.marcadores.is_empty() {
-            barra::marcadores(ui, c, &paleta);
+        // Si la hoja empieza donde la página, esa esquina no existe.
+        let pegada = !c.estado.campo_abierto
+            && (verticales || c.estado.hoja.left() < borde as f32 + 2.0 * RADIO_ARRIBA as f32);
+        let arriba = CornerRadius {
+            nw: if pegada { 0 } else { RADIO_ARRIBA },
+            ne: RADIO_ARRIBA,
+            sw: 0,
+            se: 0,
+        };
+        // La pestaña nueva ya los tiene a la vista.
+        let en_inicio = c.pestana().contenido == Contenido::Inicio;
+        let hay = c.almacen.ajustes.barra_marcadores && !c.almacen.marcadores.is_empty();
+        if hay && !en_inicio {
+            barra::marcadores(ui, c, &paleta, margen, arriba);
+        } else {
+            radios.nw = arriba.nw;
+            radios.ne = arriba.ne;
         }
     }
-
-    // La página es una hoja dentro de la ventana. Maximizada llega a los bordes, para
-    // que la barra de desplazamiento quede en el límite de la pantalla.
-    let (margen, radios) = if c.pantalla_completa {
-        (Margin::ZERO, CornerRadius::ZERO)
-    } else if c.maximizada {
-        let radio = RADIO_PAGINA as u8;
-        (Margin::ZERO, CornerRadius { nw: radio, ne: radio, sw: 0, se: 0 })
-    } else {
-        let izquierda = if c.almacen.ajustes.pestanas_verticales { 2 } else { 6 };
-        (
-            Margin { left: izquierda, right: 6, top: 0, bottom: 6 },
-            CornerRadius::same(RADIO_PAGINA as u8),
-        )
-    };
     egui::CentralPanel::default()
         .frame(Frame::new().fill(paleta.marco).inner_margin(margen))
         .show_inside(ui, |ui| {
@@ -289,15 +311,12 @@ pub fn dibujar(ui: &mut Ui, c: &mut Contexto) {
                 paginas::dibujar(ui, c, &paleta, zona);
             }
             esquinas(ui, zona, radios, &paleta);
-            if es_web && c.pestana().cargando {
-                progreso(ui, zona, &paleta);
-            }
         });
 
     if !c.pantalla_completa {
         barra::busqueda(ui.ctx(), c, &paleta);
     }
-    barra::sugerencias(ui.ctx(), c, &paleta);
+    destino::dibujar(ui.ctx(), c, &paleta);
     superpuestos(ui.ctx(), c, &paleta);
     dialogos::dibujar(ui.ctx(), c, &paleta);
     if let Some(cursor) = c.cursor_borde {
@@ -308,6 +327,7 @@ pub fn dibujar(ui: &mut Ui, c: &mut Contexto) {
 /// La página se copia en rectángulo: se tapan sus esquinas con el color de la ventana.
 fn esquinas(ui: &Ui, zona: Rect, radios: CornerRadius, p: &Paleta) {
     let mut malla = Mesh::default();
+    let mut arcos = Vec::new();
     let mut tapar = |esquina: Pos2, radio: u8, hacia: egui::Vec2| {
         if radio == 0 {
             return;
@@ -317,40 +337,28 @@ fn esquinas(ui: &Ui, zona: Rect, radios: CornerRadius, p: &Paleta) {
         let base = malla.vertices.len() as u32;
         malla.colored_vertex(esquina, p.marco);
         const PASOS: u32 = 12;
+        let mut arco = Vec::with_capacity(PASOS as usize + 1);
         for i in 0..=PASOS {
             let angulo = i as f32 / PASOS as f32 * std::f32::consts::FRAC_PI_2;
             let punto = centro - vec2(angulo.cos() * hacia.x, angulo.sin() * hacia.y) * radio;
             malla.colored_vertex(punto, p.marco);
+            arco.push(punto);
             if i > 0 {
                 malla.add_triangle(base, base + i, base + i + 1);
             }
         }
+        arcos.push(arco);
     };
     tapar(zona.left_top(), radios.nw, vec2(1.0, 1.0));
     tapar(zona.right_top(), radios.ne, vec2(-1.0, 1.0));
     tapar(zona.left_bottom(), radios.sw, vec2(1.0, -1.0));
     tapar(zona.right_bottom(), radios.se, vec2(-1.0, -1.0));
     ui.painter().add(Shape::mesh(malla));
-    if radios != CornerRadius::ZERO {
-        // El contorno suaviza además el corte de las esquinas.
-        ui.painter().rect_stroke(
-            zona,
-            radios,
-            Stroke::new(1.0_f32, p.borde),
-            StrokeKind::Middle,
-        );
+    for arco in arcos {
+        // Suaviza el corte, que en la malla sale dentado.
+        ui.painter()
+            .add(Shape::line(arco, Stroke::new(1.0_f32, p.marco)));
     }
-}
-
-/// Línea que recorre el borde superior de la página mientras carga.
-fn progreso(ui: &Ui, zona: Rect, p: &Paleta) {
-    let t = ui.ctx().input(|i| i.time) as f32;
-    let util = zona.shrink2(vec2(RADIO_PAGINA, 0.0));
-    let ancho = util.width() * 0.28;
-    let inicio = util.left() - ancho + (t * 0.6).fract() * (util.width() + ancho);
-    let tramo = Rect::from_min_size(pos2(inicio, zona.top()), vec2(ancho, 3.0));
-    ui.painter().rect_filled(tramo.intersect(util), 1.5, p.acento);
-    ui.ctx().request_repaint();
 }
 
 fn pagina_web(ui: &mut Ui, c: &mut Contexto, zona: Rect) {
@@ -396,7 +404,7 @@ fn superpuestos(ctx: &egui::Context, c: &mut Contexto, paleta: &Paleta) {
     let marco = Frame::new()
         .fill(paleta.panel)
         .stroke(Stroke::new(1.0_f32, paleta.borde))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(10, 5));
 
     let pestana = c.pestana();

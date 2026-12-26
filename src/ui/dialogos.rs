@@ -181,6 +181,8 @@ fn traducir(accion: &ContextMenuAction) -> &'static str {
         ContextMenuAction::Copy => "Copiar",
         ContextMenuAction::Paste => "Pegar",
         ContextMenuAction::SelectAll => "Seleccionar todo",
+        ContextMenuAction::Undo => "Deshacer",
+        ContextMenuAction::Redo => "Rehacer",
     }
 }
 

@@ -128,6 +128,18 @@ impl CharacterData {
             .as_ref()
             .and_then(|layout_data| layout_data.rendered_text(range))
     }
+
+    /// Cambio local de Oxido: los caracteres que se pintan, cada uno con la parte del texto de la que
+    /// sale.
+    pub(crate) fn rendered_characters(
+        &self,
+    ) -> Option<Vec<(char, Utf32CodeUnits, Utf32CodeUnits)>> {
+        self.upcast::<Node>()
+            .layout_data()
+            .borrow()
+            .as_ref()
+            .and_then(|layout_data| layout_data.rendered_characters())
+    }
 }
 
 impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {

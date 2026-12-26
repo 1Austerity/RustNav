@@ -111,6 +111,17 @@ pub fn foco(ui: &Ui, p: &Paleta, respuesta: &Response, radio: f32) {
     }
 }
 
+/// Marca de la fila elegida en una lista: una sola para toda la interfaz.
+pub fn seleccion(ui: &Ui, p: &Paleta, zona: Rect) {
+    ui.painter()
+        .rect_filled(zona, 6.0, p.acento.gamma_multiply(0.14));
+    let marca = Rect::from_center_size(
+        pos2(zona.left() + 1.5, zona.center().y),
+        vec2(3.0, zona.height() * 0.5),
+    );
+    ui.painter().rect_filled(marca, 1.5, p.acento);
+}
+
 /// Botón cuadrado con un icono.
 pub fn boton(ui: &mut Ui, p: &Paleta, icono: Icono, ayuda: &str, activo: bool) -> Response {
     boton_medida(ui, p, icono, ayuda, activo, 34.0)
@@ -131,7 +142,7 @@ pub fn boton_medida(
         activo && respuesta.hovered(),
         0.08,
     );
-    let radio = lado * 0.26;
+    let radio = 6.0;
     ui.painter()
         .rect_filled(zona, radio, p.resalte.gamma_multiply(sobre));
     let abierto =
@@ -169,7 +180,7 @@ pub fn boton_principal(ui: &mut Ui, p: &Paleta, texto: &str, activo: bool) -> Re
         )
         .fill(p.acento)
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(8)),
+        .corner_radius(CornerRadius::same(6)),
     )
 }
 
@@ -178,7 +189,7 @@ pub fn boton_texto(ui: &mut Ui, texto: &str) -> Response {
     ui.add(
         egui::Button::new(texto)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(8)),
+            .corner_radius(CornerRadius::same(6)),
     )
 }
 
@@ -261,9 +272,9 @@ pub fn entrada_menu(
     let sentido = if activa { Sense::click() } else { Sense::hover() };
     let (zona, respuesta) = ui.allocate_exact_size(vec2(ancho, 32.0), sentido);
     if activa && respuesta.hovered() {
-        ui.painter().rect_filled(zona, 7.0, p.resalte);
+        ui.painter().rect_filled(zona, 6.0, p.resalte);
     }
-    foco(ui, p, &respuesta, 7.0);
+    foco(ui, p, &respuesta, 6.0);
     let opacidad = if activa { 1.0 } else { 0.45 };
     let y = zona.center().y;
     let mut x = zona.left() + 12.0;
@@ -319,12 +330,15 @@ pub fn sitio(
     pintor: &Painter,
     p: &Paleta,
     zona: Rect,
-    textura: Option<&egui::TextureHandle>,
+    icono: Option<&super::sitios::IconoSitio>,
     url: &str,
 ) {
-    if let Some(textura) = textura {
+    if let Some(icono) = icono {
+        if icono.oscuro && p.oscuro {
+            pintor.rect_filled(zona.expand(2.0), 4.0, p.texto);
+        }
         pintor.image(
-            textura.id(),
+            icono.textura.id(),
             zona,
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             Color32::WHITE,

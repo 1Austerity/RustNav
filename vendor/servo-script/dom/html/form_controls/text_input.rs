@@ -30,6 +30,7 @@ use crate::dom::event::Event;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::text_control::TextControlElement;
+use crate::dom::text_history::{EditKind, SavedSelection, TextEdit, TextHistory};
 use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement};
 use crate::dom::{Element, NodeTraits};
 use crate::drag::drag_gesture::{DragGesture, DragHandler};
@@ -158,6 +159,16 @@ pub struct TextInput<T: ClipboardProvider> {
     pub(crate) previous_selection_range: Range<RopeIndex>,
     #[no_trace]
     pub(crate) selection_for_layout: Option<RangeAny<Utf32CodeUnits>>,
+
+    /// Cambio local de Oxido: lo que se puede deshacer y rehacer.
+    #[no_trace]
+    history: TextHistory,
+    /// Cambio local de Oxido: si el texto elegido es el provisional de una composición.
+    composing: bool,
+    /// Cambio local de Oxido: la columna que se intenta mantener al subir y bajar, y dónde se dejó
+    /// el cursor. Si ya no está ahí, no vale.
+    #[no_trace]
+    caret_column: Option<(Au, RopeIndex)>,
 }
 
 /// <https://www.w3.org/TR/input-events-2/#interface-InputEvent-Attributes>
@@ -165,23 +176,44 @@ pub struct TextInput<T: ClipboardProvider> {
 pub enum InputEventType {
     InsertText,
     InsertLineBreak,
+    InsertParagraph,
     InsertFromPaste,
     InsertCompositionText,
     DeleteByCut,
     DeleteContentBackward,
     DeleteContentForward,
+    // Cambio local de Oxido.
+    DeleteWordBackward,
+    DeleteWordForward,
+    HistoryUndo,
+    HistoryRedo,
 }
 
 impl InputEventType {
+    /// Cambio local de Oxido: el nombre de borrar hacia atrás depende de cuánto se borra.
+    pub(crate) fn for_deletion(motion: EditingMotion, direction: EditingDirection) -> Self {
+        match (motion, direction) {
+            (EditingMotion::Word, EditingDirection::Backward) => Self::DeleteWordBackward,
+            (EditingMotion::Word, EditingDirection::Forward) => Self::DeleteWordForward,
+            (_, EditingDirection::Backward) => Self::DeleteContentBackward,
+            (_, EditingDirection::Forward) => Self::DeleteContentForward,
+        }
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         match *self {
             Self::InsertText => "insertText",
             Self::InsertLineBreak => "insertLineBreak",
+            Self::InsertParagraph => "insertParagraph",
             Self::InsertFromPaste => "insertFromPaste",
             Self::InsertCompositionText => "insertCompositionText",
             Self::DeleteByCut => "deleteByCut",
             Self::DeleteContentBackward => "deleteContentBackward",
             Self::DeleteContentForward => "deleteContentForward",
+            Self::DeleteWordBackward => "deleteWordBackward",
+            Self::DeleteWordForward => "deleteWordForward",
+            Self::HistoryUndo => "historyUndo",
+            Self::HistoryRedo => "historyRedo",
         }
     }
 
@@ -219,6 +251,9 @@ impl<T: ClipboardProvider> TextInput<T> {
             was_last_change_by_set_content: true,
             previous_selection_range: Default::default(),
             selection_for_layout: None,
+            history: Default::default(),
+            composing: false,
+            caret_column: None,
         }
     }
 
@@ -261,10 +296,14 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// If there is an uncollapsed selection, delete it, otherwise do nothing. Returns
     /// true if any text was deleted.
     pub(crate) fn delete_selection(&mut self) -> bool {
+        self.delete_selection_with_kind(EditKind::Other, self.saved_selection())
+    }
+
+    fn delete_selection_with_kind(&mut self, kind: EditKind, before: SavedSelection) -> bool {
         if self.selection_start() == self.selection_end() {
             return false;
         }
-        self.replace_selection(&DOMString::new());
+        self.replace_selection_with_kind(&DOMString::new(), kind, before);
         true
     }
 
@@ -277,23 +316,92 @@ impl<T: ClipboardProvider> TextInput<T> {
         unit: RopeMovement,
         direction: EditingDirection,
     ) -> bool {
+        let selection_before = self.saved_selection();
+        let mut kind = EditKind::Other;
         if !self.has_uncollapsed_selection() {
-            let amount = match direction {
-                EditingDirection::Forward => 1,
-                EditingDirection::Backward => -1,
+            let amount;
+            (amount, kind) = match direction {
+                EditingDirection::Forward => (1, EditKind::DeletingForward),
+                EditingDirection::Backward => (-1, EditKind::DeletingBackward),
             };
             self.modify_selection(amount, unit);
         }
-        self.delete_selection()
+        self.delete_selection_with_kind(kind, selection_before)
     }
 
     /// Insert a string at the current editing point or replace the selection if
     /// one exists.
     pub fn insert<S: Into<String>>(&mut self, string: S) {
+        self.insert_with_kind(string, EditKind::Other);
+    }
+
+    fn insert_with_kind<S: Into<String>>(&mut self, string: S, kind: EditKind) {
+        let selection_before = self.saved_selection();
         if self.selection_origin.is_none() {
             self.selection_origin = Some(self.edit_point);
         }
-        self.replace_selection(&DOMString::from(string.into()));
+        self.replace_selection_with_kind(
+            &DOMString::from(string.into()),
+            kind,
+            selection_before,
+        );
+    }
+
+    /// Cambio local de Oxido: la selección, para volver a ponerla al deshacer.
+    fn saved_selection(&self) -> SavedSelection {
+        SavedSelection {
+            start: self.selection_start_offset().into(),
+            end: self.rope.index_to_utf8_offset(self.selection_end()).into(),
+            direction: self.selection_direction,
+        }
+    }
+
+    /// Cambio local de Oxido: si hay algo que deshacer o rehacer.
+    pub(crate) fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub(crate) fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Cambio local de Oxido: cambia `old` por `new` donde empieza el cambio guardado. Devuelve
+    /// `false`, sin tocar nada, si el texto ya no es el que era.
+    fn apply_saved_edit(&mut self, start: usize, old: &str, new: &str) -> bool {
+        let range = self.rope.utf8_offset_to_rope_index(Utf8CodeUnits(start as u32))..
+            self.rope
+                .utf8_offset_to_rope_index(Utf8CodeUnits((start + old.len()) as u32));
+        let current: String = self.rope.slice(Some(range.start), Some(range.end)).into();
+        if current != old {
+            self.history.clear();
+            return false;
+        }
+        self.edit_point = self.rope.replace_range(range, new);
+        self.clear_selection();
+        self.was_last_change_by_set_content = false;
+        true
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(edit) = self.history.undo() else {
+            return false;
+        };
+        if !self.apply_saved_edit(edit.start, &edit.inserted, &edit.removed) {
+            return false;
+        }
+        let selection = edit.selection_before;
+        self.set_selection_range_utf8(
+            Utf8CodeUnits(selection.start as u32),
+            Utf8CodeUnits(selection.end as u32),
+            selection.direction,
+        );
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        self.history
+            .redo()
+            .is_some_and(|edit| self.apply_saved_edit(edit.start, &edit.removed, &edit.inserted))
     }
 
     /// The start of the selection (or the edit point, if there is no selection). Always less than
@@ -405,6 +513,15 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// single line mode this *will* strip newlines, as opposed to [`Self::set_content`],
     /// which does not.
     pub fn replace_selection(&mut self, insert: &DOMString) {
+        self.replace_selection_with_kind(insert, EditKind::Other, self.saved_selection());
+    }
+
+    fn replace_selection_with_kind(
+        &mut self,
+        insert: &DOMString,
+        kind: EditKind,
+        selection_before: SavedSelection,
+    ) {
         let string_to_insert = if let Some(max_length) = self.max_length {
             let utf16_length_without_selection =
                 self.len_utf16().saturating_sub(self.selection_utf16_len());
@@ -423,11 +540,82 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         let start = self.selection_start();
         let end = self.selection_end();
+        self.history.record(TextEdit {
+            start: self.selection_start_offset().into(),
+            removed: self.selection_slice().into(),
+            inserted: string_to_insert.clone(),
+            kind,
+            selection_before,
+        });
         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
 
         self.was_last_change_by_set_content = false;
         self.clear_selection();
         self.edit_point = end_index_of_insertion;
+    }
+
+    /// Cambio local de Oxido: de dónde sale el cursor al cambiar de línea, y en qué columna. Sin
+    /// mayúsculas, un trozo elegido se deja por el lado hacia el que se va.
+    pub(crate) fn origin_of_line_motion(
+        &self,
+        direction: EditingDirection,
+        update_selection: ModifySelection,
+    ) -> (Utf16CodeUnits, Option<Au>) {
+        let origin = match (update_selection, direction) {
+            (ModifySelection::Yes, _) => self.edit_point,
+            (ModifySelection::No, EditingDirection::Forward) => self.selection_end(),
+            (ModifySelection::No, EditingDirection::Backward) => self.selection_start(),
+        };
+        let column = self
+            .caret_column
+            .filter(|(_, index)| *index == self.edit_point)
+            .map(|(column, _)| column);
+        (self.rope.index_to_utf16_offset(origin), column)
+    }
+
+    /// Cambio local de Oxido: lleva el cursor a un sitio del texto.
+    pub(crate) fn move_cursor_to(
+        &mut self,
+        offset: Utf16CodeUnits,
+        update_selection: ModifySelection,
+        column: Option<Au>,
+    ) {
+        if update_selection == ModifySelection::No {
+            self.clear_selection();
+        } else if self.selection_origin.is_none() {
+            self.selection_origin = Some(self.edit_point);
+        }
+        self.edit_point = self
+            .rope
+            .utf8_offset_to_rope_index(self.rope.utf16_offset_to_utf8_offset(offset));
+        self.update_selection_direction();
+        self.caret_column = column.map(|column| (column, self.edit_point));
+        self.history.seal();
+        self.assert_ok_selection();
+    }
+
+    /// Cambio local de Oxido: en Windows, ir una palabra hacia delante lleva al principio de la
+    /// siguiente, no al final de esta.
+    fn moved_from(&self, origin: RopeIndex, movement: RopeMovement, amount: isize) -> RopeIndex {
+        if !cfg!(windows) || amount != 1 || !matches!(movement, RopeMovement::Word) {
+            return self.rope.move_by(origin, movement, amount);
+        }
+        let skip_spaces = |index| {
+            let spaces = self
+                .rope
+                .slice(Some(index), None)
+                .chars()
+                .take_while(|character| character.is_whitespace() && *character != '\n')
+                .count();
+            self.rope
+                .move_by(index, RopeMovement::Character, spaces as isize)
+        };
+        let mut following = self.rope.slice(Some(origin), None).chars();
+        match following.next() {
+            Some('\n') => self.rope.move_by(origin, RopeMovement::Character, 1),
+            Some(character) if character.is_whitespace() => skip_spaces(origin),
+            _ => skip_spaces(self.rope.move_by(origin, RopeMovement::Word, 1)),
+        }
     }
 
     pub fn modify_edit_point(&mut self, amount: isize, movement: RopeMovement) {
@@ -439,7 +627,7 @@ impl<T: ClipboardProvider> TextInput<T> {
         // the edit point from its position.
         if matches!(movement, RopeMovement::Line) || !self.has_uncollapsed_selection() {
             self.clear_selection();
-            self.edit_point = self.rope.move_by(self.edit_point, movement, amount);
+            self.edit_point = self.moved_from(self.edit_point, movement, amount);
             return;
         }
 
@@ -456,7 +644,7 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     pub fn modify_selection(&mut self, amount: isize, movement: RopeMovement) {
         let old_edit_point = self.edit_point;
-        self.edit_point = self.rope.move_by(old_edit_point, movement, amount);
+        self.edit_point = self.moved_from(old_edit_point, movement, amount);
 
         if self.selection_origin.is_none() {
             self.selection_origin = Some(old_edit_point);
@@ -501,7 +689,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub fn handle_return(&mut self) -> KeyReaction {
         match self.mode {
             Lines::Multiple => {
-                self.insert('\n');
+                self.insert_with_kind('\n', EditKind::Typing);
                 KeyReaction::DispatchInput(None, InputEventType::InsertLineBreak)
             },
             Lines::Single => KeyReaction::TriggerDefaultAction,
@@ -556,30 +744,51 @@ impl<T: ClipboardProvider> TextInput<T> {
                     (EditingDirection::Backward, _) => -1,
                 };
                 self.modify_selection_or_edit_point(amount, movement, selection);
+                self.history.seal();
                 KeyReaction::RedrawSelection
             },
             EditingAction::InsertNewline | EditingAction::InsertParagraph => self.handle_return(),
             EditingAction::InsertText(text) => {
-                self.insert(&text);
+                self.insert_with_kind(&text, EditKind::Typing);
                 KeyReaction::DispatchInput(Some(text), InputEventType::InsertText)
             },
             EditingAction::InsertCompositionText(text) => {
+                self.composing = true;
                 self.insert_for_composition(&text);
                 KeyReaction::DispatchInput(Some(text), InputEventType::InsertCompositionText)
             },
-            EditingAction::EndComposition(..) => {
-                self.clear_selection();
-                KeyReaction::RedrawSelection
+            EditingAction::EndComposition(text) => {
+                // Cambio local de Oxido: el texto definitivo puede no ser el último provisional, o no
+                // haber habido ninguno, como al elegir un emoji en el panel de Windows.
+                let changes_text = self.composition_end_changes_text(&text);
+                self.composing = false;
+                if !changes_text {
+                    self.clear_selection();
+                    return KeyReaction::RedrawSelection;
+                }
+                self.insert_with_kind(&text, EditKind::Composition);
+                KeyReaction::DispatchInput(Some(text), InputEventType::InsertCompositionText)
             },
-            EditingAction::Delete => {
-                if self.delete_unit_or_selection(RopeMovement::Grapheme, EditingDirection::Forward)
-                {
-                    KeyReaction::DispatchInput(None, InputEventType::DeleteContentForward)
+            EditingAction::Undo => {
+                if self.undo() {
+                    KeyReaction::DispatchInput(None, InputEventType::HistoryUndo)
                 } else {
                     KeyReaction::Nothing
                 }
             },
-            EditingAction::Backspace(motion) => {
+            EditingAction::Redo => {
+                if self.redo() {
+                    KeyReaction::DispatchInput(None, InputEventType::HistoryRedo)
+                } else {
+                    KeyReaction::Nothing
+                }
+            },
+            EditingAction::Backspace(motion) | EditingAction::Delete(motion) => {
+                let direction = if matches!(action, EditingAction::Backspace(_)) {
+                    EditingDirection::Backward
+                } else {
+                    EditingDirection::Forward
+                };
                 let movement = match motion {
                     EditingMotion::Character => RopeMovement::Character,
                     EditingMotion::Grapheme => RopeMovement::Grapheme,
@@ -589,8 +798,13 @@ impl<T: ClipboardProvider> TextInput<T> {
                     EditingMotion::Page => return KeyReaction::Nothing,
                     EditingMotion::DocumentStartOrEnd => RopeMovement::RopeStartOrEnd,
                 };
-                if self.delete_unit_or_selection(movement, EditingDirection::Backward) {
-                    KeyReaction::DispatchInput(None, InputEventType::DeleteContentBackward)
+                let input_type = if self.has_uncollapsed_selection() {
+                    InputEventType::for_deletion(EditingMotion::Grapheme, direction)
+                } else {
+                    InputEventType::for_deletion(motion, direction)
+                };
+                if self.delete_unit_or_selection(movement, direction) {
+                    KeyReaction::DispatchInput(None, input_type)
                 } else {
                     KeyReaction::Nothing
                 }
@@ -601,10 +815,19 @@ impl<T: ClipboardProvider> TextInput<T> {
         }
     }
 
+    /// Cambio local de Oxido: si al acabar una composición hay que cambiar lo que ya está escrito.
+    pub(crate) fn composition_end_changes_text(&self, text: &str) -> bool {
+        if self.composing {
+            self.selection_content().unwrap_or_default() != text
+        } else {
+            !text.is_empty()
+        }
+    }
+
     fn insert_for_composition<S: Into<String>>(&mut self, insertion: S) {
         let start = self.selection_start_offset();
         let insertion = insertion.into();
-        self.insert(&insertion);
+        self.insert_with_kind(&insertion, EditKind::Composition);
         self.set_selection_range_utf8(
             start,
             start + Utf8CodeUnits(insertion.len() as u32),
@@ -682,6 +905,10 @@ impl<T: ClipboardProvider> TextInput<T> {
             _ => false,
         };
 
+        if selection_changed {
+            self.history.seal();
+        }
+
         if selection_changed && mouse_event.buttons().contains(MouseButtons::Primary) {
             element
                 .owner_document()
@@ -716,7 +943,13 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// Newline stripping only happens for incremental updates to the [`Rope`] as `<input>`
     /// elements currently need to store unsanitized values while being created.
     pub fn set_content(&mut self, content: DOMString) {
-        self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
+        let content = content.str().replace("\r\n", "\n").replace("\r", "\n");
+        // Cambio local de Oxido: los cambios guardados siguen valiendo si la página vuelve a poner
+        // el mismo texto, como hacen muchos formularios cada vez que se escribe.
+        if (self.history.can_undo() || self.history.can_redo()) && self.rope.contents() != content {
+            self.history.clear();
+        }
+        self.rope = Rope::new(content);
         self.was_last_change_by_set_content = true;
 
         self.edit_point = self.rope.normalize_index(self.edit_point());

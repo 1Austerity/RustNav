@@ -34,6 +34,8 @@ pub enum Accion {
     Inicio,
     MostrarPagina(Contenido),
     EnfocarDireccion,
+    /// Se cerró el campo sin elegir nada: el teclado vuelve a la página.
+    VolverALaPagina,
     AlternarMarcador,
     AlternarBarraMarcadores,
     /// Enciende o apaga el escudo solo en este sitio.

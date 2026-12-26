@@ -5,6 +5,7 @@
 //! Methods for layout of node
 
 use atomic_refcell::AtomicRef;
+use html5ever::{local_name, ns};
 use layout_api::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutElementType, LayoutNodeType,
     SVGElementData,
@@ -281,7 +282,8 @@ impl<'dom> LayoutDom<'dom, Node> {
     }
 
     pub(crate) fn text_node_paints_caret(&self) -> bool {
-        self.parent_node_ref()
+        self.has_caret_on_empty_line() ||
+            self.parent_node_ref()
             .is_some_and(|parent| parent.is_text_container_of_single_line_input()) ||
             (self
                 .unsafe_get()
@@ -289,6 +291,29 @@ impl<'dom> LayoutDom<'dom, Node> {
                 self.owner_doc_for_layout()
                     .visible_selection_for_layout()
                     .is_some_and(|selection| selection.paints_caret_for_layout()))
+    }
+
+    /// Cambio local de Oxido.
+    pub(crate) fn has_caret_on_empty_line(&self) -> bool {
+        self.downcast::<Element>().is_some() &&
+            self.owner_doc_for_layout()
+                .visible_selection_for_layout()
+                .is_some_and(|selection| selection.caret_is_on_empty_line_of(*self))
+    }
+
+    /// Cambio local de Oxido: como en los demás navegadores, solo la zona editable entera, no los
+    /// párrafos que tenga dentro.
+    pub(crate) fn has_line_when_empty(&self) -> bool {
+        self.downcast::<Element>()
+            .filter(|element| element.is_html_element())
+            .and_then(|element| {
+                element.get_attr_val_for_layout(&ns!(), &local_name!("contenteditable"))
+            })
+            .is_some_and(|value| {
+                value.is_empty() ||
+                    value.eq_ignore_ascii_case("true") ||
+                    value.eq_ignore_ascii_case("plaintext-only")
+            })
     }
 
     pub(crate) fn text_node_needs_caret_placeholder(&self) -> bool {

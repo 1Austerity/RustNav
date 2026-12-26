@@ -103,6 +103,9 @@ impl MixedMessage {
                 ScriptThreadMessage::PaintMetric(id, ..) => Some(*id),
                 // Cambio local de Oxido: la impresión.
                 ScriptThreadMessage::Print(id, ..) => Some(*id),
+                ScriptThreadMessage::SetFramePolicy(id, ..) => Some(*id),
+                ScriptThreadMessage::FrameFullscreen(id, ..) => Some(*id),
+                ScriptThreadMessage::PointerLockLost(id, ..) => Some(*id),
                 ScriptThreadMessage::ExitFullScreen(id, ..) => Some(*id),
                 ScriptThreadMessage::MediaSessionAction(..) => None,
                 #[cfg(feature = "webgpu")]
